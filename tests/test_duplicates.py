@@ -9,7 +9,7 @@ import pytest
 
 from geofed.crawler.extract import extract
 from geofed.node import Config, Node, merge_hits
-from geofed.sites import SiteIn, SiteManager
+from geofed.sites import SiteError, SiteIn, SiteManager
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -98,9 +98,12 @@ def test_pages_of_another_listed_website_left_from_following_links_are_removed(n
     assert "old" not in node.index.docs
 
 
-def test_a_website_that_redirects_to_another_in_the_list_is_shown_as_the_same(node):
+def test_a_website_that_redirects_to_another_in_the_list_is_an_alias_and_not_indexed(node):
+    fetched = []
+
     def redirecting(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "bezoek.example":
+        fetched.append(f"{request.url.host}{request.url.path}")
+        if request.url.host == "bezoek.example" and request.url.path != "/robots.txt":
             return httpx.Response(301, headers={"location": "https://www.visit.example" + request.url.path})
         return handler(request)
     node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(redirecting),
@@ -110,13 +113,31 @@ def test_a_website_that_redirects_to_another_in_the_list_is_shown_as_the_same(no
         node.http = httpx.AsyncClient()
         a = node.sites.add(SiteIn(url="visit.example", name="Visit", types=["evenementen"]))
         await node.sites.tasks[a["id"]]
-        b = node.sites.add(SiteIn(url="bezoek.example", types=["evenementen"]))
+        b = node.sites.add(SiteIn(url="bezoek.example", types=["evenementen"], crawl=False))
+        # what an earlier crawl of it (before it was known as an alias) left attached to it
+        held = node.sites.get(a["id"])["doc_ids"][0]
+        node.sites._attach(node.sites.get(b["id"]), held)
+        fetched.clear()
+        node.sites.start(b["id"])
         await node.sites.tasks[b["id"]]
         node.sites.add(SiteIn(url="anders.example", crawl=False))
-        return a, b
+        return a, b, held
 
-    a, b = asyncio.run(go())
-    same = {s["host"]: s["same_as"] for s in node.sites.list()}
-    assert same["bezoek.example"] == [{"id": a["id"], "name": "Visit", "host": "visit.example", "how": "redirects"}]
-    assert same["visit.example"] == [{"id": b["id"], "name": "bezoek.example", "host": "bezoek.example", "how": "redirected"}]
-    assert same["anders.example"] == []
+    a, b, held = asyncio.run(go())
+    # the alias's crawl stops at the redirect (which the client follows once, as a browser would)
+    assert fetched == ["bezoek.example/robots.txt", "bezoek.example/", "www.visit.example/"]
+    same = {s["host"]: s for s in node.sites.list()}
+    assert same["bezoek.example"]["same_as"] == [{"id": a["id"], "name": "Visit", "host": "visit.example", "how": "redirects"}]
+    assert same["visit.example"]["same_as"] == [{"id": b["id"], "name": "bezoek.example", "host": "bezoek.example", "how": "redirected"}]
+    assert same["anders.example"]["same_as"] == [] and same["anders.example"]["alias_of"] is None
+    assert same["bezoek.example"]["state"] == "alias" and same["bezoek.example"]["alias_of"]["id"] == a["id"]
+    assert same["bezoek.example"]["doc_count"] == 0 and held in node.sites.get(a["id"])["doc_ids"]  # handed over
+    with pytest.raises(SiteError, match="stuurt door naar visit.example"):
+        node.sites.start(b["id"])
+    node.sites.get(b["id"])["last_crawl"] = 0
+    assert b["id"] not in node.sites.due()
+
+    async def remove():
+        await node.sites.remove(b["id"])
+    asyncio.run(remove())
+    assert held in node.index.docs                            # removing the alias removes nothing

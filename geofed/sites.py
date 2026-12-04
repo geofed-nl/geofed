@@ -208,6 +208,8 @@ class SiteManager:
                              if p["every_h"] and s.get("last_crawl") else None)
         if s["id"] in self.running:
             out["stats"] = dict(self.running[s["id"]].stats.__dict__)
+        main = self.alias_of(s)
+        out["alias_of"] = {"id": main["id"], "name": main.get("name") or main["host"], "host": main["host"]} if main else None
         return out
 
     def list(self) -> list[dict]:
@@ -217,6 +219,11 @@ class SiteManager:
             p["same_as"] = self.same_as(s)
             out.append(p)
         return out
+
+    def alias_of(self, s: dict) -> dict | None:
+        """The entry this one redirects to: then this one is an alias, and is not indexed itself."""
+        o = next((x for x in self.same_as(s) if x["how"] == "redirects"), None)
+        return self.sites.get(o["id"]) if o else None
 
     def same_as(self, s: dict) -> list[dict]:
         """The other entries that are the same website: one redirects to the other, both redirect
@@ -538,7 +545,8 @@ class SiteManager:
         for sid, s in self.sites.items():
             every = self._profile(s)["every_h"]
             busy = sid in self.tasks and not self.tasks[sid].done()
-            if every and s.get("last_crawl") and not busy and now - s["last_crawl"] >= every * 3600:
+            if every and s.get("last_crawl") and not busy and now - s["last_crawl"] >= every * 3600 \
+                    and not self.alias_of(s):
                 out.append(sid)
         return out
 
@@ -566,6 +574,10 @@ class SiteManager:
         s = self.get(site_id)
         if site_id in self.tasks and not self.tasks[site_id].done():
             return self.public(s)
+        main = self.alias_of(s)
+        if main:
+            raise SiteError(f"{s['host']} stuurt door naar {main['host']}, dat al in de lijst staat: "
+                            "die wordt geïndexeerd, deze niet")
         s["state"], s["error"] = "queued", None
         self._save()
         self.tasks[site_id] = asyncio.create_task(self._crawl(s, force))
@@ -576,7 +588,8 @@ class SiteManager:
         self._gemeente_only()
         self._ready()
         started = [sid for sid in list(self.sites)
-                   if not (sid in self.tasks and not self.tasks[sid].done()) and self.start(sid, force=False)]
+                   if not (sid in self.tasks and not self.tasks[sid].done()) and not self.alias_of(self.sites[sid])
+                   and self.start(sid, force=False)]
         return {"started": len(started)}
 
     async def _delete_ids(self, ids: list[str]) -> None:
@@ -655,15 +668,23 @@ class SiteManager:
             try:
                 stats = await crawler.run(seeds, progress_every=30)
                 s["last_stats"] = {**stats.__dict__, **({"lookup": lookup} if lookup else {})}
-                if legacy:
-                    await self._delete_ids(sorted(legacy - state.doc_ids()))
                 if local:
                     self._collect(s, crawler.suggested)
-                    if stats.fetched:  # the other hosts its pages redirected to (bezoekvught.nl → visitvught.nl)
+                    if stats.fetched or crawler.redirects:  # the other hosts its pages redirected to
                         mine = crawler.sites.get(s["host"])
-                        s["aliases"] = sorted(h for h, x in crawler.sites.items()
-                                              if mine is not None and x is mine and h != s["host"])
-                if not local:
+                        s["aliases"] = sorted({h for h, x in crawler.sites.items()
+                                               if mine is not None and x is mine and h != s["host"]}
+                                              | set(crawler.redirects.values()))
+                main = self.alias_of(s) if local else None
+                if legacy and not main:  # an alias found nothing because it is the other entry: keep it all
+                    await self._delete_ids(sorted(legacy - state.doc_ids()))
+                if main:
+                    # another entry in the list is this website (bezoekvught.nl → visitvught.nl): it
+                    # keeps what this one found, so removing this entry removes nothing from the index
+                    for doc_id in list(s.get("doc_ids", [])):
+                        self._attach(main, doc_id)
+                    s["state"] = "alias"
+                elif not local:
                     s["state"] = "done"  # no new articles about the gemeente is a normal outcome
                 elif stats.fetched == 0 and not (stats.not_modified or stats.not_due):
                     s["state"] = "error"
