@@ -211,4 +211,4 @@ Put the federation under one domain, with names following the tree: `geofed.nl` 
 
 For commercial use, ask the author.
 
-The region outlines in `regions/` come from PDOK and OpenStreetMap and keep their own licenses (CC0 and ODbL).
+Third-party data keeps its own license: `regions/vught-pdok.geojson` is from PDOK (Kadaster), and the map tiles are from OpenFreeMap / OpenStreetMap (ODbL).
