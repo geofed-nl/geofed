@@ -137,3 +137,7 @@ GEOFED_NODE_PASSWORD='…' python -m geofed.crawler crawl crawl/vught.json --nod
 - **Let's Encrypt** issues at most 50 new certificates per registered domain per week. That counts all names under `geofed.nl`, so bring a few hundred gemeenten online over several weeks. Renewals don't count.
 - **A child's name sits directly under its parent's name.** To move a gemeente to another parent, give it a new name under that parent.
 - **Node-to-node search calls aren't authenticated.** HTTPS and the DNS names make sure a parent talks to the right child. The data they exchange is public anyway.
+
+## Several nodes on one server (Portainer + Nginx Proxy Manager)
+
+[deploy/portainer-stack.yml](../deploy/portainer-stack.yml) runs Nederland, Noord-Brabant and Vught as one Portainer stack behind an existing Nginx Proxy Manager. The comments at the top of the file list the environment variables and the three proxy hosts to add. Each node keeps its own volume and password. The nodes find each other through their names, just as they would on separate servers.
