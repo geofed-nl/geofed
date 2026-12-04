@@ -200,3 +200,15 @@ Put the federation under one domain, with names following the tree: `geofed.nl` 
 - **Availability:** a gemeente node is the only home of its documents. Run it on reliable hosting, or add replicas between gemeenten if a gemeente must stay searchable while its node is down.
 - **Security:** changes need the node's admin password once it has one, or always under `GEOFED_DOMAIN`. Under a domain, DNS decides which server answers for which node. The node-to-node search calls stay unauthenticated, since what they return is public. For more, put mTLS between nodes.
 - **Scale:** each node has one in-memory index. To scale within a region, put Tantivy, Lucene or OpenSearch behind `LocalIndex` and shard inside the region. The federation layer does not change.
+
+## License
+
+© 2026 Milo van der Linden. geofed is licensed under [Creative Commons Attribution-NonCommercial-ShareAlike 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) (CC BY-NC-SA 4.0); the full text is in [LICENSE](LICENSE). You may use, change and share it if you:
+
+- **name the source:** credit geofed and its author, and link to the license;
+- **don't use it commercially:** nothing primarily intended for commercial advantage or payment;
+- **give back:** share your changed versions under this same license.
+
+For commercial use, ask the author.
+
+The region outlines in `regions/` come from PDOK and OpenStreetMap and keep their own licenses (CC0 and ODbL).
