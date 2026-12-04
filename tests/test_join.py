@@ -150,3 +150,29 @@ def test_under_a_domain_the_name_is_the_permission(tmp_path, monkeypatch):
         assert (await vuc.get("/federation/parent")).json()["state"] == "member"
 
     asyncio.run(go())
+
+
+def test_a_restarted_node_is_believed_again(tmp_path, monkeypatch):
+    """After a restart a node's heartbeat must beat the one its peers remember."""
+    router = Router()
+    nb, _ = start(monkeypatch, tmp_path, router, "noord-brabant", "nb.test", "aggregator",
+                  str(ROOT / "regions" / "noord-brabant.geojson"))
+    vu, _ = start(monkeypatch, tmp_path, router, "vught", "vught.test", "gemeente",
+                  str(ROOT / "regions" / "vught.geojson"))
+
+    async def go():
+        for _ in range(5):
+            vu.registry.tick()
+        await vu._gossip_with("http://nb.test")
+        before = nb.registry.peers["vught"].heartbeat
+        # restart: a new process with the same data dir
+        vu2, _ = start(monkeypatch, tmp_path, router, "vught", "vught.test", "gemeente",
+                       str(ROOT / "regions" / "vught.geojson"))
+        vu2.registry.tick()
+        nb.registry.peers["vught"].updated_at -= 100      # long silent: down
+        assert not nb.registry.is_alive(nb.registry.peers["vught"])
+        await vu2._gossip_with("http://nb.test")
+        assert nb.registry.peers["vught"].heartbeat > before
+        assert nb.registry.is_alive(nb.registry.peers["vught"])
+
+    asyncio.run(go())

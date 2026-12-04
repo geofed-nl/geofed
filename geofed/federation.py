@@ -64,6 +64,10 @@ class Registry:
     def __init__(self, me: Peer, fail_after: float = 8.0):
         self.me = me
         self.me.updated_at = time.monotonic()
+        # Start counting from the clock (milliseconds), not from 0: a restarted node must
+        # count higher than before, or its peers ignore it as old news and think it is down.
+        # One tick per gossip round never catches up with the clock, so this always holds.
+        self.me.heartbeat = max(self.me.heartbeat, time.time_ns() // 1_000_000)
         self.peers: dict[str, Peer] = {me.id: me}
         self.fail_after = fail_after
         self.accept = lambda entry: True  # which gossip to believe (see domain.py)
