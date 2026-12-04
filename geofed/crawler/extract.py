@@ -382,6 +382,13 @@ def _jsonld_events(objects: list[dict], page_url: str) -> list[Event]:
             continue
         name = _clean(o.get("name"))
         start = norm_iso(_first(o.get("startDate")))
+        # the dates it actually happens on: some sites put the date the item was created in
+        # startDate (visitvught.nl: 2022 for a run in December 2026) and the real ones in eventSchedule
+        sched = o.get("eventSchedule")
+        sched = sorted(d for d in (norm_iso(_first(x.get("startDate"))) for x in
+                                   (sched if isinstance(sched, list) else [sched]) if isinstance(x, dict)) if d)
+        if sched and (not start or start[:10] < sched[0][:10]):
+            start = sched[0]
         if not name or not start:
             continue
         ev = Event(name, start, norm_iso(_first(o.get("endDate"))),

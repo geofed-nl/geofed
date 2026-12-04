@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections import defaultdict
@@ -442,7 +443,7 @@ class Node:
                 bbox=BBox(*q.bbox) if q.bbox else None,
                 circle=tuple(q.circle) if q.circle else None,
                 near=tuple(q.near) if q.near else None,
-                half_life_km=q.half_life_km, k=q.k,
+                half_life_km=q.half_life_km, k=q.k * 2,  # room for the duplicates merge_hits drops
                 groups=[[(t, w) for t, w in g] for g in q.groups] if q.groups else None,
                 kind=q.kind, date_from=q.date_from, sort=q.sort,
                 today=dt.date.fromisoformat(q.today) if q.today else None, past_events=q.past_events,
@@ -452,6 +453,7 @@ class Node:
                 h["site_types"] = self.sites.types_of_doc(h.get("id", ""))  # overheid, nieuws, …
                 if not h.get("location"):
                     h["area"] = self.id  # about the whole gemeente
+            hits = merge_hits(hits, q.sort, q.k)  # one event found on several websites: once
             return {"hits": hits, "nodes": {self.id: {
                 "status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1), "hits": len(hits)}}}
         parts, nodes = await self._fan_out(q, "/internal/search")
@@ -494,11 +496,20 @@ class Node:
         }
 
 
+def _same(h: dict) -> str:
+    """What makes two hits the same: one document, or one event (the same name on the same day,
+    from an agenda, the event's own page and the organiser's website)."""
+    if h.get("kind") == "event" and h.get("date"):
+        return "event|" + " ".join(re.findall(r"\w+", (h.get("title") or "").lower())) + "|" + h["date"][:10]
+    return h["id"]
+
+
 def merge_hits(hits: list[dict], sort: str, k: int) -> list[dict]:
     best: dict[str, dict] = {}
     for h in hits:
-        if h["id"] not in best or h["score"] > best[h["id"]]["score"]:
-            best[h["id"]] = h
+        key = _same(h)
+        if key not in best or h["score"] > best[key]["score"]:
+            best[key] = h
     if sort == "newest":
         return sorted(best.values(), key=lambda h: (h.get("date") or "", h["score"]), reverse=True)[:k]
     if sort == "soonest":

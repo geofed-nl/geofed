@@ -429,7 +429,9 @@ class Crawler:
                 self.stats.events_elsewhere += 1
                 continue
             lat, lon, place, how = placed
-            key = f"{site.host}|{_norm_name(ev.name)}|{(ev.start or '')[:16]}"
+            # one event, one id: by its own page, not by the website entry that found it (a website
+            # listed under two names, or an agenda and the event's page, give the same document)
+            key = f"{ev.url or page.url}|{_norm_name(ev.name)}|{(ev.start or '')[:16]}"
             body = ev.description or (page.main_text if page.kind == "event" else "")
             if ev.venue and ev.venue not in body:
                 body = f"{body}\n{ev.venue}".strip()

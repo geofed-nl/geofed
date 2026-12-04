@@ -615,6 +615,13 @@ class SiteManager:
             state = CrawlState(data=s.get("crawl_state") or {}, revisit_hours=prof["revisit"])
             # crawled before state was kept: old documents this crawl does not produce again go
             legacy = set(s.get("doc_ids", [])) if not state.pages else set()
+            if local:
+                # from before crawls stayed on their website: pages of other listed websites that a
+                # followed link brought in (those websites are crawled, and found, by their own entry)
+                for u in [u for u in state.pages if host_of(u) in others]:
+                    state.pages.pop(u)
+                legacy |= {d for d in s.get("doc_ids", []) if d in self.node.index.docs
+                           and host_of(self.node.index.docs[d].data.get("url")) in others}
             if not local:
                 # from before general websites: pages a followed link brought in from other websites
                 legacy |= {d for d in s.get("doc_ids", []) if d in self.node.index.docs
