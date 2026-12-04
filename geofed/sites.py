@@ -211,8 +211,29 @@ class SiteManager:
         return out
 
     def list(self) -> list[dict]:
-        return [self.public(s) for s in sorted(
-            self.sites.values(), key=lambda s: ((s.get("name") or s["host"]).lower(), s["added"]))]
+        out = []
+        for s in sorted(self.sites.values(), key=lambda s: ((s.get("name") or s["host"]).lower(), s["added"])):
+            p = self.public(s)
+            p["same_as"] = self.same_as(s)
+            out.append(p)
+        return out
+
+    def same_as(self, s: dict) -> list[dict]:
+        """The other entries that are the same website: one redirects to the other, both redirect
+        to the same address, or they share a host (http/https, with/without www). Entries limited
+        to a path (a section of a big site) are their own thing."""
+        def hosts(x: dict) -> set[str]:
+            return {x["host"], *x.get("aliases", [])}
+        if s.get("scope") or s.get("local") is False:
+            return []
+        out = []
+        for o in self.sites.values():
+            if o["id"] == s["id"] or o.get("scope") or o.get("local") is False or not hosts(s) & hosts(o):
+                continue
+            how = ("redirects" if o["host"] in s.get("aliases", []) else
+                   "redirected" if s["host"] in o.get("aliases", []) else "same")
+            out.append({"id": o["id"], "name": o.get("name") or o["host"], "host": o["host"], "how": how})
+        return out
 
     # ---- which site a document belongs to -------------------------------
     def _match(self, url: str | None) -> dict | None:
@@ -638,6 +659,10 @@ class SiteManager:
                     await self._delete_ids(sorted(legacy - state.doc_ids()))
                 if local:
                     self._collect(s, crawler.suggested)
+                    if stats.fetched:  # the other hosts its pages redirected to (bezoekvught.nl → visitvught.nl)
+                        mine = crawler.sites.get(s["host"])
+                        s["aliases"] = sorted(h for h, x in crawler.sites.items()
+                                              if mine is not None and x is mine and h != s["host"])
                 if not local:
                     s["state"] = "done"  # no new articles about the gemeente is a normal outcome
                 elif stats.fetched == 0 and not (stats.not_modified or stats.not_due):

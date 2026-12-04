@@ -96,3 +96,27 @@ def test_pages_of_another_listed_website_left_from_following_links_are_removed(n
 
     asyncio.run(go())
     assert "old" not in node.index.docs
+
+
+def test_a_website_that_redirects_to_another_in_the_list_is_shown_as_the_same(node):
+    def redirecting(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "bezoek.example":
+            return httpx.Response(301, headers={"location": "https://www.visit.example" + request.url.path})
+        return handler(request)
+    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(redirecting),
+                                                          follow_redirects=True)
+
+    async def go():
+        node.http = httpx.AsyncClient()
+        a = node.sites.add(SiteIn(url="visit.example", name="Visit", types=["evenementen"]))
+        await node.sites.tasks[a["id"]]
+        b = node.sites.add(SiteIn(url="bezoek.example", types=["evenementen"]))
+        await node.sites.tasks[b["id"]]
+        node.sites.add(SiteIn(url="anders.example", crawl=False))
+        return a, b
+
+    a, b = asyncio.run(go())
+    same = {s["host"]: s["same_as"] for s in node.sites.list()}
+    assert same["bezoek.example"] == [{"id": a["id"], "name": "Visit", "host": "visit.example", "how": "redirects"}]
+    assert same["visit.example"] == [{"id": b["id"], "name": "bezoek.example", "host": "bezoek.example", "how": "redirected"}]
+    assert same["anders.example"] == []
