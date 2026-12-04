@@ -393,3 +393,41 @@ def test_excluded_sites_can_be_allowed_back_or_forgotten(node):
             node.sites.forget("https://twee.example/")
 
     asyncio.run(go())
+
+
+def test_every_event_on_a_calendar_page_gets_its_own_venue(node):
+    """A calendar (The Events Calendar, as on klender.helvoirt.net): each event's venue address is looked up."""
+    venues = [(f"Straat {i}", "5268 AA", "Helvoirt", (round(51.630 + i / 10000, 4), 5.230)) for i in range(15)]
+    venues.append(("De Lind 79A", "5061 HV", "Oisterwijk", (51.58, 5.19)))  # outside the gemeente: dropped
+    events = [{"@context": "https://schema.org", "@type": "Event", "name": f"Activiteit {i}",
+               "startDate": f"2099-12-{i + 1:02d}T19:30:00+01:00",
+               "location": {"@type": "Place", "name": f"Zaal {i}", "address": {
+                   "@type": "PostalAddress", "streetAddress": street, "postalCode": pc, "addressLocality": town}}}
+              for i, (street, pc, town, _) in enumerate(venues)]
+    page = ("<html><head><title>Klender</title><script type=\"application/ld+json\">" + json.dumps(events) +
+            "</script></head><body><h1>Evenementen</h1><p>Agenda Helvoirt</p></body></html>")
+    spots = {f"{street}, {pc} {town}": pt for street, pc, town, pt in venues}
+
+    def handler(request):
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        return httpx.Response(200, text=page, headers={"content-type": "text/html"}) if request.url.path == "/" \
+            else httpx.Response(404)
+    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def locate(address, region):
+        pt = spots.get(address)
+        return pt if pt and region.contains(*pt) else None
+    node.geocoder.locate = locate
+
+    async def go():
+        node.http = httpx.AsyncClient()
+        s = node.sites.add(SiteIn(url="klender.example", types=["evenementen"]))
+        await node.sites.tasks[s["id"]]
+        return node.sites.get(s["id"])
+
+    s = asyncio.run(go())
+    evs = {d.data["title"]: d for d in (node.index.docs[i] for i in s["doc_ids"]) if d.data.get("kind") == "event"}
+    assert len(evs) == 15 and "Activiteit 15" not in evs          # Oisterwijk is not Vught
+    for i in range(15):
+        assert (evs[f"Activiteit {i}"].lat, evs[f"Activiteit {i}"].lon) == venues[i][3]

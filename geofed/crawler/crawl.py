@@ -47,6 +47,7 @@ Sink = Callable[[list[dict]], Awaitable[None]]
 Deleter = Callable[[list[str]], Awaitable[None]]
 WARM_PAGES = 8  # pages a site needs before its boilerplate is known and its documents are released
 FEED_ACCEPT = "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.9, */*;q=0.5"
+MAX_EVENT_LOOKUPS = 40  # event venues looked up per page (a calendar page lists many)
 
 
 @dataclass
@@ -384,9 +385,11 @@ class Crawler:
                     self.stats.addresses += 1
                     log.info("%s: located at its address %s", site.host, a)
                     break
+        # every event at its own venue: a calendar page lists many, each with its address
+        # (looked up once per address and cached, one request a second)
         asked = 0
         for ev in page.events:
-            if ev.geo or not ev.street or asked >= 10:
+            if ev.geo or not ev.street or asked >= MAX_EVENT_LOOKUPS:
                 continue
             a = ", ".join(x for x in (ev.street, " ".join(x for x in (ev.postal_code, ev.locality) if x)) if x)
             asked += 1
