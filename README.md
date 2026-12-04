@@ -203,12 +203,8 @@ Put the federation under one domain, with names following the tree: `geofed.nl` 
 
 ## License
 
-© 2026 Milo van der Linden. geofed is licensed under [Creative Commons Attribution-NonCommercial-ShareAlike 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) (CC BY-NC-SA 4.0); the full text is in [LICENSE](LICENSE). You may use, change and share it if you:
+© 2026 Milo van der Linden. geofed is licensed under the [European Union Public Licence v1.2](https://interoperable-europe.ec.europa.eu/collection/eupl/eupl-text-eupl-12) (EUPL-1.2); the full text is in [LICENSE](LICENSE). The EUPL is available with equal legal force in all EU languages, including [Dutch](https://interoperable-europe.ec.europa.eu/collection/eupl/eupl-text-eupl-12).
 
-- **name the source:** credit geofed and its author, and link to the license;
-- **don't use it commercially:** nothing primarily intended for commercial advantage or payment;
-- **give back:** share your changed versions under this same license.
-
-For commercial use, ask the author.
+In short: anyone may use, change and share geofed, including commercially. Whoever distributes geofed, or runs a changed version that others use over the network (such as a node), must publish the source code of their changes under the EUPL. Improvements are welcome back here as pull requests.
 
 Third-party data keeps its own license: `regions/vught-pdok.geojson` is from PDOK (Kadaster), and the map tiles are from OpenFreeMap / OpenStreetMap (ODbL).
