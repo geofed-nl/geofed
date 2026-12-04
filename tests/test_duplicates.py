@@ -141,3 +141,29 @@ def test_a_website_that_redirects_to_another_in_the_list_is_an_alias_and_not_ind
         await node.sites.remove(b["id"])
     asyncio.run(remove())
     assert held in node.index.docs                            # removing the alias removes nothing
+
+
+def test_a_subdomain_with_its_own_entry_is_crawled(node):
+    """klender.helvoirt.net next to helvoirt.net: not part of it, so not skipped."""
+    async def go():
+        node.http = httpx.AsyncClient()
+        node.sites.add(SiteIn(url="helvoirt.example", crawl=False))
+        k = node.sites.add(SiteIn(url="klender.helvoirt.example", types=["evenementen"]))
+        await node.sites.tasks[k["id"]]
+        return node.sites.get(k["id"])
+
+    k = asyncio.run(go())
+    assert k["state"] == "done" and k["doc_ids"]
+
+
+def test_a_website_under_an_excluded_domain_says_why_it_is_not_crawled(node):
+    async def go():
+        node.http = httpx.AsyncClient()
+        h = node.sites.add(SiteIn(url="helvoirt.example", crawl=False))
+        await node.sites.remove(h["id"])                     # excluded, with its subdomains
+        k = node.sites.add(SiteIn(url="klender.helvoirt.example", types=["evenementen"]))
+        await node.sites.tasks[k["id"]]
+        return node.sites.get(k["id"])
+
+    k = asyncio.run(go())
+    assert k["state"] == "error" and "uitgesloten of overgeslagen" in k["error"]
