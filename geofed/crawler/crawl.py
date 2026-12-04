@@ -136,7 +136,8 @@ class Crawler:
         self.batch: list[dict] = []
         self.stats = CrawlStats()
         self._n = 0
-        self.skip_hosts = set(self.c.get("skip_hosts", []))
+        self.skip_hosts = set(self.c.get("skip_hosts", []))  # with their subdomains (facebook.com)
+        self.other_hosts = set(self.c.get("other_hosts", []))  # exactly these: other entries of the list
         self.feed_dates: dict[str, str | None] = {}
         self.feeds_done: set[str] = set()
         self.emitted: set[str] = set()
@@ -150,7 +151,8 @@ class Crawler:
 
     # ---- frontier -----------------------------------------------------
     def _skipped_host(self, host: str) -> bool:
-        return any(host == s or host.endswith("." + s) for s in self.skip_hosts)
+        # an entry of its own is skipped by its exact host: klender.helvoirt.net is not part of helvoirt.net
+        return host in self.other_hosts or any(host == s or host.endswith("." + s) for s in self.skip_hosts)
 
     def add_site(self, seed: SiteSeed, enqueue: bool = True, force: bool = False) -> Site | None:
         """force: add even beyond max_sites (embedded pages belong to a site already in the crawl)."""

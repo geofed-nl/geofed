@@ -602,9 +602,11 @@ class SiteManager:
             self._save()
             local = bool(s.get("local", True))
             others = {x["host"] for x in self.sites.values() if x["id"] != s["id"] and x["host"] != s["host"]}
-            cfg = {"crawl": {**self.crawl_cfg, "max_sites": 1,  # this website only (+ pages it embeds)
-                             "skip_hosts": sorted(set(self.crawl_cfg.get("skip_hosts", [])) | others
-                                                  | {e["host"] for e in self.excluded})}}
+            # this website only (+ pages it embeds): the other entries are crawled by their own entry,
+            # excluded websites not at all (an excluded section, like /lokaal/helvoirt, is not the whole site)
+            cfg = {"crawl": {**self.crawl_cfg, "max_sites": 1, "other_hosts": sorted(others),
+                             "skip_hosts": sorted(set(self.crawl_cfg.get("skip_hosts", []))
+                                                  | {e["host"] for e in self.excluded if not e.get("scope")})}}
             if getattr(self.node, "settings", None):
                 cfg["crawl"]["user_agent"] = self.node.settings.user_agent()  # as the node's owner set it
             # local: pages default to the site's location; regional: only pages about the gemeente
@@ -686,6 +688,10 @@ class SiteManager:
                     s["state"] = "alias"
                 elif not local:
                     s["state"] = "done"  # no new articles about the gemeente is a normal outcome
+                elif stats.sites == 0:  # not a single request: the website itself is on the skip list
+                    s["state"] = "error"
+                    s["error"] = ("Niet gecrawld: deze website valt onder een uitgesloten of overgeslagen "
+                                  "website. Er is geen verzoek naar de site gedaan.")
                 elif stats.fetched == 0 and not (stats.not_modified or stats.not_due):
                     s["state"] = "error"
                     s["error"] = (
