@@ -1,0 +1,149 @@
+"""A node's own region, changeable at runtime: its outline (GeoJSON) and its name.
+
+GEOFED_REGION is the original. An outline or name set on the settings page is saved as
+region.geojson in the node's data dir and wins over the original until it is reset.
+The name lives in the GeoJSON's properties ("name"), where every node reads it from;
+gossip carries the new region to the other nodes.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+from pathlib import Path
+
+from .geo import Region
+
+MAX_VERTICES = 100_000
+MAX_NAME = 120
+
+
+class AreaError(ValueError):
+    pass
+
+
+def _polygons(g: dict) -> list[list[list]]:
+    """Every polygon (a list of rings) in a Polygon, MultiPolygon, Feature or FeatureCollection."""
+    if not isinstance(g, dict):
+        raise AreaError("geen GeoJSON-object")
+    t = g.get("type")
+    if t == "FeatureCollection":
+        return [p for f in g.get("features") or [] for p in _polygons(f)]
+    if t == "Feature":
+        return _polygons(g.get("geometry") or {})
+    if t == "GeometryCollection":
+        return [p for x in g.get("geometries") or [] for p in _polygons(x)]
+    if t == "Polygon":
+        return [g.get("coordinates")]
+    if t == "MultiPolygon":
+        return list(g.get("coordinates") or [])
+    if t in ("Point", "MultiPoint", "LineString", "MultiLineString"):
+        return []  # e.g. a label point next to the outline
+    raise AreaError(f"onbekend GeoJSON-type {t!r}")
+
+
+def _ring(ring) -> list[list[float]]:
+    if not isinstance(ring, list):
+        raise AreaError("een ring moet een lijst met coördinaten zijn")
+    out = []
+    for pt in ring:
+        if not (isinstance(pt, (list, tuple)) and len(pt) >= 2
+                and all(isinstance(v, (int, float)) and math.isfinite(v) for v in pt[:2])):
+            raise AreaError(f"ongeldige coördinaat {pt!r}")
+        lon, lat = float(pt[0]), float(pt[1])
+        if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+            raise AreaError(f"coördinaat buiten de wereld: {lon}, {lat} (verwacht lengtegraad, breedtegraad)")
+        p = [round(lon, 7), round(lat, 7)]
+        if not out or out[-1] != p:
+            out.append(p)
+    if out and out[0] != out[-1]:
+        out.append(out[0])  # close it
+    if len(out) < 4:
+        raise AreaError("een vlak heeft minstens drie hoekpunten nodig")
+    return out
+
+
+def geometry_of(g: dict) -> dict:
+    """A clean Polygon or MultiPolygon from whatever GeoJSON was given."""
+    polys = [[_ring(r) for r in poly] for poly in _polygons(g) if poly]
+    if not polys:
+        raise AreaError("de GeoJSON bevat geen vlak (Polygon of MultiPolygon)")
+    n = sum(len(r) for p in polys for r in p)
+    if n > MAX_VERTICES:
+        raise AreaError(f"te veel hoekpunten ({n}); maximaal {MAX_VERTICES}, vereenvoudig de contour eerst")
+    return ({"type": "Polygon", "coordinates": polys[0]} if len(polys) == 1
+            else {"type": "MultiPolygon", "coordinates": polys})
+
+
+def vertices(region: Region) -> int:
+    return sum(len(r) - 1 for p in region.polygons for r in p)
+
+
+def name_of(geojson: dict) -> str:
+    feats = (geojson.get("features") if geojson.get("type") == "FeatureCollection"
+             else [geojson] if geojson.get("type") == "Feature" else [])
+    return next(((f.get("properties") or {}).get("name") for f in feats
+                 if (f.get("properties") or {}).get("name")), "")
+
+
+def properties_of(geojson: dict) -> dict:
+    feats = (geojson.get("features") if geojson.get("type") == "FeatureCollection"
+             else [geojson] if geojson.get("type") == "Feature" else [])
+    return copy.deepcopy(next((f.get("properties") for f in feats if f.get("properties")), {}) or {})
+
+
+class AreaStore:
+    def __init__(self, node, path: str | None):
+        self.node = node
+        self.path = Path(path) if path else None
+        self.original = node.cfg.region
+        self.custom = False
+        if self.path and self.path.exists():
+            try:
+                self._apply(Region(json.loads(self.path.read_text(encoding="utf-8"))))
+                self.custom = True
+            except (ValueError, KeyError) as exc:
+                raise RuntimeError(f"{self.path}: not a usable region ({exc}); fix or delete it") from exc
+
+    def _apply(self, region: Region) -> None:
+        self.node.cfg.region = region
+        self.node.registry.me.region = region  # gossip passes it on
+
+    def info(self) -> dict:
+        r = self.node.cfg.region
+        return {"name": name_of(r.geojson) or self.node.id, "original_name": name_of(self.original.geojson),
+                "custom": self.custom, "vertices": vertices(r), "polygons": len(r.polygons),
+                "geojson": r.geojson}
+
+    def update(self, geojson: dict | None = None, name: str | None = None) -> dict:
+        current = self.node.cfg.region.geojson
+        props = properties_of(current)
+        if name is not None:
+            name = " ".join(name.split())
+            if not name or len(name) > MAX_NAME:
+                raise AreaError(f"naam: 1 tot {MAX_NAME} tekens")
+            props["name"] = props["name:nl"] = name
+        geometry = geometry_of(geojson) if geojson is not None else geometry_of(current)
+        feature = {"type": "Feature", "properties": props, "geometry": geometry}
+        try:
+            region = Region(feature)
+        except ValueError as exc:
+            raise AreaError(str(exc)) from exc
+        if region.area <= 0:
+            raise AreaError("de contour heeft geen oppervlakte")
+        self._apply(region)
+        self.custom = True
+        if self.path:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(feature, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.path)
+        return self.info()
+
+    def reset(self) -> dict:
+        """Back to GEOFED_REGION: outline and name."""
+        self._apply(self.original)
+        self.custom = False
+        if self.path and self.path.exists():
+            self.path.unlink()
+        return self.info()

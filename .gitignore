@@ -1,0 +1,9 @@
+# local state: indexes, crawl lists, contact details, admin password hash
+data/
+*.jsonl
+admin.json
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env

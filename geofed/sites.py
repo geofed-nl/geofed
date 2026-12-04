@@ -1,0 +1,543 @@
+"""The crawl list of a gemeente node: one list of websites, crawled by the node itself.
+
+Every entry is the same kind of thing, however it got there: added on the Sites page,
+imported once from the crawl config's seeds (GEOFED_CRAWL_CONFIG and its .seeds.json,
+when the config's "name" is this node), or created for a website whose documents
+arrived from the command-line crawler. After that the list is what counts: the config
+is not read again, and every entry can be edited, crawled and removed in the same way.
+
+An entry is either
+* local (default): the crawl stays on the website and every page belongs to this
+  gemeente; a page without its own location inside the gemeente is placed at the
+  site's location (its pin, or the gemeente's centre);
+* regional: the crawl also follows links to other websites (external_max_sites, each
+  external_max_pages_per_site), and on every website only pages about this gemeente
+  are kept, placed by their coordinates, postcode or place names. Websites that have
+  their own entry, or are excluded, are left to that entry.
+
+Removing an entry deletes its documents and keeps the site out (also out of
+command-line crawls) until it is added again or allowed again.
+
+The list is a JSON file (GEOFED_SITES_FILE, default <GEOFED_DATA_DIR>/sites.json).
+Crawl settings come from the "crawl" section of GEOFED_CRAWL_CONFIG if set.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+import uuid
+from collections import Counter
+from pathlib import Path
+from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Callable
+
+import httpx
+from pydantic import BaseModel, Field
+
+from .crawler.crawl import Crawler
+from .crawler.state import CrawlState
+from .crawler.discover import SiteSeed
+from .crawler.extract import normalize_url
+from .crawler.geoparse import Gazetteer, PinnedPlacer
+
+if TYPE_CHECKING:
+    from .node import Node
+
+log = logging.getLogger("geofed.sites")
+
+DEFAULT_CRAWL = {
+    "max_sites": 1, "max_pages_per_site": 50, "max_depth": 3, "follow_external": False,
+    "external_min_relevance": 3, "min_relevance": 1, "per_host_delay_s": 1.0, "concurrency": 4,
+    "timeout_s": 15, "max_bytes": 2_000_000, "user_agent": "geofed-crawler/0.1", "skip_hosts": [],
+    # a regional entry follows links to other websites: at most this many, this many pages each
+    "external_max_sites": 15, "external_max_pages_per_site": 20,
+}
+
+
+class SiteIn(BaseModel):
+    url: str
+    name: str = ""
+    lat: float | None = Field(None, ge=-90, le=90)
+    lon: float | None = Field(None, ge=-180, le=180)
+    max_pages: int | None = Field(None, ge=1, le=5000)
+    scope: str | None = None   # only crawl paths under this prefix, e.g. /nieuws
+    local: bool = True         # False: a regional site, keep only pages about this gemeente
+    crawl: bool = True         # start crawling right away
+
+
+class SiteEdit(BaseModel):
+    """Change an entry; fields left out stay as they are. lat/lon null: back to the centre."""
+    name: str | None = None
+    local: bool | None = None
+    max_pages: int | None = Field(None, ge=1, le=5000)
+    scope: str | None = None
+    lat: float | None = Field(None, ge=-90, le=90)
+    lon: float | None = Field(None, ge=-180, le=180)
+
+
+class SiteError(ValueError):
+    pass
+
+
+def _crawl_config() -> dict:
+    path = os.environ.get("GEOFED_CRAWL_CONFIG")
+    return json.loads(Path(path).read_text(encoding="utf-8")) if path and Path(path).exists() else {}
+
+
+def crawl_settings() -> dict:
+    return {**DEFAULT_CRAWL, **_crawl_config().get("crawl", {})}
+
+
+def config_seeds() -> list[dict]:
+    """The seed sites of the crawl config: its "seeds" list and the discovered .seeds.json."""
+    path = os.environ.get("GEOFED_CRAWL_CONFIG")
+    out = list(_crawl_config().get("seeds", []))
+    seeds_file = Path(path).with_suffix(".seeds.json") if path else None
+    if seeds_file and seeds_file.exists():
+        out += json.loads(seeds_file.read_text(encoding="utf-8"))
+    return out
+
+
+def host_of(url: str | None) -> str:
+    h = (urlsplit(url or "").hostname or "").lower()
+    return h[4:] if h.startswith("www.") else h
+
+
+def venue_gazetteer(region, node_id: str | None = None) -> Gazetteer | None:
+    """The crawl config's place names and postcodes, if that config is about this region
+    (its "name" is this node, or its region file is this region): used to place pages of
+    regional sites and to drop events whose venue is elsewhere."""
+    cfg = _crawl_config()
+    if not cfg.get("gazetteer"):
+        return None
+    if not (node_id and cfg.get("name") == node_id):  # the outline may have been edited since
+        rf = cfg.get("region_file")
+        if not rf or not Path(rf).exists() or json.loads(Path(rf).read_text(encoding="utf-8")) != region.geojson:
+            return None
+    return Gazetteer(cfg["gazetteer"], region)
+
+
+def name_gazetteer(node) -> Gazetteer:
+    """Without a crawl config for this gemeente: its own name as the only place name,
+    so a page about the gemeente can still be told from one that is not."""
+    name = node.registry.me.name
+    for prefix in ("Gemeente ", "gemeente "):
+        name = name.removeprefix(prefix)
+    # recognised by name only: a page that names the gemeente is about it, but that gives no position
+    return Gazetteer({"places": {name: None}}, node.cfg.region)
+
+
+EVIDENCE = ("geo:jsonld", "geo:postcode")  # a page that says where it is (coordinates, postcode)
+# (a postal address the crawler found on the site is stronger still: see "address" on an entry)
+AREA_VERSION = 1  # sites.json written since locations are only set from clear evidence
+
+
+class SiteManager:
+    def __init__(self, node: "Node", path: str | None, crawl_cfg: dict | None = None,
+                 client_factory: Callable[[], httpx.AsyncClient] | None = None, parallel: int = 2):
+        self.node = node
+        self.path = Path(path) if path else None
+        self.crawl_cfg = {**crawl_settings(), **(crawl_cfg or {})}  # overrides on top of defaults
+        self.client_factory = client_factory
+        self.sites: dict[str, dict] = {}
+        self.excluded: list[dict] = []          # removed sites: {url, host, scope, name, at}
+        self.config_imported = False            # the config's seeds are copied into the list once
+        self.area_version = AREA_VERSION
+        self.doc_site: dict[str, str] = {}      # document id → site id
+        self.running: dict[str, Crawler] = {}
+        self.tasks: dict[str, asyncio.Task] = {}
+        self._sem = asyncio.Semaphore(parallel)
+        if self.path and self.path.exists():
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, list):           # older files: just the list of manual sites
+                data = {"sites": data}
+            sites = data.get("sites", [])
+            # files from before the single list: config seeds were in it already
+            self.config_imported = data.get("config_imported", any(s.get("source") == "config" for s in sites))
+            for s in sites:
+                if s.get("state") in ("queued", "crawling"):
+                    s["state"] = "interrupted"
+                s.pop("source", None)
+                s.setdefault("local", True)
+                s.setdefault("host", host_of(s["url"]))
+                self.sites[s["id"]] = s
+                for d in s.get("doc_ids", []):
+                    self.doc_site[d] = s["id"]
+            self.excluded = [{k: v for k, v in e.items() if k != "source"} for e in data.get("excluded", [])]
+            self.area_version = data.get("area_version", 0)
+
+    # ---- storage ------------------------------------------------------
+    def _save(self) -> None:
+        if not self.path:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"sites": list(self.sites.values()), "excluded": self.excluded,
+                                   "config_imported": self.config_imported, "area_version": self.area_version},
+                                  ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def public(self, s: dict) -> dict:
+        out = {k: v for k, v in s.items() if k not in ("doc_ids", "crawl_state")}
+        out["doc_count"] = len(s.get("doc_ids", []))
+        if s["id"] in self.running:
+            out["stats"] = dict(self.running[s["id"]].stats.__dict__)
+        return out
+
+    def list(self) -> list[dict]:
+        return [self.public(s) for s in sorted(
+            self.sites.values(), key=lambda s: ((s.get("name") or s["host"]).lower(), s["added"]))]
+
+    # ---- which site a document belongs to -------------------------------
+    def _match(self, url: str | None) -> dict | None:
+        """The site a URL belongs to: same host, the longest matching scope first."""
+        host, path = host_of(url), urlsplit(url or "").path or "/"
+        cands = [s for s in self.sites.values() if s["host"] == host
+                 and (not s.get("scope") or path.startswith(s["scope"]))]
+        return max(cands, key=lambda s: len(s.get("scope") or ""), default=None)
+
+    def is_excluded(self, url: str | None) -> bool:
+        host, path = host_of(url), urlsplit(url or "").path or "/"
+        return any(e["host"] == host and (not e.get("scope") or path.startswith(e["scope"]))
+                   for e in self.excluded)
+
+    def _new_site(self, url: str, name: str = "", local: bool = True,
+                  lat: float | None = None, lon: float | None = None, scope: str | None = None,
+                  max_pages: int | None = None, state: str = "new") -> dict:
+        # no position unless one is known: then the site is about the whole gemeente
+        pinned = lat is not None and lon is not None
+        s = {"id": uuid.uuid4().hex[:10], "url": url, "host": host_of(url), "name": name,
+             "local": local, "lat": round(lat, 6) if pinned else None, "lon": round(lon, 6) if pinned else None,
+             "pinned": pinned, "max_pages": max_pages, "scope": scope, "added": time.time(),
+             "state": state, "last_crawl": None, "last_stats": None, "error": None, "doc_ids": []}
+        self.sites[s["id"]] = s
+        return s
+
+    def _attach(self, s: dict, doc_id: str) -> None:
+        old = self.doc_site.get(doc_id)
+        if old == s["id"]:
+            return
+        if old in self.sites:
+            ids = self.sites[old].setdefault("doc_ids", [])
+            if doc_id in ids:
+                ids.remove(doc_id)
+        s.setdefault("doc_ids", []).append(doc_id)
+        self.doc_site[doc_id] = s["id"]
+
+    def adopt(self, docs: list[dict]) -> None:
+        """Documents that arrived without a site (e.g. from the command-line crawler): attach
+        each to the entry for its website, creating one if needed."""
+        changed = False
+        for d in docs:
+            if d["id"] in self.doc_site or not d.get("url"):
+                continue
+            s = self._match(d["url"])
+            if s is None:
+                parts = urlsplit(d["url"])
+                s = self._new_site(f"{parts.scheme}://{parts.netloc}/", state="done",
+                                   local="mentions" not in (d.get("tags") or []))
+            self._attach(s, d["id"])
+            changed = True
+        if changed:
+            self._save()
+
+    def sync(self) -> None:
+        """At startup: copy the crawl config's seeds into the list (once), and give every
+        document in the index that no entry claims an entry for its website."""
+        if not self.node.is_leaf:
+            return
+        # the config's seeds, if the config is for this gemeente (its "name" is this node's id);
+        # like the crawler, a seed is regional unless it says "local"
+        if not self.config_imported and _crawl_config().get("name") == self.node.id:
+            for seed in config_seeds():
+                url = normalize_url(seed["url"])
+                if not url or self.is_excluded(url) or any(x["url"] == url for x in self.sites.values()):
+                    continue
+                self._new_site(url, seed.get("name") or seed.get("note") or "", bool(seed.get("local", False)),
+                               seed.get("lat"), seed.get("lon"), seed.get("scope"), seed.get("max_pages"))
+            self.config_imported = True
+        orphans = [d.data for i, d in self.node.index.docs.items()
+                   if d.owner == self.node.id and i not in self.doc_site]
+        self.adopt(orphans)
+        for s in self.sites.values():  # documents already there: crawled before, from the command line
+            if s["state"] == "new" and s.get("doc_ids"):
+                s["state"] = "done"
+        if self.area_version < AREA_VERSION:
+            self._to_area()
+        for s in self.sites.values():
+            if not s.get("pinned") and not s.get("located"):
+                self._locate(s)
+        self._save()
+
+    def _locate(self, s: dict) -> None:
+        """An entry without a pin gets a position only if its own pages clearly say where the
+        website is: the same coordinates or postcode on its home page, or on several pages.
+        Otherwise it has none: the website is about the whole gemeente."""
+        if s.get("address") and s.get("lat") is not None:  # its own postal address, found and looked up
+            s["located"] = True
+            return
+        docs = [d for d in (self.node.index.docs.get(i) for i in s.get("doc_ids", [])) if d and d.has_location]
+        pts = Counter((d.lat, d.lon) for d in docs if any(t in EVIDENCE for t in d.data.get("tags") or []))
+        home = next((d for d in docs if normalize_url(d.data.get("url") or "") == s["url"]
+                     and any(t in EVIDENCE for t in d.data.get("tags") or [])), None)
+        point, n = pts.most_common(1)[0] if pts else (None, 0)
+        if home is not None:
+            point, n = (home.lat, home.lon), max(n, 2)
+        if point and n >= 2 and s.get("local", True):
+            s["lat"], s["lon"] = point
+        else:
+            s["lat"] = s["lon"] = None
+        s["located"] = bool(s.get("doc_ids"))  # looked at; done again after the next crawl
+
+    def _to_area(self) -> None:
+        """Once, for data from before: pages that were put at a position only for lack of one
+        (the gemeente's centre, or an unpinned site's spot) become about the whole gemeente."""
+        centre = tuple(round(c, 6) for c in self.node.cfg.region.centroid())
+        unpinned = {s["id"] for s in self.sites.values() if not s.get("pinned")}
+        changed = 0
+        for d in list(self.node.index.docs.values()):
+            tags = d.data.get("tags") or []
+            guessed = ("geo:region" in tags                                             # the centre, for lack of a place
+                       or ("geo:pin" in tags and self.doc_site.get(d.id) in unpinned)        # an unpinned site's default spot
+                       or ("geo:site" in tags and d.has_location and (round(d.lat, 6), round(d.lon, 6)) == centre))
+            if guessed and d.has_location:
+                data = {**d.data, "location": None,
+                        "tags": [("geo:area" if t in ("geo:pin", "geo:region") else t) for t in tags]}
+                self.node.index.put(data, d.owner)
+                changed += 1
+        for s in self.sites.values():
+            if not s.get("pinned"):
+                s["located"] = False
+        if changed:
+            log.info("%d documents without a clear position are now about the whole gemeente", changed)
+        self.area_version = AREA_VERSION
+
+    # ---- editing ------------------------------------------------------
+    def _owns(self, lat: float, lon: float) -> bool:
+        # inside our own polygon, and not inside a smaller overlapping gemeente (that one would own it)
+        owner = self.node.registry.owner_for_point(lat, lon)
+        return self.node.cfg.region.contains(lat, lon) and owner is not None and owner.id == self.node.id
+
+    def _gemeente_only(self) -> None:
+        if not self.node.is_leaf:
+            raise SiteError(f"{self.node.id!r} is an aggregator: crawls run on the gemeente's own node")
+
+    def add(self, body: SiteIn) -> dict:
+        self._gemeente_only()
+        raw = body.url.strip()
+        url = normalize_url(raw if "://" in raw else "https://" + raw)
+        if not url:
+            raise SiteError(f"not a crawlable http(s) URL: {body.url!r}")
+        if any(s["url"] == url for s in self.sites.values()):
+            raise SiteError(f"{url} is already in the list for {self.node.id}")
+        self._check_pin(body.lat, body.lon)
+        # adding a site overrides an earlier removal of it
+        self.excluded = [e for e in self.excluded if e["host"] != host_of(url)]
+        s = self._new_site(url, body.name.strip(), body.local, body.lat, body.lon,
+                           _scope(body.scope), body.max_pages)
+        self._save()
+        if body.crawl:
+            self.start(s["id"])
+        return self.public(s)
+
+    def _check_pin(self, lat: float | None, lon: float | None) -> None:
+        if (lat is None) != (lon is None):
+            raise SiteError("give both lat and lon, or neither")
+        if lat is None:
+            return
+        if not self._owns(lat, lon):
+            owner = self.node.registry.owner_for_point(lat, lon)
+            where = (f"belongs to region {owner.id!r}" if owner and owner.id != self.node.id
+                     else "lies outside the region")
+            raise SiteError(f"point {lat:.5f},{lon:.5f} {where}, not {self.node.id!r}; "
+                            "pick a location inside this region")
+
+    def edit(self, site_id: str, body: SiteEdit) -> dict:
+        """Change an entry's settings; they apply from its next crawl."""
+        self._gemeente_only()
+        s = self.get(site_id)
+        given = body.model_fields_set
+        if "name" in given:
+            s["name"] = (body.name or "").strip()
+        before = (s.get("local", True), s.get("pinned"), s.get("lat"), s.get("lon"))
+        if "local" in given and body.local is not None:
+            s["local"] = body.local
+        if "max_pages" in given:
+            s["max_pages"] = body.max_pages
+        if "scope" in given:
+            s["scope"] = _scope(body.scope)
+        if given & {"lat", "lon"}:
+            self._check_pin(body.lat, body.lon)
+            if body.lat is not None:
+                s.update(lat=round(body.lat, 6), lon=round(body.lon, 6), pinned=True, located=True)
+                s.pop("address", None)  # a pin set by hand replaces an address found by crawling
+            else:  # no pin: the website's own address if its pages give one, else the whole gemeente
+                s.update(pinned=False)
+                self._locate(s)
+        if (s.get("local", True), s.get("pinned"), s.get("lat"), s.get("lon")) != before:
+            # where pages go has changed: the next crawl indexes every page again, unchanged ones too
+            s.pop("crawl_state", None)
+        self._save()
+        return self.public(s)
+
+    def get(self, site_id: str) -> dict:
+        if site_id not in self.sites:
+            raise KeyError(site_id)
+        return self.sites[site_id]
+
+    async def remove(self, site_id: str, keep_docs: bool = False) -> dict:
+        s = self.get(site_id)
+        task = self.tasks.pop(site_id, None)
+        if task:
+            task.cancel()
+        removed = 0
+        if not keep_docs:
+            for doc_id in s.get("doc_ids", []):
+                await self.node.delete_everywhere(doc_id)
+                removed += 1
+        for doc_id in s.get("doc_ids", []):
+            self.doc_site.pop(doc_id, None)
+        # so a command-line crawl does not bring it back
+        # (its settings are kept, so "Weer toestaan" can put it back as it was)
+        self.excluded.append({"url": s["url"], "host": s["host"], "scope": s.get("scope"),
+                              "name": s.get("name", ""), "local": s.get("local", True),
+                              "max_pages": s.get("max_pages"),
+                              "pin": [s["lat"], s["lon"]] if s.get("pinned") else None, "at": time.time()})
+        del self.sites[site_id]
+        self._save()
+        return {"removed": site_id, "docs_removed": removed}
+
+    def include(self, url: str) -> dict:
+        """"Weer toestaan": lift the exclusion and put the site back in the crawl list, with the
+        settings it had (not crawled yet: its pages were deleted when it was removed)."""
+        e = next((x for x in self.excluded if x["url"] == url), None)
+        if e is None:
+            raise KeyError(url)
+        self.excluded.remove(e)
+        s = next((x for x in self.sites.values() if x["url"] == url), None)
+        if s is None:
+            pin = e.get("pin") or [None, None]
+            s = self._new_site(url, e.get("name", ""), e.get("local", True), pin[0], pin[1],
+                               e.get("scope"), e.get("max_pages"))
+        self._save()
+        return {"included": url, "site": self.public(s)}
+
+    def forget(self, url: str) -> dict:
+        """"Definitief verwijderen": drop the record of a removed site. It is no longer listed
+        nor blocked: a later crawl that comes across it may index it again."""
+        before = len(self.excluded)
+        self.excluded = [e for e in self.excluded if e["url"] != url]
+        if len(self.excluded) == before:
+            raise KeyError(url)
+        self._save()
+        return {"forgotten": url}
+
+    # ---- crawling -----------------------------------------------------
+    def start(self, site_id: str, force: bool = True) -> dict:
+        """force: check every known page now. Still incremental: unchanged pages answer
+        304 or hash the same and are not re-indexed; gone pages are removed."""
+        self._gemeente_only()
+        s = self.get(site_id)
+        if site_id in self.tasks and not self.tasks[site_id].done():
+            return self.public(s)
+        s["state"], s["error"] = "queued", None
+        self._save()
+        self.tasks[site_id] = asyncio.create_task(self._crawl(s, force))
+        return self.public(s)
+
+    def start_all(self) -> dict:
+        """Crawl every entry of the list (a few at a time); entries already running are left alone."""
+        self._gemeente_only()
+        started = [sid for sid in list(self.sites)
+                   if not (sid in self.tasks and not self.tasks[sid].done()) and self.start(sid, force=False)]
+        return {"started": len(started)}
+
+    async def _delete_ids(self, ids: list[str]) -> None:
+        for doc_id in ids:
+            await self.node.delete_everywhere(doc_id)
+
+    async def _crawl(self, s: dict, force: bool = True) -> None:
+        async with self._sem:
+            s["state"] = "crawling"
+            self._save()
+            local = bool(s.get("local", True))
+            others = {x["host"] for x in self.sites.values() if x["id"] != s["id"] and x["host"] != s["host"]}
+            cfg = {"crawl": {**self.crawl_cfg,
+                             # local: this website only (+ embedded pages); regional: links to other websites too
+                             "max_sites": 1 if local else 1 + int(self.crawl_cfg["external_max_sites"]),
+                             "follow_external": not local, "promote_local": False,
+                             "skip_hosts": sorted(set(self.crawl_cfg.get("skip_hosts", [])) | others
+                                                  | {e["host"] for e in self.excluded})}}
+            if getattr(self.node, "settings", None):
+                cfg["crawl"]["user_agent"] = self.node.settings.user_agent()  # as the node's owner set it
+            # local: pages default to the site's location; regional: only pages about the gemeente
+            # (a site with no known position has none: the crawler may find its address on the home page)
+            seed = SiteSeed(s["url"], s["name"], s["lat"] if local else None, s["lon"] if local else None,
+                            source="list", local=local, scope=s["scope"], max_pages=s["max_pages"])
+            venues = venue_gazetteer(self.node.cfg.region, self.node.id)
+            gaz = venues or name_gazetteer(self.node)
+            placer = PinnedPlacer((s["lat"], s["lon"]) if s.get("pinned") else None, self._owns) if local else gaz
+
+            async def sink(docs: list[dict]) -> None:
+                r = await self.node.ingest(docs, adopt=False)
+                for d in docs:  # embedded pages (another host) belong to this site too
+                    if d["id"] not in r["rejected"]:
+                        self._attach(s, d["id"])
+
+            # what this site's earlier crawls found, so this one only does new work
+            state = CrawlState(data=s.get("crawl_state") or {})
+            # crawled before state was kept: old documents this crawl does not produce again go
+            legacy = set(s.get("doc_ids", [])) if not state.pages else set()
+            client = self.client_factory() if self.client_factory else None
+            crawler = Crawler(cfg, placer, sink, client,
+                              deleter=self._delete_ids, state=state, force=force,
+                              venues=venues if local else gaz,
+                              geocoder=lambda a: self.node.geocoder.locate(a, self.node.cfg.region))
+            self.running[s["id"]] = crawler
+            try:
+                stats = await crawler.run([seed], progress_every=30)
+                s["last_stats"] = dict(stats.__dict__)
+                if legacy:
+                    await self._delete_ids(sorted(legacy - state.doc_ids()))
+                if stats.fetched == 0 and not (stats.not_modified or stats.not_due):
+                    s["state"] = "error"
+                    s["error"] = (
+                        "De website weigert de crawler (HTTP 403, ook op robots.txt): de beveiliging van "
+                        "de site blokkeert hem, het is geen robots.txt-regel. Alleen de beheerder van de "
+                        "site kan de crawler toelaten." if stats.refused else
+                        "Geblokkeerd door robots.txt." if stats.robots_blocked else
+                        "Geen pagina's opgehaald: site onbereikbaar of geen HTML.")
+                else:
+                    s["state"] = "done"
+            except asyncio.CancelledError:
+                s["state"] = "cancelled"
+                raise
+            except Exception as exc:
+                log.exception("crawl of %s failed", s["url"])
+                s["state"], s["error"] = "error", f"{type(exc).__name__}: {exc}"
+            finally:
+                s["crawl_state"] = state.to_dict()
+                for doc_id in s.get("doc_ids", []):
+                    if self.doc_site.get(doc_id) == s["id"]:
+                        del self.doc_site[doc_id]
+                s["doc_ids"] = []
+                for doc_id in sorted(state.doc_ids()):
+                    self._attach(s, doc_id)
+                found = next((x for x in crawler.sites.values() if x.seed is seed), None)
+                if found and found.address and not s.get("pinned"):  # its own postal address, looked up
+                    s.update(lat=found.seed.lat, lon=found.seed.lon, address=found.address, located=True)
+                if not s.get("pinned"):
+                    self._locate(s)  # the website's address, if its pages now give one
+                self.running.pop(s["id"], None)
+                s["last_crawl"] = time.time()
+                if s["id"] in self.sites:
+                    self._save()
+                await crawler.client.aclose()
+
+
+def _scope(scope: str | None) -> str | None:
+    scope = (scope or "").strip() or None
+    return scope if not scope or scope.startswith("/") else "/" + scope

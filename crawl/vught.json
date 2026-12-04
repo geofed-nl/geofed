@@ -1,0 +1,60 @@
+{
+  "name": "vught",
+  "description": "All websites relevant to gemeente Vught (Vught, Cromvoirt, Helvoirt), Noord-Brabant",
+  "region_file": "regions/vught.geojson",
+
+  "boundary": {
+    "nominatim_query": "Gemeente Vught, Noord-Brabant, Nederland",
+    "osm_admin_level": 8,
+    "osm_name": "Vught"
+  },
+
+  "gazetteer": {
+    "places": {
+      "Vught":     [51.6535, 5.2900],
+      "Cromvoirt": [51.6608, 5.2319],
+      "Helvoirt":  [51.6317, 5.2306]
+    },
+    "aliases": ["Vughtse", "Vughtenaren", "Helvoirtse", "Cromvoirtse", "Kamp Vught",
+                "Fort Isabella", "Vughtse Heide", "Vughtse Hoeven", "Taalstraat", "Leeuwensteinplein"],
+    "postcodes": {
+      "5261": "Vught", "5262": "Vught", "5263": "Vught", "5264": "Vught",
+      "5266": "Cromvoirt", "5268": "Helvoirt"
+    },
+    "phone_prefixes": ["073"]
+  },
+
+  "discovery": {
+    "osm": true,
+    "wikidata": true,
+    "wikidata_municipality_label": "Vught"
+  },
+
+  "seeds": [
+    {"url": "https://www.vught.nl/", "local": true, "note": "gemeente"},
+    {"url": "https://www.nmkampvught.nl/", "local": true, "note": "Nationaal Monument Kamp Vught"},
+    {"url": "https://www.omroepbrabant.nl/lokaal/vught", "scope": "/lokaal/vught", "note": "regional news, Vught section"},
+    {"url": "https://www.omroepbrabant.nl/lokaal/helvoirt", "scope": "/lokaal/helvoirt"},
+    {"url": "https://www.omroepbrabant.nl/lokaal/cromvoirt", "scope": "/lokaal/cromvoirt"},
+    {"url": "https://nl.wikipedia.org/wiki/Vught", "max_pages": 1},
+    {"url": "https://nl.wikipedia.org/wiki/Helvoirt", "max_pages": 1},
+    {"url": "https://nl.wikipedia.org/wiki/Cromvoirt", "max_pages": 1}
+  ],
+
+  "crawl": {
+    "max_sites": 400,
+    "max_pages_per_site": 50,
+    "max_depth": 3,
+    "follow_external": true,
+    "external_min_relevance": 3,
+    "min_relevance": 1,
+    "per_host_delay_s": 1.0,
+    "concurrency": 8,
+    "timeout_s": 15,
+    "max_bytes": 2000000,
+    "user_agent": "geofed-crawler/0.1 (+https://example.org/geofed; local search for gemeente Vught)",
+    "skip_hosts": ["facebook.com", "instagram.com", "twitter.com", "x.com", "linkedin.com",
+                   "youtube.com", "google.com", "maps.google.com", "goo.gl", "tiktok.com",
+                   "pinterest.com", "whatsapp.com"]
+  }
+}

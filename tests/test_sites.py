@@ -1,0 +1,395 @@
+"""The crawl list of a gemeente node: one list, every entry added, edited, crawled and removed alike."""
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from geofed.node import Config, Node
+from geofed.sites import SiteEdit, SiteError, SiteIn, SiteManager
+
+ROOT = Path(__file__).resolve().parent.parent
+
+PAGES = {
+    "/": "<html><head><title>Vught.nu</title></head><body><p>Nieuws</p>"
+         '<a href="/a">a</a><a href="/b">b</a><a href="https://elders.example/">elders</a>'
+         # coordinates in Amsterdam: outside the region, so the pin must win
+         '<script type="application/ld+json">{"geo":{"latitude":52.37,"longitude":4.9}}</script></body></html>',
+    "/a": "<html><head><title>A</title></head><body><p>Agenda, geen plaatsnaam</p></body></html>",
+    "/b": "<html><head><title>B</title></head><body><p>Bezoek ons"
+          '<meta name="geo.position" content="51.6317;5.2306"></p></body></html>',  # Helvoirt: inside
+}
+
+
+def handler(request: httpx.Request) -> httpx.Response:
+    if request.url.host != "www.vught.example":
+        return httpx.Response(500, text="crawled outside the site")
+    if request.url.path == "/robots.txt":
+        return httpx.Response(404)
+    body = PAGES.get(request.url.path)
+    return httpx.Response(200, text=body, headers={"content-type": "text/html"}) if body else httpx.Response(404)
+
+
+@pytest.fixture
+def node(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEOFED_NODE_ID", "vught")
+    monkeypatch.setenv("GEOFED_REGION", str(ROOT / "regions" / "vught.geojson"))
+    monkeypatch.setenv("GEOFED_DATA_DIR", str(tmp_path))
+    n = Node(Config())
+    n.sites = SiteManager(n, n.cfg.sites_file, {"per_host_delay_s": 0, "concurrency": 2},
+                          client_factory=lambda: httpx.AsyncClient(
+                              transport=httpx.MockTransport(handler), follow_redirects=True))
+    return n
+
+
+def docs_of(node):
+    return {d.data["url"]: d for d in node.index.docs.values()}
+
+
+def test_a_local_site_without_a_known_position_is_about_the_whole_gemeente(node):
+    async def go():
+        node.http = httpx.AsyncClient()
+        s = node.sites.add(SiteIn(url="www.vught.example", name="Vught.nu"))
+        await node.sites.tasks[s["id"]]
+        return node.sites.get(s["id"])
+
+    site = asyncio.run(go())
+    assert site["state"] == "done" and site["url"] == "https://www.vught.example/"
+    docs = docs_of(node)
+    assert set(docs) == {"https://www.vught.example/", "https://www.vught.example/a", "https://www.vught.example/b"}
+    home, a, b = (docs[f"https://www.vught.example/{x}"] for x in ("", "a", "b"))
+    # no clear position (Amsterdam coords ignored, no pin): about the whole gemeente, not its centre
+    assert not home.has_location and home.data["location"] is None
+    assert "geo:area" in home.data["tags"] and "local-site" in home.data["tags"] and not a.has_location
+    assert (b.lat, b.lon) == (51.6317, 5.2306) and "geo:jsonld" in b.data["tags"]  # own coords inside region kept
+    # one page with coordinates does not make them the website's address
+    assert site["lat"] is None and not site["pinned"]
+    assert all(d.owner == "vught" for d in node.index.docs.values())
+    assert len(site["doc_ids"]) == 3
+
+
+def test_validation_recrawl_and_remove(node):
+    async def go():
+        node.http = httpx.AsyncClient()
+        with pytest.raises(SiteError, match="outside the region"):
+            node.sites.add(SiteIn(url="https://x.example/", lat=52.37, lon=4.9))  # Amsterdam
+        with pytest.raises(SiteError, match="not a crawlable"):
+            node.sites.add(SiteIn(url="ftp://x.example/"))
+        s = node.sites.add(SiteIn(url="https://www.vught.example/", lat=51.65, lon=5.29))
+        with pytest.raises(SiteError, match="already"):
+            node.sites.add(SiteIn(url="https://www.vught.example"))
+        await node.sites.tasks[s["id"]]
+        assert docs_of(node)["https://www.vught.example/a"].lat == 51.65  # explicit pin
+
+        # page /a disappears → a re-crawl removes it from the index
+        del PAGES["/a"]
+        try:
+            node.sites.start(s["id"])
+            await node.sites.tasks[s["id"]]
+        finally:
+            PAGES["/a"] = "<html><head><title>A</title></head><body><p>Agenda</p></body></html>"
+        assert "https://www.vught.example/a" not in docs_of(node)
+        assert len(node.sites.get(s["id"])["doc_ids"]) == 2
+
+        # the list survives a restart
+        reloaded = SiteManager(node, node.cfg.sites_file)
+        assert [x["url"] for x in reloaded.list()] == ["https://www.vught.example/"]
+
+        r = await node.sites.remove(s["id"])
+        assert r["docs_removed"] == 2 and not node.index.docs
+        saved = json.loads(Path(node.cfg.sites_file).read_text())
+        assert saved["sites"] == [] and [e["url"] for e in saved["excluded"]] == ["https://www.vught.example/"]
+        # adding it again lifts the exclusion
+        node.sites.add(SiteIn(url="www.vught.example", crawl=False))
+        assert node.sites.excluded == []
+
+    asyncio.run(go())
+
+
+def test_one_list_config_seeds_crawled_sites_and_hand_added_alike(tmp_path, monkeypatch):
+    cfg = tmp_path / "vught.json"
+    cfg.write_text(json.dumps({"name": "vught", "region_file": str(ROOT / "regions" / "vught.geojson"),
+                               "seeds": [{"url": "https://www.vught.example/", "local": True, "note": "gemeente"},
+                                         {"url": "https://nieuws.example/", "max_pages": 5}],
+                               "gazetteer": {"places": {"Vught": [51.655, 5.29]}, "postcodes": {"5261": "Vught"}},
+                               "crawl": {"per_host_delay_s": 0}}))
+    for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"),
+                 "GEOFED_DATA_DIR": str(tmp_path / "data"), "GEOFED_CRAWL_CONFIG": str(cfg)}.items():
+        monkeypatch.setenv(k, v)
+    node = Node(Config())
+    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+    by_url = lambda: {s["url"]: s for s in node.sites.list()}
+
+    # the config's seeds are copied into the list, with their settings, not crawled yet
+    seeds = by_url()
+    assert seeds["https://www.vught.example/"]["local"] and seeds["https://www.vught.example/"]["state"] == "new"
+    assert not seeds["https://nieuws.example/"]["local"] and seeds["https://nieuws.example/"]["max_pages"] == 5
+    assert all("source" not in s for s in seeds.values())
+
+    async def go():
+        # documents from the command-line crawler, for a website not in the list, join the same list
+        club = [{"id": f"c{i}", "title": f"Club {i}", "url": f"https://www.club.example/p{i}",
+                 "tags": ["club.example", "local-site"], "location": {"lat": 51.65, "lon": 5.3}} for i in range(3)]
+        r = await node.ingest(club)
+        assert r["stored"] == {"vught": 3}
+        site = by_url()["https://www.club.example/"]
+        assert site["doc_count"] == 3 and site["state"] == "done"
+
+        # removing any entry deletes its documents and keeps it out
+        r = await node.sites.remove(site["id"])
+        assert r == {"removed": site["id"], "docs_removed": 3}
+        assert not any(i in node.index.docs for i in ("c0", "c1", "c2"))
+        assert (await node.ingest(club[:1]))["rejected"] == {"c0": "excluded"}
+        node.sites.include("https://www.club.example/")
+        assert (await node.ingest(club[:1]))["stored"] == {"vught": 1}
+
+        # a removed config seed stays removed: the config is not read again
+        news = by_url()["https://nieuws.example/"]
+        await node.sites.remove(news["id"])
+        node.sites.sync()
+        assert "https://nieuws.example/" not in by_url()
+
+        # every entry can be edited
+        vught = by_url()["https://www.vught.example/"]
+        with pytest.raises(SiteError, match="outside the region"):
+            node.sites.edit(vught["id"], SiteEdit(lat=52.37, lon=4.9))
+        e = node.sites.edit(vught["id"], SiteEdit(name="Gemeente", max_pages=10, lat=51.65, lon=5.29))
+        assert (e["name"], e["max_pages"], e["pinned"], e["local"]) == ("Gemeente", 10, True, True)
+
+        # crawl the whole list
+        assert node.sites.start_all()["started"] == len(node.sites.sites)
+        await asyncio.gather(*node.sites.tasks.values())
+        s = node.sites.get(vught["id"])
+        assert s["state"] == "done" and len(s["doc_ids"]) == 3
+        assert node.index.docs[s["doc_ids"][0]].data["location"] is not None
+
+        # it all survives a restart, the removed seed included
+        again = SiteManager(node, node.cfg.sites_file)
+        again.sync()
+        assert set(x["url"] for x in again.list()) == {"https://www.vught.example/", "https://www.club.example/"}
+
+    asyncio.run(go())
+
+
+def test_a_site_that_refuses_the_crawler_says_so(node):
+    """A firewall answering 403 to everything is reported as such, not as a robots.txt rule."""
+    def refuse(request):
+        return httpx.Response(403, text="<html><body>The request is blocked.</body></html>")
+
+    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(refuse))
+
+    async def go():
+        node.http = httpx.AsyncClient()
+        s = node.sites.add(SiteIn(url="www.vught.example"))
+        await node.sites.tasks[s["id"]]
+        return node.sites.get(s["id"])
+
+    site = asyncio.run(go())
+    assert site["state"] == "error" and "weigert de crawler" in site["error"]
+    assert not node.index.docs
+
+
+WEB = {  # a regional site linking out to two other websites
+    ("regio.example", "/"): '<html><head><title>Nieuws uit Vught</title></head><body><p>Vught en omgeving</p>'
+                            '<a href="https://ander.example/kermis">kermis</a><a href="https://ander.example/amsterdam">elders</a>'
+                            '<a href="https://www.vught.example/">gemeente</a></body></html>',
+    ("ander.example", "/kermis"): "<html><head><title>Kermis in Vught</title></head><body><p>De kermis in Vught: "
+                                  "Vught viert feest op het Marktveld in Vught.</p></body></html>",
+    ("ander.example", "/amsterdam"): "<html><head><title>Grachten</title></head><body><p>Een rondvaart door Amsterdam.</p></body></html>",
+}
+
+
+def web(request):
+    if request.url.path == "/robots.txt":
+        return httpx.Response(404)
+    if request.url.host == "www.vught.example":
+        return httpx.Response(500, text="has its own entry: must be left alone")
+    body = WEB.get((request.url.host, request.url.path))
+    return httpx.Response(200, text=body, headers={"content-type": "text/html"}) if body else httpx.Response(404)
+
+
+def test_unticked_follows_external_links_and_keeps_only_pages_about_the_gemeente(node):
+    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(web))
+
+    async def go():
+        node.http = httpx.AsyncClient()
+        node.sites.add(SiteIn(url="www.vught.example", crawl=False))   # its own entry
+        regional = node.sites.add(SiteIn(url="regio.example", local=False))
+        await node.sites.tasks[regional["id"]]
+        return node.sites.get(regional["id"])
+
+    s = asyncio.run(go())
+    urls = {node.index.docs[i].data["url"] for i in s["doc_ids"]}
+    assert urls == {"https://regio.example/", "https://ander.example/kermis"}  # not the Amsterdam page
+    assert all(node.index.docs[i].owner == "vught" for i in s["doc_ids"])
+
+
+def test_ticked_stays_on_the_website(node):
+    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(web))
+
+    async def go():
+        node.http = httpx.AsyncClient()
+        s = node.sites.add(SiteIn(url="regio.example"))  # ticked: the default
+        await node.sites.tasks[s["id"]]
+        return node.sites.get(s["id"])
+
+    s = asyncio.run(go())
+    assert {node.index.docs[i].data["url"] for i in s["doc_ids"]} == {"https://regio.example/"}
+
+
+ADDR = {  # a website whose home page says where it is
+    "/": '<html><head><title>Bakkerij</title><script type="application/ld+json">'
+         '{"@type":"Bakery","geo":{"latitude":51.6601,"longitude":5.2952}}</script></head>'
+         '<body><p>Brood</p><a href="/taart">taart</a></body></html>',
+    "/taart": "<html><head><title>Taart</title></head><body><p>Taarten op bestelling</p></body></html>",
+}
+
+
+def addr(request):
+    if request.url.path == "/robots.txt":
+        return httpx.Response(404)
+    body = ADDR.get(request.url.path)
+    return httpx.Response(200, text=body, headers={"content-type": "text/html"}) if body else httpx.Response(404)
+
+
+def test_a_position_comes_only_from_a_pin_or_the_websites_own_address(node):
+    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(addr))
+
+    async def go():
+        node.http = httpx.AsyncClient()
+        s = node.sites.add(SiteIn(url="bakker.example"))
+        await node.sites.tasks[s["id"]]
+        found = node.sites.get(s["id"])
+        docs = {node.index.docs[i].data["url"]: node.index.docs[i] for i in found["doc_ids"]}
+        # the home page's address is the website's position, and its other pages inherit it
+        assert (found["lat"], found["lon"]) == (51.6601, 5.2952) and not found["pinned"]
+        assert (docs["https://bakker.example/taart"].lat, docs["https://bakker.example/taart"].lon) == (51.6601, 5.2952)
+
+        # a pin wins for pages without their own coordinates
+        node.sites.edit(s["id"], SiteEdit(lat=51.64, lon=5.30))
+        node.sites.start(s["id"])
+        await node.sites.tasks[s["id"]]
+        taart = next(node.index.docs[i] for i in node.sites.get(s["id"])["doc_ids"]
+                     if node.index.docs[i].data["url"].endswith("/taart"))
+        assert (taart.lat, taart.lon) == (51.64, 5.30)
+
+    asyncio.run(go())
+
+
+def test_pages_about_the_whole_gemeente_pass_an_area_filter_that_meets_it(node):
+    from geofed.node import InternalQuery
+    node.index.put({"id": "a", "title": "Kermis", "body": "kermis", "location": None, "tags": ["geo:area"]}, "vught")
+
+    async def go():
+        inside = await node.tree_search(InternalQuery(terms=["kermis"], bbox=[5.2, 51.6, 5.4, 51.7]))
+        elsewhere = await node.tree_search(InternalQuery(terms=["kermis"], bbox=[4.8, 52.3, 4.95, 52.4]))
+        return inside["hits"], elsewhere["hits"]
+
+    inside, elsewhere = asyncio.run(go())
+    assert [h["area"] for h in inside] == ["vught"] and elsewhere == []
+
+
+def test_old_pages_put_at_the_centre_become_about_the_whole_gemeente(tmp_path, monkeypatch):
+    for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"),
+                 "GEOFED_DATA_DIR": str(tmp_path)}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("GEOFED_CRAWL_CONFIG", raising=False)
+    n = Node(Config())
+    c = n.cfg.region.centroid()
+    n.index.put({"id": "p", "title": "x", "url": "https://oud.example/", "tags": ["oud.example", "geo:pin"],
+                 "location": {"lat": c[0], "lon": c[1]}}, "vught")
+    n.index.put({"id": "q", "title": "y", "url": "https://oud.example/q", "tags": ["oud.example", "geo:jsonld"],
+                 "location": {"lat": 51.6317, "lon": 5.2306}}, "vught")
+    # a sites.json from before, with an unpinned entry at the centre
+    Path(n.cfg.sites_file).write_text(json.dumps({"sites": [{
+        "id": "s1", "url": "https://oud.example/", "host": "oud.example", "name": "", "local": True,
+        "lat": c[0], "lon": c[1], "pinned": False, "located": True, "max_pages": None, "scope": None,
+        "added": 0, "state": "done", "doc_ids": ["p", "q"]}], "excluded": [], "config_imported": True}))
+    n.sites = SiteManager(n, n.cfg.sites_file)
+    n.sites.sync()
+    assert n.index.docs["p"].data["location"] is None and "geo:area" in n.index.docs["p"].data["tags"]
+    assert n.index.docs["q"].lat == 51.6317                   # its own coordinates stay
+    assert n.sites.get("s1")["lat"] is None                   # one page with coordinates is not the address
+    assert json.loads(Path(n.cfg.sites_file).read_text())["area_version"] == 1
+
+
+FOUND = {
+    "/": '<html><head><title>Muziekschool</title>'
+         '<script type="application/ld+json">{"@type":"Event","name":"Kerstconcert","startDate":"2099-12-20T20:00",'
+         '"location":{"@type":"Place","name":"De Speeldoos","address":{"streetAddress":"Markt 3","postalCode":"5261 EH","addressLocality":"Vught"}}}</script>'
+         '</head><body><p>Les voor iedereen</p><a href="/lessen">lessen</a>'
+         '<footer><address>Taalstraat 1<br>5261 BD Vught</address></footer></body></html>',
+    "/lessen": "<html><head><title>Lessen</title></head><body><p>Piano en gitaar</p></body></html>",
+}
+SPOTS = {"Taalstraat 1, 5261 BD Vught": (51.6603, 5.2997), "Markt 3, 5261 EH Vught": (51.6558, 5.2936)}
+
+
+def found(request):
+    if request.url.path == "/robots.txt":
+        return httpx.Response(404)
+    body = FOUND.get(request.url.path)
+    return httpx.Response(200, text=body, headers={"content-type": "text/html"}) if body else httpx.Response(404)
+
+
+def test_an_address_found_while_crawling_gives_the_location(node):
+    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(found))
+    asked = []
+
+    async def locate(address, region):
+        asked.append(address)
+        return SPOTS.get(address)
+    node.geocoder.locate = locate
+
+    async def go():
+        node.http = httpx.AsyncClient()
+        s = node.sites.add(SiteIn(url="muziek.example"))
+        await node.sites.tasks[s["id"]]
+        return node.sites.get(s["id"])
+
+    s = asyncio.run(go())
+    assert s["address"] == "Taalstraat 1, 5261 BD Vught" and (s["lat"], s["lon"]) == (51.6603, 5.2997)
+    docs = {node.index.docs[i].data.get("title"): node.index.docs[i] for i in s["doc_ids"]}
+    assert (docs["Lessen"].lat, docs["Lessen"].lon) == (51.6603, 5.2997)            # the site's pages follow its address
+    assert (docs["Kerstconcert"].lat, docs["Kerstconcert"].lon) == (51.6558, 5.2936)  # the event: its venue's street
+    assert set(asked) == set(SPOTS)
+
+
+def test_an_address_outside_the_gemeente_is_not_used(node):
+    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(found))
+
+    async def locate(address, region):
+        return (52.37, 4.90)  # Amsterdam
+    node.geocoder.locate = locate
+
+    async def go():
+        node.http = httpx.AsyncClient()
+        s = node.sites.add(SiteIn(url="muziek.example"))
+        await node.sites.tasks[s["id"]]
+        return node.sites.get(s["id"])
+
+    s = asyncio.run(go())
+    assert s["lat"] is None and not s.get("address")
+
+
+def test_excluded_sites_can_be_allowed_back_or_forgotten(node):
+    async def go():
+        node.http = httpx.AsyncClient()
+        a = node.sites.add(SiteIn(url="een.example", name="Een", local=False, max_pages=7, lat=51.65, lon=5.29, crawl=False))
+        b = node.sites.add(SiteIn(url="twee.example", crawl=False))
+        await node.sites.remove(a["id"]); await node.sites.remove(b["id"])
+        assert {e["url"] for e in node.sites.excluded} == {"https://een.example/", "https://twee.example/"}
+
+        # weer toestaan: back in the list, as it was (not crawled yet)
+        back = node.sites.include("https://een.example/")["site"]
+        assert (back["name"], back["local"], back["max_pages"], back["pinned"], back["lat"], back["state"]) == \
+               ("Een", False, 7, True, 51.65, "new")
+
+        # definitief verwijderen: no longer listed, no longer blocked
+        node.sites.forget("https://twee.example/")
+        assert node.sites.excluded == [] and "https://twee.example/" not in {s["url"] for s in node.sites.list()}
+        assert not node.sites.is_excluded("https://twee.example/pagina")
+        with pytest.raises(KeyError):
+            node.sites.forget("https://twee.example/")
+
+    asyncio.run(go())

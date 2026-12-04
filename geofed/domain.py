@@ -1,0 +1,61 @@
+"""One domain for the whole federation, with nested names that follow the tree:
+
+    geofed.nl                        the root (Nederland)
+    noord-brabant.geofed.nl          a region below it
+    vught.noord-brabant.geofed.nl    a gemeente below that
+
+GEOFED_DOMAIN is the federation's domain. Whoever controls its DNS decides who runs
+which name, so the domain is the anchor of trust:
+
+* a parent calls each child at <child id>.<its own name>, never at an address that
+  gossip or anyone else supplies, so nobody can take over a gemeente by claiming its id;
+* gossip is only taken from nodes whose address lies under the domain and whose first
+  name label is their id (or the root, at the domain itself).
+
+Without GEOFED_DOMAIN (a test setup on one machine) addresses come from gossip and
+from the child list, as before.
+"""
+from __future__ import annotations
+
+from urllib.parse import urlsplit
+
+
+class DomainError(ValueError):
+    pass
+
+
+class Domain:
+    def __init__(self, base: str | None, own_url: str, own_id: str):
+        self.base = (base or "").strip().lower().strip(".") or None
+        parts = urlsplit(own_url)
+        self.scheme = parts.scheme or "https"
+        self.host = (parts.hostname or "").lower()
+        self.port = parts.port
+        if self.base and not self.name_ok(self.host, own_id):
+            raise DomainError(
+                f"GEOFED_URL {own_url!r} does not fit GEOFED_DOMAIN {self.base!r}: node {own_id!r} must be at "
+                f"{self.base} (the root) or at {own_id}.<its parent's name>, e.g. {own_id}.{self.base}")
+
+    @property
+    def enabled(self) -> bool:
+        return self.base is not None
+
+    def name_ok(self, host: str, node_id: str) -> bool:
+        """Is this the right kind of name for this node: the domain itself (the root),
+        or a name under it whose first label is the node's id?"""
+        host = (host or "").lower()
+        if host == self.base:
+            return True
+        return host.endswith("." + self.base) and host.split(".", 1)[0] == node_id
+
+    def child_url(self, child_id: str) -> str:
+        """Where a child lives: one label below this node's own name."""
+        port = f":{self.port}" if self.port else ""
+        return f"{self.scheme}://{child_id}.{self.host}{port}"
+
+    def accepts(self, entry: dict) -> bool:
+        """Gossip about a node is believed only if its address fits the domain."""
+        if not self.enabled:
+            return True
+        parts = urlsplit(entry.get("url") or "")
+        return parts.scheme == self.scheme and self.name_ok(parts.hostname or "", entry.get("id", ""))

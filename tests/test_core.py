@@ -1,0 +1,136 @@
+import json
+import time
+from pathlib import Path
+
+from geofed.federation import Peer, Registry
+from geofed.geo import BBox, Region, haversine_km
+from geofed.index import LocalIndex, Stats, tokenize
+
+REGIONS = Path(__file__).resolve().parent.parent / "regions"
+
+
+def region(name):
+    return Region(json.loads((REGIONS / f"{name}.geojson").read_text()))
+
+
+def test_haversine_amsterdam_paris():
+    assert 425 < haversine_km(52.37, 4.90, 48.86, 2.35) < 435
+
+
+def test_bbox_around_contains_circle():
+    b = BBox.around(52.0, 5.0, 100)
+    assert b.contains(5.0, 52.89) and b.contains(6.45, 52.0)
+
+
+# plain shapes for the geometry tests: a rectangle, and a MultiPolygon that crosses the antimeridian
+RECT = Region({"type": "Polygon", "coordinates": [[[-25, -60], [60, -60], [60, 85], [-25, 85], [-25, -60]]]})
+ACROSS_180 = Region({"type": "MultiPolygon", "coordinates": [
+    [[[60, -60], [180, -60], [180, 85], [60, 85], [60, -60]]],
+    [[[-180, -60], [-170, -60], [-170, 85], [-180, 85], [-180, -60]]]]})
+
+
+def test_region_contains_and_multipolygon():
+    assert ACROSS_180.contains(35.68, 139.69)       # Tokyo
+    assert ACROSS_180.contains(-13.8, -172.0)       # Samoa, west of -170
+    assert not ACROSS_180.contains(52.37, 4.9)
+    assert region("nederland").contains(52.09, 5.12) and not region("nederland").contains(50.85, 4.35)  # Utrecht, Brussel
+
+
+def test_region_bbox_intersection_inside_large_region():
+    # small bbox entirely inside the region, touching no vertex
+    assert RECT.intersects_bbox(BBox(4, 51, 6, 53))
+    assert not RECT.intersects_bbox(BBox(-100, 30, -90, 40))
+    assert region("noord-brabant").intersects_bbox(BBox(5.2, 51.6, 5.35, 51.69))
+
+
+def test_region_distance():
+    assert RECT.distance_km(10, 10) == 0
+    assert 100 < RECT.distance_km(0, -26) < 120  # ~1° west of the -25 edge
+
+
+def test_tokenize_strips_accents_and_stopwords():
+    assert tokenize("The Côte d'Ivoire cocoa") == ["cote", "ivoire", "cocoa"]
+
+
+def _idx():
+    idx = LocalIndex()
+    idx.put({"id": "a", "title": "cocoa farm", "body": "cocoa in Ghana",
+             "location": {"lat": 6.7, "lon": -1.6}}, "gh")
+    idx.put({"id": "b", "title": "coffee farm", "body": "coffee", "location": {"lat": 6.2, "lon": -75.6}}, "am")
+    idx.put({"id": "c", "title": "cocoa guide", "body": "regulation"}, "am")
+    return idx
+
+
+def test_search_text_geo_and_owner_filters():
+    idx = _idx()
+    assert {h["id"] for h in idx.search(["cocoa"], None)} == {"a", "c"}
+    assert [h["id"] for h in idx.search(["cocoa"], None, bbox=BBox(-20, 0, 10, 20))] == ["a"]
+    assert [h["id"] for h in idx.search(["cocoa"], None, owners={"am"})] == ["c"]
+    assert [h["id"] for h in idx.search([], None, circle=(6.0, -75.0, 200))] == ["b"]
+
+
+def test_global_stats_change_scores():
+    idx = _idx()
+    local = idx.search(["cocoa"], None)[0]["score"]
+    # pretend the federation has many more docs containing 'cocoa' → lower idf
+    glob = Stats(1000, 5000, {"cocoa": 900})
+    assert idx.search(["cocoa"], glob)[0]["score"] < local
+
+
+def test_persistence_roundtrip(tmp_path):
+    idx = LocalIndex(str(tmp_path))
+    idx.put({"id": "x", "title": "forest"}, "n1")
+    idx.put({"id": "y", "title": "river"}, "n1")
+    idx.delete("y")
+    again = LocalIndex(str(tmp_path))
+    assert set(again.docs) == {"x"} and again.docs["x"].owner == "n1"
+
+
+def test_registry_failure_detection():
+    me = Peer("vught", "http://v", region("vught"))
+    reg = Registry(me, fail_after=0.2)
+    reg.merge([Peer("s-hertogenbosch", "http://b", region("s-hertogenbosch"), heartbeat=1).to_dict(),
+               Peer("noord-brabant", "http://nb", region("noord-brabant"), heartbeat=1,
+                    children=["vught", "s-hertogenbosch"]).to_dict()])
+    assert [p.id for p in reg.leaves()] == ["s-hertogenbosch", "vught"]   # the province is no gemeente
+    assert reg.peers["noord-brabant"].role == "aggregator"
+    time.sleep(0.25)
+    assert [p.id for p in reg.alive()] == ["vught"]
+
+
+def test_query_expansion_typos_and_compounds():
+    from geofed.node import expand_query
+    idx = LocalIndex()
+    idx.put({"id": "advent", "title": "2e adventszondag viering", "body": "kerk Helvoirt"}, "vught")
+    idx.put({"id": "zondag", "title": "Zondag markt", "body": "markt op zondag"}, "vught")
+    idx.put({"id": "other", "title": "Voetbal", "body": "uitslagen"}, "vught")
+
+    def run(q):
+        terms = tokenize(q)
+        variants = idx.variants(terms, None)
+        stats = idx.stats(terms + [v for vs in variants.values() for v in vs], None)
+        groups, expanded, spelling = expand_query(terms, variants, stats)
+        assert set(spelling) <= set(expanded)
+        return [h["id"] for h in idx.search(terms, stats, groups=groups)], expanded
+
+    # typo / spelling variant: the word itself occurs nowhere
+    ids, expanded = run("adventzondag")
+    assert ids == ["advent"] and expanded == {"adventzondag": ["adventszondag"]}
+    # part of a compound word: exact match first, compound after it
+    ids, expanded = run("zondag")
+    assert ids == ["zondag", "advent"] and expanded == {"zondag": ["adventszondag"]}
+    ids, _ = run("advent")
+    assert ids == ["advent"]
+    # an existing word is never "corrected" to a different one
+    idx.put({"id": "markten", "title": "Markten", "body": "markten"}, "vught")
+    _, expanded = run("markt")
+    assert expanded == {}  # "markten" is 1 edit away, but "markt" exists, and it is no compound (+2 letters)
+
+
+def test_hierarchy_leaves_and_cycles():
+    reg = Registry(Peer("nederland", "http://nl", region("nederland"), children=["noord-brabant"]))
+    reg.merge([Peer("noord-brabant", "http://nb", region("noord-brabant"), heartbeat=1,
+                    children=["vught", "s-hertogenbosch", "nederland"]).to_dict(),   # a cycle back up
+               Peer("vught", "http://v", region("vught"), heartbeat=1).to_dict()])
+    assert reg.leaves_under(reg.me) == ["vught"]      # 's-Hertogenbosch not known yet; the cycle is ignored
+    assert [p.id for p in reg.leaves()] == ["vught"]

@@ -1,0 +1,626 @@
+"""A polite, geographically focused crawler.
+
+Sites *located* in the region (from OSM/Wikidata or marked local) are crawled
+fully, up to the page limit. Other sites, such as regional news or Wikipedia,
+only contribute pages that are demonstrably about the region. Outbound links
+from relevant pages lead to new sites. A new site is promoted to "local" once a
+page shows a postcode or coordinates inside the region, so the crawl finds local
+websites that are missing from open data.
+
+What a page becomes in the index:
+* its main content, not menus and sidebars; link-heavy overview pages keep only their intro
+* news articles carry their publication date
+* every event on a page is a document of its own, placed and filtered by its own venue
+* lines that repeat across a site are dropped, near-duplicate pages are indexed once
+
+With a CrawlState, recrawls are incremental (see state.py), and RSS/Atom feeds are
+read to find new articles quickly (`news_only` reads just the feeds).
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import hashlib
+import json
+import logging
+import os
+import re
+import time
+import urllib.robotparser
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable
+from urllib.parse import urlsplit
+
+import httpx
+
+from .dedup import Boilerplate, NearDuplicates, simhash
+from .discover import SiteSeed
+from .extract import Event, Page, extract, host_of, normalize_url
+from .feeds import parse_feed
+from .geoparse import Gazetteer
+from .state import EXTRACTOR_VERSION, CrawlState
+
+log = logging.getLogger("geofed.crawler")
+# pages where a website gives its own address
+CONTACT_PAGE = re.compile(r"(?i)contact|over-?ons|about|adres|route|bezoek|locatie|vind-ons|colofon")
+Sink = Callable[[list[dict]], Awaitable[None]]
+Deleter = Callable[[list[str]], Awaitable[None]]
+WARM_PAGES = 8  # pages a site needs before its boilerplate is known and its documents are released
+FEED_ACCEPT = "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.9, */*;q=0.5"
+
+
+@dataclass
+class Site:
+    host: str
+    seed: SiteSeed
+    local: bool
+    max_pages: int
+    scope: str | None = None
+    fetched: int = 0
+    indexed: int = 0
+    robots: urllib.robotparser.RobotFileParser | None = None
+    delay: float = 1.0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_fetch: float = 0.0
+    boiler: Boilerplate = field(default_factory=Boilerplate)
+    pending: list = field(default_factory=list)   # (url, docs, old_ids, simhash) awaiting release
+    warm: bool = False
+    address: str | None = None    # the site's own postal address, if found and located
+
+
+@dataclass
+class CrawlStats:
+    fetched: int = 0
+    indexed: int = 0
+    skipped_irrelevant: int = 0
+    errors: int = 0
+    robots_blocked: int = 0
+    refused: int = 0            # hosts that answered robots.txt with 401/403: a firewall, not a rule
+    sites: int = 0
+    promoted: int = 0
+    events: int = 0
+    events_elsewhere: int = 0   # events whose venue is outside the region
+    news: int = 0
+    duplicates: int = 0
+    addresses: int = 0          # sites and event venues located from a postal address
+    not_modified: int = 0       # 304 answers
+    unchanged: int = 0          # fetched, but the content was the same
+    not_due: int = 0            # known page, not revisited yet (revisit policy)
+    removed: int = 0            # documents deleted: page gone, or no longer on the page
+    feeds: int = 0
+
+    def __str__(self) -> str:
+        return " ".join(f"{k}={v}" for k, v in self.__dict__.items())
+
+
+@dataclass
+class Fetched:
+    status: int
+    url: str
+    body: str | None = None
+    etag: str | None = None
+    last_modified: str | None = None
+
+
+def _norm_name(s: str) -> str:
+    return " ".join(re.findall(r"\w+", s.lower()))
+
+
+class Crawler:
+    def __init__(self, cfg: dict, gazetteer: Gazetteer, sink: Sink,
+                 client: httpx.AsyncClient | None = None, *, deleter: Deleter | None = None,
+                 state: CrawlState | None = None, today: dt.date | None = None,
+                 force: bool = False, news_only: bool = False, venues: Gazetteer | None = None,
+                 geocoder: "Callable[[str], Awaitable[tuple[float, float] | None]] | None" = None):
+        self.c = cfg["crawl"]
+        self.gaz = gazetteer
+        self.sink = sink
+        self.deleter = deleter
+        self.state = state or CrawlState()
+        self.today = today or dt.date.today()
+        self.force = force          # revisit every known page now, ignoring the revisit policy
+        self.news_only = news_only  # only read feeds and the articles they list
+        self.venues = venues or gazetteer  # checks event venues (place names, postcodes)
+        # a postal address → (lat, lon) inside the region, or None (e.g. the node's Nominatim lookup)
+        self.geocoder = geocoder
+        self.client = client or httpx.AsyncClient(
+            follow_redirects=True, timeout=self.c["timeout_s"],
+            headers={"User-Agent": self.c["user_agent"],
+                     "Accept": "text/html,application/xhtml+xml",
+                     "Accept-Language": "nl,en;q=0.5"})
+        self.ua = self.c["user_agent"]
+        self.client.headers["User-Agent"] = self.ua  # also on a client handed in
+        self.sites: dict[str, Site] = {}
+        self.seen: set[str] = set()
+        self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
+        self.batch: list[dict] = []
+        self.stats = CrawlStats()
+        self._n = 0
+        self.skip_hosts = set(self.c.get("skip_hosts", []))
+        self.feed_dates: dict[str, str | None] = {}
+        self.feeds_done: set[str] = set()
+        self.emitted: set[str] = set()
+        self.event_body: dict[str, int] = {}
+        self.near = NearDuplicates()
+        for url, e in self.state.pages.items():  # pages indexed in earlier runs count as "seen" text
+            if e.get("sim") is not None and e.get("docs"):
+                self.near.add(e["sim"], e["docs"][0])
+
+    # ---- frontier -----------------------------------------------------
+    def _skipped_host(self, host: str) -> bool:
+        return any(host == s or host.endswith("." + s) for s in self.skip_hosts)
+
+    def add_site(self, seed: SiteSeed, enqueue: bool = True, force: bool = False) -> Site | None:
+        """force: add even beyond max_sites (embedded pages belong to a site already in the crawl)."""
+        host = host_of(seed.url)
+        if self._skipped_host(host):
+            return None
+        site = self.sites.get(host)
+        if site is None:
+            if len(self.sites) >= self.c["max_sites"] and not force:
+                return None
+            known = self.state.sites.get(host, {})
+            if known.get("local") and not seed.local:  # promoted in an earlier run
+                seed.local = True
+                if seed.lat is None and known.get("lat") is not None:
+                    seed.lat, seed.lon = known["lat"], known["lon"]
+            limit = seed.max_pages or (self.c.get("external_max_pages_per_site") if seed.source == "discovered" else None)
+            site = Site(host, seed, seed.local, limit or self.c["max_pages_per_site"],
+                        seed.scope, delay=self.c["per_host_delay_s"])
+            self.sites[host] = site
+            self.stats.sites += 1
+            if site.local:  # remembered, so the next crawl treats it the same even if no link leads there
+                self.state.sites[host] = {"local": True, "lat": seed.lat, "lon": seed.lon}
+        if enqueue:
+            self.enqueue(seed.url, 0, site)
+        return site
+
+    def enqueue(self, url: str, depth: int, site: Site, priority: int | None = None) -> None:
+        if url in self.seen or depth > self.c["max_depth"]:
+            return
+        self.seen.add(url)
+        self._n += 1
+        # feed items first, then local sites, then breadth-first
+        prio = priority if priority is not None else depth + (0 if site.local else 2)
+        self.queue.put_nowait((prio, self._n, url, depth, site.host))
+
+    # ---- politeness ---------------------------------------------------
+    async def _robots(self, site: Site, url: str) -> bool:
+        if site.robots is None:
+            rp = urllib.robotparser.RobotFileParser()
+            scheme = url.split("://", 1)[0]
+            netloc = url.split("://", 1)[1].split("/", 1)[0]
+            try:
+                r = await self.client.get(f"{scheme}://{netloc}/robots.txt")
+                if r.status_code in (401, 403):
+                    # the server refuses us outright (usually a firewall); treat as disallowed
+                    rp.disallow_all = True
+                    self.stats.refused += 1
+                    log.warning("%s refuses the crawler (HTTP %s on robots.txt)", netloc, r.status_code)
+                elif r.status_code >= 400:
+                    rp.allow_all = True
+                else:
+                    rp.parse(r.text.splitlines())
+            except httpx.HTTPError:
+                rp.allow_all = True
+            site.robots = rp
+            cd = rp.crawl_delay(self.ua)
+            if cd:
+                site.delay = max(site.delay, float(cd))
+        return site.robots.can_fetch(self.ua, url)
+
+    async def _fetch(self, site: Site, url: str, validators: dict | None = None,
+                     feed: bool = False) -> Fetched:
+        """One request at a time per host, spaced by the site's delay. Sends the
+        validators from the last visit, so an unchanged page answers 304."""
+        headers = {}
+        if validators:
+            if validators.get("etag"):
+                headers["If-None-Match"] = validators["etag"]
+            if validators.get("lm"):
+                headers["If-Modified-Since"] = validators["lm"]
+        if feed:
+            headers["Accept"] = FEED_ACCEPT
+        async with site.lock:
+            wait = site.last_fetch + site.delay - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                async with self.client.stream("GET", url, headers=headers) as r:
+                    site.last_fetch = time.monotonic()
+                    res = Fetched(r.status_code, str(r.url), etag=r.headers.get("etag"),
+                                  last_modified=r.headers.get("last-modified"))
+                    ctype = r.headers.get("content-type", "").lower()
+                    ok = "html" in ctype or (feed and any(x in ctype for x in ("xml", "rss", "atom")))
+                    if r.status_code != 200 or not ok:
+                        if r.status_code == 200:
+                            res.status = 415  # not a page we can read
+                        return res
+                    chunks, size = [], 0
+                    async for chunk in r.aiter_bytes():
+                        size += len(chunk)
+                        if size > self.c["max_bytes"]:
+                            break
+                        chunks.append(chunk)
+                    res.body = b"".join(chunks).decode(r.encoding or "utf-8", errors="replace")
+                    return res
+            finally:
+                site.last_fetch = time.monotonic()
+
+    # ---- feeds --------------------------------------------------------
+    async def _read_feed(self, feed_url: str, site: Site) -> None:
+        """New articles show up in the feed first; queue them ahead of everything else."""
+        if feed_url in self.feeds_done:
+            return
+        self.feeds_done.add(feed_url)
+        if not await self._robots(site, feed_url):
+            return
+        known = self.state.feeds.get(feed_url, {})
+        try:
+            res = await self._fetch(site, feed_url, known, feed=True)
+        except (httpx.HTTPError, UnicodeError):
+            return
+        self.state.feeds[feed_url] = {**known, "host": site.host, "local": site.local, "fetched": time.time(),
+                                      "etag": res.etag or known.get("etag"),
+                                      "lm": res.last_modified or known.get("lm"), "status": res.status}
+        if res.status != 200 or not res.body:
+            return
+        items = parse_feed(res.body, feed_url)
+        self.stats.feeds += 1
+        for it in items:
+            self.feed_dates[it.url] = it.published
+            if host_of(it.url) == site.host or self.sites.get(host_of(it.url)) is site:
+                self.enqueue(it.url, 1, site, priority=-1)
+
+    # ---- processing ---------------------------------------------------
+    async def _process(self, url: str, depth: int, host: str) -> None:
+        site = self.sites[host]
+        if site.fetched >= site.max_pages:
+            return
+        entry = self.state.pages.get(url)
+        if entry and not self.force and not self.state.due(entry, today=self.today):
+            self.stats.not_due += 1  # its documents stay as they are
+            return
+        if not await self._robots(site, url):
+            self.stats.robots_blocked += 1
+            return
+        site.fetched += 1
+        current = entry is not None and entry.get("v") == EXTRACTOR_VERSION
+        try:
+            res = await self._fetch(site, url, entry if current else None)
+        except (httpx.HTTPError, UnicodeError) as exc:
+            self.stats.errors += 1
+            log.debug("fetch %s failed: %s", url, exc)
+            return
+        now = time.time()
+        if res.status == 304 and entry:
+            entry["fetched"] = now
+            self.stats.not_modified += 1
+            return
+        if res.status in (404, 410):
+            if entry:  # the page is gone: so are its documents (unless another page has them too)
+                del self.state.pages[url]
+                await self._delete(self._orphans(entry.get("docs", [])))
+            return
+        if res.status != 200 or res.body is None:
+            if entry:
+                entry.update(fetched=now, status=res.status)
+            return
+        self.stats.fetched += 1
+        final_url = normalize_url(res.url) or url
+        if host_of(final_url) != host and host_of(final_url) not in self.sites:
+            self.sites[host_of(final_url)] = site  # redirect alias, e.g. vught.nl → www.vught.nl
+        page = extract(res.body, final_url, self.today,
+                       feed_date=self.feed_dates.get(url) or self.feed_dates.get(final_url))
+        if page.canonical and page.canonical != final_url and page.canonical in self.seen:
+            return
+        self.seen.add(final_url)
+        site.boiler.observe(page.main_text)
+
+        await self._addresses(page, final_url, site)
+        pl = self.gaz.place(page, site.seed.point)
+        if site.seed.point is None and pl.how in ("jsonld", "postcode") and site.fetched == 1:
+            # the first page (usually the homepage / address) fixes the site's location;
+            # later pages without their own geo evidence inherit it
+            site.seed.lat, site.seed.lon = pl.lat, pl.lon
+        if (not site.local and pl.in_region_evidence and site.seed.source == "discovered"
+                and self.c.get("promote_local", True)):
+            site.local = True  # new local website found by crawling
+            self.stats.promoted += 1
+            self.state.sites[host] = {"local": True, "lat": site.seed.lat, "lon": site.seed.lon}
+            log.info("promoted %s to local site", host)
+
+        threshold = (self.c["external_min_relevance"] if site.seed.source == "discovered"
+                     else self.c["min_relevance"])
+        relevant = site.local or pl.relevance >= threshold
+        docs = [] if page.noindex else self._documents(page, pl, site, relevant)
+        if not docs:
+            self.stats.skipped_irrelevant += 1
+
+        # links: relevant pages lead on (and so do pages with events in the region)
+        if not page.nofollow and (relevant or docs) and not self.news_only:
+            self._follow(page, final_url, depth, site, relevant or bool(docs), pl)
+            if site.local or relevant:
+                for f in page.feeds[:2]:
+                    await self._read_feed(f, site)
+
+        # remember the page; re-index only if what we extract from it changed
+        digest = hashlib.sha1(json.dumps([d.get("title") + d.get("body", "") + str(d.get("date"))
+                                          for d in docs], ensure_ascii=False).encode()).hexdigest()
+        events = [e.end or e.start for e in page.events if e.start]
+        new_entry = {"v": EXTRACTOR_VERSION, "fetched": now, "status": 200, "etag": res.etag,
+                     "lm": res.last_modified,
+                     "kind": page.kind, "published": page.published, "hash": digest,
+                     "last_event": max(events) if events else None,
+                     "docs": entry.get("docs", []) if entry else [], "sim": entry.get("sim") if entry else None}
+        self.state.pages[url] = new_entry
+        if final_url != url:
+            self.state.pages.pop(final_url, None)
+        if current and entry.get("hash") == digest:
+            self.stats.unchanged += 1
+            return
+        site.pending.append((url, docs, entry.get("docs", []) if entry else []))
+        if site.warm or site.boiler.pages >= WARM_PAGES:
+            site.warm = True
+            await self._release(site)
+
+    async def _addresses(self, page: Page, url: str, site: Site) -> None:
+        """Postal addresses found on a page give positions: a local site's own address (on its
+        home page or contact page) becomes the site's position, and an event's venue street
+        its exact spot. Addresses outside the region are not used."""
+        if not self.geocoder:
+            return
+        if (site.local and site.seed.point is None and page.addresses
+                and (site.fetched == 1 or CONTACT_PAGE.search(urlsplit(url).path))):
+            for a in page.addresses[:2]:
+                pt = await self.geocoder(a)
+                if pt and self.gaz.point_ok(*pt):
+                    site.seed.lat, site.seed.lon = pt
+                    site.address = a
+                    self.stats.addresses += 1
+                    log.info("%s: located at its address %s", site.host, a)
+                    break
+        asked = 0
+        for ev in page.events:
+            if ev.geo or not ev.street or asked >= 10:
+                continue
+            a = ", ".join(x for x in (ev.street, " ".join(x for x in (ev.postal_code, ev.locality) if x)) if x)
+            asked += 1
+            pt = await self.geocoder(a)
+            if pt:
+                ev.geo = pt
+                self.stats.addresses += 1
+
+    def _follow(self, page: Page, final_url: str, depth: int, site: Site, relevant: bool, pl) -> None:
+        # scoped sites (a regional news section): only hub pages under the scope are
+        # expanded within the site; the articles they link to are fetched, not expanded
+        expand_site = not site.scope or urlsplit(final_url).path.startswith(site.scope)
+        # an embedded page (an agenda widget) is part of this page, wherever it is hosted
+        for frame in page.frames:
+            fh = host_of(frame)
+            if fh == site.host or self.sites.get(fh) is site:
+                self.enqueue(frame, depth, site)
+            elif not self._skipped_host(fh):
+                existing = self.sites.get(fh)
+                if existing:
+                    if site.local and not existing.local:  # embedded in a local site: local too
+                        existing.local = True
+                        self.state.sites[fh] = {"local": True, "lat": existing.seed.lat, "lon": existing.seed.lon}
+                    self.enqueue(frame, 0, existing)
+                else:
+                    self.add_site(SiteSeed(frame, source="embedded", local=site.local), force=True)
+        for link in page.links:
+            lh = host_of(link)
+            if lh == site.host or self.sites.get(lh) is site:
+                if expand_site:
+                    self.enqueue(link, depth + 1, site)
+            elif (self.c["follow_external"] and (site.local or pl.relevance >= self.c["min_relevance"])
+                  and not self._skipped_host(lh)):
+                existing = self.sites.get(lh)
+                if existing:
+                    self.enqueue(link, 0, existing)
+                else:
+                    self.add_site(SiteSeed(link, source="discovered", local=False))
+
+    # ---- documents ------------------------------------------------------
+    def _documents(self, page: Page, pl, site: Site, relevant: bool) -> list[dict]:
+        tags = [t for t in [site.host, pl.place, "local-site" if site.local else "mentions",
+                            f"geo:{pl.how}", page.lang, *site.seed.categories] if t]
+        docs = []
+        for ev in page.events:
+            placed = self._place_event(ev, page, pl, relevant)
+            if placed is None:
+                self.stats.events_elsewhere += 1
+                continue
+            lat, lon, place, how = placed
+            key = f"{site.host}|{_norm_name(ev.name)}|{(ev.start or '')[:16]}"
+            body = ev.description or (page.main_text if page.kind == "event" else "")
+            if ev.venue and ev.venue not in body:
+                body = f"{body}\n{ev.venue}".strip()
+            docs.append({
+                "id": hashlib.sha1(key.encode()).hexdigest()[:20],
+                "title": ev.name[:300], "body": body[:5000], "url": ev.url or page.url,
+                "tags": [t for t in [site.host, place, "event", f"geo:{how}", page.lang,
+                                     ev.status or None] if t],
+                "location": {"lat": round(lat, 6), "lon": round(lon, 6)} if lat is not None else None,
+                "kind": "event", "date": ev.start, "ends": ev.end, "venue": ev.venue[:300] or None,
+            })
+        if not relevant or page.kind == "event":
+            return docs  # a single event page is represented by its event (or by nothing)
+        main = page.main_text or page.text[:3000]
+        if page.kind == "hub" or len(page.events) >= 2:
+            main = main[:600]  # an overview: its intro, not the list it links to
+        body = main if page.description and page.description[:60] in main else \
+            (page.description + "\n" + main).strip()
+        kind = "news" if page.kind == "news" else "page"
+        docs.append({
+            "id": hashlib.sha1(page.url.encode()).hexdigest()[:20],
+            "title": page.title or site.seed.name or page.url,
+            "body": body[:5000],
+            "url": page.url,
+            "tags": tags + (["news"] if kind == "news" else []),
+            "location": {"lat": round(pl.lat, 6), "lon": round(pl.lon, 6)} if pl.lat is not None else None,
+            "kind": kind, "date": page.published if kind == "news" else None,
+        })
+        return docs
+
+    def _place_event(self, ev: Event, page: Page, pl, page_relevant: bool):
+        """An event is placed by its own venue. Venues outside the region are dropped,
+        so a regional agenda only contributes the events that happen here."""
+        if ev.geo:
+            if not self.gaz.point_ok(*ev.geo):
+                return None
+            return ev.geo[0], ev.geo[1], pl.place, "jsonld"
+        if ev.postal_code or ev.locality or ev.venue:
+            evpage = Page(page.url, title=ev.name, text=f"{ev.venue}\n{ev.locality}",
+                          postal_codes=[ev.postal_code.replace(" ", "")] if ev.postal_code else [])
+            epl = self.venues.place(evpage, None)
+            if epl.how in ("postcode", "place", "pin", "jsonld"):
+                return epl.lat, epl.lon, epl.place, epl.how
+            if ev.postal_code or ev.locality:
+                return None  # a known address, and it is not here
+        if not page_relevant:
+            return None
+        return pl.lat, pl.lon, pl.place, pl.how
+
+    async def _release(self, site: Site) -> None:
+        """Hand a site's pending documents to the sink: template lines removed,
+        duplicates dropped, and documents a page no longer produces deleted."""
+        pending, site.pending = site.pending, []
+        for url, docs, old_ids in pending:
+            ids = []
+            for doc in docs:
+                if doc["kind"] == "event":
+                    n = len(doc["body"])
+                    if self.event_body.get(doc["id"], -1) >= n:
+                        continue  # same event, already indexed from a richer listing
+                    self.event_body[doc["id"]] = n
+                    self.stats.events += 1
+                else:
+                    doc["body"] = site.boiler.clean(doc["body"])
+                    if len(doc["body"]) >= 200:
+                        h = simhash(doc["title"] + "\n" + doc["body"])
+                        dup = self.near.find(h)
+                        if dup and dup != doc["id"]:
+                            self.stats.duplicates += 1
+                            continue
+                        self.near.add(h, doc["id"])
+                        if url in self.state.pages:
+                            self.state.pages[url]["sim"] = h
+                    if doc["kind"] == "news":
+                        self.stats.news += 1
+                ids.append(doc["id"])
+                self.emitted.add(doc["id"])
+                site.indexed += 1
+                self.stats.indexed += 1
+                self.batch.append(doc)
+            if url in self.state.pages:
+                self.state.pages[url]["docs"] = ids
+            await self._delete(self._orphans([d for d in old_ids if d not in ids]))
+        if len(self.batch) >= 50:
+            await self.flush()
+
+    def _orphans(self, ids: list[str]) -> list[str]:
+        """Of these documents, those no page produces any more. One event is often listed on
+        several pages (the agenda, its detail page): it stays while any of them still has it."""
+        ids = [d for d in ids if d not in self.emitted]
+        if not ids:
+            return []
+        claimed = {d for e in self.state.pages.values() for d in e.get("docs", ())}
+        return [d for d in ids if d not in claimed]
+
+    async def _delete(self, ids: list[str]) -> None:
+        if ids and self.deleter:
+            await self.flush()  # never delete before an earlier write of the same id lands
+            await self.deleter(ids)
+            self.stats.removed += len(ids)
+
+    async def flush(self) -> None:
+        if self.batch:
+            batch, self.batch = self.batch, []
+            await self.sink(batch)
+
+    # ---- run ----------------------------------------------------------
+    async def run(self, seeds: list[SiteSeed], progress_every: float = 10.0) -> CrawlStats:
+        for s in seeds:
+            self.add_site(s)
+        if self.news_only:
+            for feed_url, f in list(self.state.feeds.items()):
+                site = self.add_site(SiteSeed(feed_url, source="feed", local=f.get("local", False)),
+                                     enqueue=False)
+                if site:
+                    await self._read_feed(feed_url, site)
+        else:
+            # revisit pages indexed before that are due, even if no link leads there this time
+            for url, e in list(self.state.pages.items()):
+                if e.get("docs") and (self.force or self.state.due(e, today=self.today)):
+                    site = self.sites.get(host_of(url)) or self.add_site(
+                        SiteSeed(url, source="known"), enqueue=False, force=True)  # part of this crawl before
+                    if site:
+                        self.enqueue(url, 1, site)
+
+        async def worker():
+            while True:
+                _, _, url, depth, host = await self.queue.get()
+                try:
+                    await self._process(url, depth, host)
+                except Exception:
+                    self.stats.errors += 1
+                    log.exception("processing %s", url)
+                finally:
+                    self.queue.task_done()
+
+        async def progress():
+            while True:
+                await asyncio.sleep(progress_every)
+                log.info("%s queued=%d", self.stats, self.queue.qsize())
+                self.state.save()
+
+        tasks = [asyncio.create_task(worker()) for _ in range(self.c["concurrency"])]
+        tasks.append(asyncio.create_task(progress()))
+        try:
+            await self.queue.join()
+        finally:
+            for t in tasks:
+                t.cancel()
+            for site in {id(s): s for s in self.sites.values()}.values():  # aliases share a Site
+                if site.pending:
+                    await self._release(site)
+            await self.flush()
+            self.state.save()
+        return self.stats
+
+
+# ---- sinks ---------------------------------------------------------------
+def node_headers() -> dict:
+    """The node's admin password (GEOFED_NODE_PASSWORD), for nodes that need a login to take documents."""
+    pw = os.environ.get("GEOFED_NODE_PASSWORD")
+    return {"Authorization": f"Bearer {pw}"} if pw else {}
+
+
+def node_sink(node_url: str) -> Sink:
+    client = httpx.AsyncClient(timeout=60, headers=node_headers())
+
+    async def send(docs: list[dict]) -> None:
+        r = await client.post(f"{node_url.rstrip('/')}/documents/bulk", json=docs)
+        r.raise_for_status()
+        log.info("indexed %d docs → %s", len(docs), r.json().get("stored"))
+    return send
+
+
+def node_deleter(node_url: str) -> Deleter:
+    client = httpx.AsyncClient(timeout=60, headers=node_headers())
+
+    async def delete(ids: list[str]) -> None:
+        r = await client.post(f"{node_url.rstrip('/')}/documents/delete", json={"ids": ids})
+        r.raise_for_status()
+        log.info("removed %d docs", len(ids))
+    return delete
+
+
+def jsonl_sink(path: str) -> Sink:
+    async def send(docs: list[dict]) -> None:
+        with open(path, "a", encoding="utf-8") as f:
+            for d in docs:
+                f.write(json.dumps(d, ensure_ascii=False) + "\n")
+    return send

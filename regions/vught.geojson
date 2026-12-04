@@ -1,0 +1,62 @@
+{
+ "type": "Feature",
+ "properties": {
+  "name": "Gemeente Vught",
+  "source": "APPROXIMATE hand-drawn outline \u2014 run `python -m geofed.crawler boundary crawl/vught.json` for the official boundary"
+ },
+ "geometry": {
+  "type": "Polygon",
+  "coordinates": [
+   [
+    [
+     5.165,
+     51.612
+    ],
+    [
+     5.205,
+     51.596
+    ],
+    [
+     5.262,
+     51.6
+    ],
+    [
+     5.3,
+     51.618
+    ],
+    [
+     5.338,
+     51.64
+    ],
+    [
+     5.33,
+     51.668
+    ],
+    [
+     5.3,
+     51.684
+    ],
+    [
+     5.262,
+     51.682
+    ],
+    [
+     5.225,
+     51.684
+    ],
+    [
+     5.19,
+     51.668
+    ],
+    [
+     5.168,
+     51.642
+    ],
+    [
+     5.165,
+     51.612
+    ]
+   ]
+  ]
+ }
+}

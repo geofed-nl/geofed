@@ -1,0 +1,38 @@
+# The Dutch hierarchy on one machine. Gemeente nodes hold an index; aggregator nodes
+# (GEOFED_CHILDREN) hold nothing and ask the regions below them on every search.
+# In production each gemeente runs wherever it likes and GEOFED_URL is its public URL.
+x-node: &node
+  build: .
+  restart: unless-stopped
+  environment: &env
+    GEOFED_SEEDS: http://nederland:8000,http://noord-brabant:8000
+
+services:
+  nederland:
+    <<: *node
+    environment: { <<: *env, GEOFED_NODE_ID: nederland, GEOFED_URL: "http://nederland:8000",
+                   GEOFED_REGION: regions/nederland.geojson, GEOFED_CHILDREN: noord-brabant }
+    ports: ["8001:8000"]
+    volumes: [nederland-data:/data]
+  noord-brabant:
+    <<: *node
+    environment: { <<: *env, GEOFED_NODE_ID: noord-brabant, GEOFED_URL: "http://noord-brabant:8000",
+                   GEOFED_REGION: regions/noord-brabant.geojson,
+                   GEOFED_CHILDREN: "s-hertogenbosch,vught,boxtel,sint-michielsgestel,heusden,oisterwijk,tilburg,eindhoven,breda,helmond,oss" }
+    ports: ["8002:8000"]
+    volumes: [noord-brabant-data:/data]   # its list of children, as edited on the status page
+  s-hertogenbosch:
+    <<: *node
+    environment: { <<: *env, GEOFED_NODE_ID: s-hertogenbosch, GEOFED_URL: "http://s-hertogenbosch:8000",
+                   GEOFED_REGION: regions/s-hertogenbosch.geojson }
+    ports: ["8003:8000"]
+    volumes: [s-hertogenbosch-data:/data]
+  # Fill it with:  python -m geofed.crawler crawl crawl/vught.json --node http://localhost:8004
+  vught:
+    <<: *node
+    environment: { <<: *env, GEOFED_NODE_ID: vught, GEOFED_URL: "http://vught:8000",
+                   GEOFED_REGION: regions/vught.geojson }
+    ports: ["8004:8000"]
+    volumes: [vught-data:/data, ./regions/vught.geojson:/app/regions/vught.geojson:ro]
+
+volumes: { nederland-data: {}, noord-brabant-data: {}, s-hertogenbosch-data: {}, vught-data: {} }

@@ -1,0 +1,172 @@
+"""One domain for the federation (nested names) and the admin login."""
+import asyncio
+import os
+from pathlib import Path
+
+import httpx
+import pytest
+
+from geofed.admin import COOKIE, Admin
+from geofed.domain import Domain, DomainError
+from geofed.node import Config, create_app
+
+ROOT = Path(__file__).resolve().parent.parent
+D = "geofed.test"
+TREE = {  # id: (region file, children, host)
+    "nederland": ("nederland", "noord-brabant", D),
+    "noord-brabant": ("noord-brabant", "vught", f"noord-brabant.{D}"),
+    "vught": ("vught", "", f"vught.noord-brabant.{D}"),
+}
+
+
+# ---------------------------------------------------------------- Domain
+def test_names_follow_the_tree():
+    nb = Domain(D, f"https://noord-brabant.{D}", "noord-brabant")
+    assert nb.enabled and nb.child_url("vught") == f"https://vught.noord-brabant.{D}"
+    assert Domain(D, f"https://{D}", "nederland").child_url("noord-brabant") == f"https://noord-brabant.{D}"
+    assert Domain(D, f"http://{D}:8001", "nederland").child_url("x") == f"http://x.{D}:8001"
+    assert nb.name_ok(f"vught.noord-brabant.{D}", "vught") and nb.name_ok(D, "nederland")
+    assert not nb.name_ok(f"vught.noord-brabant.{D}", "tilburg")   # first label is the id
+    assert not nb.name_ok(f"vught.{D}.evil.example", "vught")     # not under the domain
+    assert not nb.name_ok(f"vughtgeofed.test", "vughtgeofed")
+    assert nb.accepts({"id": "vught", "url": f"https://vught.noord-brabant.{D}"})
+    assert not nb.accepts({"id": "vught", "url": "https://10.0.0.7:8000"})
+    assert not nb.accepts({"id": "vught", "url": f"http://vught.noord-brabant.{D}"})  # wrong scheme
+    assert Domain(None, "http://anything:8000", "x").accepts({"id": "y", "url": "http://z"})  # no domain: open
+
+
+def test_a_node_must_live_at_its_name():
+    with pytest.raises(DomainError):
+        Domain(D, "https://10.0.0.7:8000", "vught")
+    with pytest.raises(DomainError):
+        Domain(D, f"https://tilburg.noord-brabant.{D}", "vught")
+
+
+# ---------------------------------------------------------------- Admin
+def test_admin_password_and_sessions(tmp_path):
+    a = Admin(str(tmp_path / "admin.json"), public=False)
+    assert not a.required and a.allowed(None, None)        # test setup: open
+    with pytest.raises(ValueError):
+        a.set_password("kort")
+    a.set_password("een lang wachtwoord")
+    assert a.required and not a.allowed(None, None)
+    assert a.check_password("een lang wachtwoord") and not a.check_password("fout wachtwoord")
+    s = a.new_session()
+    assert a.session_ok(s) and not a.session_ok(s[:-1] + ("0" if s[-1] != "0" else "1"))
+    assert not a.session_ok("1." + s.split(".")[1])          # expiry can't be changed
+    assert a.allowed(None, "Bearer een lang wachtwoord") and not a.allowed(None, "Bearer fout")
+    assert oct(os.stat(tmp_path / "admin.json").st_mode & 0o777) == "0o600"
+    # a running node picks up a password set with the command; old sessions end
+    b = Admin(str(tmp_path / "admin.json"), public=False)
+    os.utime(tmp_path / "admin.json", (1, 1))
+    b.set_password("nog een ander wachtwoord")
+    assert not a.session_ok(s) and a.check_password("nog een ander wachtwoord")
+    assert Admin(None, public=True).required                   # a public federation always asks
+
+
+# ---------------------------------------------------------------- nodes with a domain
+class Router(httpx.AsyncBaseTransport):
+    def __init__(self, apps):
+        self.t = {host: httpx.ASGITransport(app=app) for host, app in apps.items()}
+        self.asked: list[str] = []
+
+    async def handle_async_request(self, request):
+        self.asked.append(request.url.host)
+        if request.url.host not in self.t:
+            raise httpx.ConnectError("no such host", request=request)
+        return await self.t[request.url.host].handle_async_request(request)
+
+
+def federation(monkeypatch, tmp_path, password="beheer wachtwoord"):
+    apps = {}
+    for nid, (region, children, host) in TREE.items():
+        for k, v in {"GEOFED_NODE_ID": nid, "GEOFED_URL": f"http://{host}", "GEOFED_CHILDREN": children,
+                     "GEOFED_REGION": str(ROOT / "regions" / f"{region}.geojson"), "GEOFED_DOMAIN": D,
+                     "GEOFED_DATA_DIR": str(tmp_path / nid), "GEOFED_ADMIN_PASSWORD": password}.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.delenv("GEOFED_CRAWL_CONFIG", raising=False)
+        apps[host] = create_app(Config())
+    router = Router(apps)
+    nodes = {a.state.node.id: a.state.node for a in apps.values()}
+    for n in nodes.values():
+        n.http = httpx.AsyncClient(transport=router)
+    client = lambda host: httpx.AsyncClient(transport=router, base_url=f"http://{host}")
+    return nodes, router, client
+
+
+def test_wrong_url_for_the_domain_stops_the_node(tmp_path, monkeypatch):
+    for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_URL": "http://10.0.0.7:8000", "GEOFED_DOMAIN": D,
+                 "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"), "GEOFED_DATA_DIR": str(tmp_path)}.items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(DomainError):
+        create_app(Config())
+
+
+def test_parents_call_children_at_their_name_and_ignore_foreign_gossip(tmp_path, monkeypatch):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    vught_host = f"vught.noord-brabant.{D}"
+
+    async def go():
+        # an impostor gossips that it is vught, at an address of its own: not believed
+        nodes["noord-brabant"].registry.merge([{**nodes["vught"].registry.me.to_dict(), "heartbeat": 5,
+                                                 "url": "http://evil.example"}])
+        assert "vught" not in nodes["noord-brabant"].registry.peers
+        # the real one is
+        nodes["noord-brabant"].registry.merge([{**nodes["vught"].registry.me.to_dict(), "heartbeat": 5}])
+        assert nodes["noord-brabant"].registry.peers["vught"].url == f"http://{vught_host}"
+
+        async with client(f"vught.noord-brabant.{D}") as c:
+            pw = {"authorization": "Bearer beheer wachtwoord"}
+            doc = {"title": "Kerstmarkt Vught", "body": "kerstmarkt op het Marktveld",
+                   "location": {"lat": 51.655, "lon": 5.29}}
+            assert (await c.post("/documents", json=doc)).status_code == 401
+            assert (await c.post("/documents", json=doc, headers=pw)).status_code in (200, 201)
+
+        router.asked.clear()
+        async with client(D) as c:
+            r = (await c.get("/search", params={"q": "kerstmarkt"})).json()
+        assert any("Kerstmarkt" in h["title"] for h in r["hits"])
+        assert "evil.example" not in router.asked
+        assert f"noord-brabant.{D}" in router.asked and vught_host in router.asked
+
+        # a child's address can't be set by hand when there is a domain
+        async with client(f"noord-brabant.{D}") as c:
+            pw = {"authorization": "Bearer beheer wachtwoord"}
+            await c.post("/children", json={"id": "vught", "url": "http://evil.example"}, headers=pw)
+            assert nodes["noord-brabant"].children.url_of("vught") == f"http://{vught_host}"
+
+    asyncio.run(go())
+
+
+def test_login_in_the_browser(tmp_path, monkeypatch):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+
+    async def go():
+        async with client(f"vught.noord-brabant.{D}") as c:
+            s = (await c.get("/admin/session")).json()
+            assert s == {"required": True, "has_password": True, "logged_in": False, "domain": D,
+                         "child_suffix": f"vught.noord-brabant.{D}"}
+            assert (await c.get("/search", params={"q": "x"})).status_code == 200     # reading stays public
+            assert (await c.get("/settings")).status_code == 200
+            assert (await c.put("/settings", json={"name": "Team"})).status_code == 401
+            assert (await c.post("/admin/login", json={"password": "fout wachtwoord"})).status_code == 401
+            r = await c.post("/admin/login", json={"password": "beheer wachtwoord"})
+            assert r.status_code == 200 and COOKIE in r.cookies
+            assert (await c.get("/admin/session")).json()["logged_in"] is True
+            assert (await c.put("/settings", json={"name": "Team"})).status_code == 200
+            await c.post("/admin/logout")
+            c.cookies.clear()
+            assert (await c.put("/settings", json={"name": "Team"})).status_code == 401
+
+    asyncio.run(go())
+
+
+def test_a_public_node_without_password_refuses_changes(tmp_path, monkeypatch):
+    nodes, router, client = federation(monkeypatch, tmp_path, password="")
+
+    async def go():
+        async with client(f"vught.noord-brabant.{D}") as c:
+            r = await c.put("/settings", json={"name": "Team"})
+            assert r.status_code == 401 and "set-password" in r.json()["detail"]
+
+    asyncio.run(go())

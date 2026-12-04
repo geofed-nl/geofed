@@ -1,0 +1,753 @@
+"""A geofed node: HTTP API, gossip loop, write routing and federated search.
+
+Two kinds of node:
+* a gemeente node holds an index (GEOFED_REGION = the municipality's outline):
+      GEOFED_NODE_ID=vught GEOFED_REGION=regions/vught.geojson uvicorn geofed.server:app --port 8004
+* an aggregator node holds no documents; it lists the regions below it and asks them,
+  live, on every search (GEOFED_REGION is only its outline on the map):
+      GEOFED_NODE_ID=noord-brabant GEOFED_CHILDREN=vught,s-hertogenbosch \
+      GEOFED_REGION=regions/noord-brabant.geojson uvicorn geofed.server:app --port 8002
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import logging
+import os
+import time
+import uuid
+from collections import defaultdict
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from typing import Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+
+from .area import AreaError, AreaStore
+from .admin import COOKIE, SESSION_HOURS, Admin
+from .children import ChildError, ChildIn, ChildManager
+from .domain import Domain
+from .federation import Peer, Registry
+from .geocode import ReverseGeocoder
+from .geo import BBox, Region
+from .index import LocalIndex, Stats, tokenize
+from .settings import NodeSettings, SettingsError, SettingsIn
+from .sites import SiteEdit, SiteError, SiteIn, SiteManager, crawl_settings
+
+log = logging.getLogger("geofed")
+
+
+# ---------------------------------------------------------------- models
+class Location(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+
+
+class DocIn(BaseModel):
+    id: str | None = None
+    title: str
+    body: str = ""
+    url: str | None = None
+    tags: list[str] = []
+    location: Location | None = None
+    kind: Literal["page", "news", "event"] = "page"
+    date: str | None = Field(None, max_length=40)   # news: published; event: start (ISO 8601)
+    ends: str | None = Field(None, max_length=40)   # event end
+    venue: str | None = Field(None, max_length=300)
+
+
+class DeleteIn(BaseModel):
+    ids: list[str]
+
+
+class InternalQuery(BaseModel):
+    terms: list[str]
+    path: list[str] = []                     # nodes this query passed through (guards against cycles)
+    timeout: float = 2.0                     # time this node has to answer, children included
+    bbox: list[float] | None = None
+    circle: list[float] | None = None  # lat, lon, radius_km
+    near: list[float] | None = None    # lat, lon
+    half_life_km: float = 500.0
+    stats: dict | None = None
+    k: int = 10
+    kind: str | None = None
+    date_from: str | None = None
+    sort: str = "relevance"
+    today: str | None = None                 # the coordinator's date, so all regions rank alike
+    past_events: bool = False
+    expand: bool = False                     # phase 1: also report related indexed words
+    groups: list[list[tuple[str, float]]] | None = None  # phase 2: expanded, weighted terms
+
+
+class LoginIn(BaseModel):
+    password: str = Field(max_length=500)
+
+
+class RegionIn(BaseModel):
+    name: str | None = Field(None, max_length=200)
+    geojson: dict | None = None
+
+
+class Gossip(BaseModel):
+    peers: list[dict]
+
+
+# ---------------------------------------------------------------- config
+class Config:
+    def __init__(self) -> None:
+        e = os.environ.get
+        self.node_id = e("GEOFED_NODE_ID", "node-" + uuid.uuid4().hex[:6])
+        self.url = e("GEOFED_URL", "http://127.0.0.1:8000")
+        region = e("GEOFED_REGION")
+        if region and Path(region).exists():
+            self.region = Region(json.loads(Path(region).read_text()))
+        elif region and region.count(",") == 3:
+            self.region = Region.from_bbox(BBox.parse(region))
+        else:
+            self.region = Region.from_bbox(BBox(-180, -90, 180, 90))
+        self.seeds = [s.strip() for s in e("GEOFED_SEEDS", "").split(",") if s.strip()]
+        self.data_dir = e("GEOFED_DATA_DIR")
+        # aggregator nodes: the ids of the regions directly below this one
+        self.children = [c.strip() for c in e("GEOFED_CHILDREN", "").split(",") if c.strip()]
+        # "gemeente" holds an index; "aggregator" holds none and asks its children. Fixed at
+        # startup: an aggregator whose last child is removed is still an aggregator.
+        self.role = e("GEOFED_ROLE") or ("aggregator" if self.children else "gemeente")
+        if self.role not in ("gemeente", "aggregator"):
+            raise ValueError("GEOFED_ROLE must be 'gemeente' or 'aggregator'")
+        # aggregators keep their editable list of children here (GEOFED_CHILDREN seeds it once)
+        self.children_file = e("GEOFED_CHILDREN_FILE") or (
+            os.path.join(self.data_dir, "children.json") if self.data_dir else None)
+        self.gossip_interval = float(e("GEOFED_GOSSIP_INTERVAL", "1.0"))
+        self.fail_after = float(e("GEOFED_FAIL_AFTER", "5.0"))
+        self.timeout = float(e("GEOFED_TIMEOUT", "2.0"))
+        self.sites_file = None if self.role == "aggregator" else e("GEOFED_SITES_FILE") or (
+            os.path.join(self.data_dir, "sites.json") if self.data_dir else None)
+        # one domain for the whole federation (nested names, see domain.py); makes logins required
+        self.domain = e("GEOFED_DOMAIN")
+        self.admin_file = e("GEOFED_ADMIN_FILE") or (
+            os.path.join(self.data_dir, "admin.json") if self.data_dir else None)
+        # the owner's contact details and the crawler's User-Agent
+        self.settings_file = e("GEOFED_SETTINGS_FILE") or (
+            os.path.join(self.data_dir, "settings.json") if self.data_dir else None)
+        # an outline or name set on the settings page; GEOFED_REGION stays the original
+        self.region_override_file = e("GEOFED_REGION_OVERRIDE") or (
+            os.path.join(self.data_dir, "region.geojson") if self.data_dir else None)
+
+
+# ---------------------------------------------------------------- query expansion
+FUZZY_WEIGHT, COMPOUND_WEIGHT = 0.8, 0.5
+
+
+def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: Stats,
+                 max_fuzzy: int = 3, max_compound: int = 5):
+    """Turn each query term into a weighted group of alternatives.
+
+    * Spelling variants are used only for a word that occurs nowhere in the federation:
+      a typo or a different spelling (adventzondag → adventszondag).
+    * Compound words that start or end with the term are always added, at lower weight:
+      "zondag" also finds "adventszondag", "kamp" also "kampvught".
+    Exact matches keep weight 1, so they still rank first.
+    Returns (groups, {term: [all variants used]}, {term: [spelling variants used]}).
+    """
+    df = lambda w: stats.df.get(w, 0)
+    groups, expanded, spelling = [], {}, {}
+    for t in terms:
+        vs = variants.get(t, {})
+        by_df = lambda kind: sorted((w for w, k in vs.items() if k == kind), key=lambda w: (-df(w), w))
+        fuzzy = by_df("fuzzy")[:max_fuzzy] if df(t) == 0 else []
+        compound = by_df("compound")[:max_compound]
+        g = [(t, 1.0)] + [(w, FUZZY_WEIGHT) for w in fuzzy] + [(w, COMPOUND_WEIGHT) for w in compound]
+        groups.append(g)
+        if len(g) > 1:
+            expanded[t] = [w for w, _ in g[1:]]
+        if fuzzy:
+            spelling[t] = fuzzy
+    return groups, expanded, spelling
+
+
+# ---------------------------------------------------------------- node
+class Node:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        # only gemeente nodes keep documents; an aggregator's index stays empty and in memory
+        self.index = LocalIndex(None if cfg.role == "aggregator" else cfg.data_dir)
+        self.domain = Domain(cfg.domain, cfg.url, cfg.node_id)
+        self.admin = Admin(cfg.admin_file, public=self.domain.enabled, env_password=os.environ.get("GEOFED_ADMIN_PASSWORD"))
+        self.registry = Registry(Peer(cfg.node_id, cfg.url, cfg.region, role=cfg.role), cfg.fail_after)
+        self.registry.accept = self.domain.accepts  # gossip only from names under the domain
+        self.area = AreaStore(self, cfg.region_override_file)  # may replace cfg.region
+        self.children = ChildManager(self, cfg.children_file if cfg.role == "aggregator" else None,
+                                     cfg.children if cfg.role == "aggregator" else [])
+        self.http: httpx.AsyncClient | None = None
+        self.settings = NodeSettings(cfg.settings_file, cfg.url, crawl_settings()["user_agent"])
+        self.geocoder = ReverseGeocoder(self, os.path.join(cfg.data_dir, "geocache.json") if cfg.data_dir else None,
+                                        os.environ.get("GEOFED_NOMINATIM", "https://nominatim.openstreetmap.org/reverse"))
+        self.sites = SiteManager(self, cfg.sites_file)
+        self.sites.sync()  # the config's seeds into the list (once), and an entry for unclaimed documents
+
+    @property
+    def id(self) -> str:
+        return self.cfg.node_id
+
+    @property
+    def is_leaf(self) -> bool:
+        return self.cfg.role == "gemeente"
+
+    # ---- gossip -------------------------------------------------------
+    def _refresh_self(self) -> None:
+        if self.is_leaf:
+            self.registry.me.extent = self.index.extent(self.id)
+            self.registry.me.doc_count = self.index.count({self.id})
+        else:  # for the map: the documents held by the gemeenten below
+            reg = self.registry
+            self.registry.me.doc_count = sum(reg.peers[i].doc_count for i in reg.leaves_under(reg.me))
+
+    async def gossip_loop(self) -> None:
+        while True:
+            try:
+                self.registry.tick()
+                self._refresh_self()
+                targets = [p.url for p in self.registry.gossip_targets()]
+                if len(self.registry.peers) == 1:
+                    targets = self.cfg.seeds  # bootstrap / rejoin via seeds
+                await asyncio.gather(*(self._gossip_with(u) for u in targets if u != self.cfg.url))
+            except Exception:  # never let the loop die
+                log.exception("gossip round failed")
+            await asyncio.sleep(self.cfg.gossip_interval)
+
+    async def _gossip_with(self, url: str) -> None:
+        try:
+            r = await self.http.post(f"{url}/federation/gossip",
+                                     json={"peers": self.registry.snapshot()}, timeout=1.0)
+            self.registry.merge(r.json()["peers"])
+        except Exception:
+            pass  # unreachable peers simply stop advancing their heartbeat
+
+    # ---- writes -------------------------------------------------------
+    # A gemeente node indexes only what lies in its own gemeente; it does not pass documents on
+    # to other nodes. Aggregators accept no documents at all. So whoever crawls for a gemeente
+    # has to do it on that gemeente's node: a province cannot crawl on its gemeenten's behalf.
+    def accepts(self, doc: dict) -> str | None:
+        """None if this node stores the document, else the reason it does not."""
+        if not self.is_leaf:
+            return "aggregator"
+        if self.sites.is_excluded(doc.get("url")):
+            return "excluded"  # removed from this gemeente's sites
+        loc = doc.get("location")
+        if not loc:
+            return None  # no location: it was sent here, so it belongs to this gemeente
+        owner = self.registry.owner_for_point(loc["lat"], loc["lon"])
+        if owner is None or owner.id != self.id:
+            return f"belongs to {owner.id}" if owner else "outside every gemeente"
+        return None
+
+    async def ingest(self, docs: list[dict], adopt: bool = True) -> dict:
+        """adopt: attach documents to the entry for their website in the Sites list (a crawl
+        started here attaches them to its own site instead)."""
+        result: dict = {"stored": {}, "rejected": {}, "ids": []}
+        stored = []
+        for d in docs:
+            d["id"] = d.get("id") or uuid.uuid4().hex
+            result["ids"].append(d["id"])
+            why = self.accepts(d)
+            if why:
+                result["rejected"][d["id"]] = why
+                continue
+            self.index.put(d, self.id)
+            stored.append(d)
+            result["stored"][self.id] = result["stored"].get(self.id, 0) + 1
+        if adopt and stored:
+            self.sites.adopt(stored)
+        return result
+
+    async def delete_everywhere(self, doc_id: str) -> dict:
+        """Remove a document from this gemeente's index (the only place it is kept)."""
+        return {self.id: self.index.delete(doc_id)} if self.is_leaf else {}
+
+    # ---- federated search ----------------------------------------------
+    # A search runs in two phases over the tree below this node: (1) term statistics, summed
+    # over every gemeente so BM25 scores compare across regions, (2) the query itself, each
+    # gemeente returning its top k and each aggregator passing on the best k of its children.
+    # Nothing is cached: every search asks the gemeenten again.
+    async def _call(self, url: str, path: str, body: dict | None, timeout: float):
+        """POST (or GET without a body). Returns (status, payload, ms)."""
+        t0 = time.perf_counter()
+        ms = lambda: round((time.perf_counter() - t0) * 1000, 1)
+        try:
+            r = await (self.http.post(f"{url}{path}", json=body, timeout=timeout) if body is not None
+                       else self.http.get(f"{url}{path}", timeout=timeout))
+            r.raise_for_status()
+            return "ok", r.json(), ms()
+        except httpx.TimeoutException:
+            return "timeout", None, ms()
+        except Exception as exc:
+            return f"error: {type(exc).__name__}", None, ms()
+
+    def _children(self, q: InternalQuery) -> tuple[list[tuple[str, str]], dict[str, dict]]:
+        """The child regions to ask as (id, url), and a status for the ones that cannot be asked."""
+        area = BBox(*q.bbox) if q.bbox else (BBox.around(*q.circle) if q.circle else None)
+        ask, skipped = [], {}
+        for cid in self.children.ids:
+            p = self.registry.peers.get(cid)
+            url = self.children.url_of(cid)
+            if cid in q.path or cid == self.id:
+                continue                                   # a cycle in the configuration
+            if p is not None and area and not p.covers(area):
+                continue                                   # outside the searched area
+            if url is None:
+                skipped[cid] = {"status": "unknown"}       # never seen, and no address configured
+            elif p is not None and not self.registry.is_alive(p):
+                skipped[cid] = {"status": "down"}          # gossip says it stopped
+            else:
+                ask.append((cid, url))                     # alive, or not in gossip yet: just ask
+        return ask, skipped
+
+    async def _fan_out(self, q: InternalQuery, endpoint: str, extra: dict | None = None):
+        ask, nodes = self._children(q)
+        body = {**q.model_dump(), **(extra or {}), "path": q.path + [self.id],
+                "timeout": max(0.3, q.timeout - 0.2)}  # leave each level time to merge
+        res = await asyncio.gather(*(self._call(url, endpoint, body, q.timeout) for _, url in ask))
+        out = []
+        for (cid, _), (st, payload, ms) in zip(ask, res):
+            if st == "ok":
+                out.append(payload)
+                nodes.update(payload.get("nodes", {}))
+            else:
+                nodes[cid] = {"status": st, "ms": ms}
+        return out, nodes
+
+    # ---- status of the tree below (live: every node is asked now) ------------
+    async def status(self, path: list[str], timeout: float = 2.0) -> dict:
+        me = self.registry.me
+        out = {"id": self.id, "name": me.name, "role": self.cfg.role, "url": self.cfg.url,
+               "status": "up", "docs": me.doc_count, "contact": self.settings.contact}
+        if self.is_leaf:
+            return out
+        path = path + [self.id]
+
+        async def child(cid: str) -> dict:
+            p = self.registry.peers.get(cid)
+            e = self.children.entries.get(cid, {})
+            base = {"id": cid, "name": self.children.name_of(cid), "configured_url": e.get("url"),
+                    "role": p.role if p else None, "url": self.children.url_of(cid),
+                    "last_seen_s": round(time.monotonic() - p.updated_at, 1) if p else None}
+            if cid in path:
+                return {**base, "status": "loop"}
+            if not base["url"]:
+                return {**base, "status": "unknown"}
+            st, payload, ms = await self._call(
+                base["url"], f"/federation/status?path={','.join(path)}&timeout={max(0.5, timeout - 0.4)}",
+                None, timeout)
+            if st != "ok":
+                return {**base, "status": "down", "error": st, "ms": ms}
+            return {**base, **payload, "name": self.children.name_of(cid), "ms": ms,
+                    "configured_url": e.get("url"), "last_seen_s": base["last_seen_s"]}
+
+        out["children"] = list(await asyncio.gather(*(child(c) for c in self.children.ids)))
+        return out
+
+    async def tree_stats(self, q: InternalQuery) -> dict:
+        """Phase 1: document frequencies, plus (with expand) words related to the query terms,
+        so the coordinator can expand the query from the numbers of the whole tree."""
+        if self.is_leaf:
+            t0 = time.perf_counter()
+            mine = {self.id}
+            variants = self.index.variants(q.terms, mine) if q.expand else {}
+            extra = [v for vs in variants.values() for v in vs]
+            out = self.index.stats(list(q.terms) + extra, mine).to_dict()
+            out["variants"] = variants
+            out["nodes"] = {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1)}}
+            return out
+        parts, nodes = await self._fan_out(q, "/internal/stats")
+        stats, variants = Stats(), {}
+        for part in parts:
+            stats.merge(Stats.from_dict(part))
+            for t, vs in part.get("variants", {}).items():
+                variants.setdefault(t, {}).update(vs)
+        return {**stats.to_dict(), "variants": variants, "nodes": nodes}
+
+    def _area_meets(self, q: InternalQuery) -> bool:
+        """Does this gemeente's area meet the query's bbox or circle? (documents without a
+        position are about the whole gemeente)"""
+        box = BBox(*q.bbox) if q.bbox else BBox.around(*q.circle) if q.circle else None
+        return box is not None and self.cfg.region.intersects_bbox(box)
+
+    async def tree_search(self, q: InternalQuery) -> dict:
+        """Phase 2: the best k hits of this node's tree."""
+        if self.is_leaf:
+            t0 = time.perf_counter()
+            hits = self.index.search(
+                q.terms, Stats.from_dict(q.stats) if q.stats else None, owners={self.id},
+                bbox=BBox(*q.bbox) if q.bbox else None,
+                circle=tuple(q.circle) if q.circle else None,
+                near=tuple(q.near) if q.near else None,
+                half_life_km=q.half_life_km, k=q.k,
+                groups=[[(t, w) for t, w in g] for g in q.groups] if q.groups else None,
+                kind=q.kind, date_from=q.date_from, sort=q.sort,
+                today=dt.date.fromisoformat(q.today) if q.today else None, past_events=q.past_events,
+                area_in=self._area_meets(q))
+            for h in hits:
+                h["served_by"] = self.id
+                if not h.get("location"):
+                    h["area"] = self.id  # about the whole gemeente
+            return {"hits": hits, "nodes": {self.id: {
+                "status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1), "hits": len(hits)}}}
+        parts, nodes = await self._fan_out(q, "/internal/search")
+        return {"hits": merge_hits([h for part in parts for h in part["hits"]], q.sort, q.k),
+                "nodes": nodes}
+
+    async def search(self, q: str, bbox: BBox | None, circle, near, half_life_km: float,
+                     k: int, timeout: float, kind: str | None = None, sort: str = "relevance",
+                     upcoming: bool = False, past_events: bool = False) -> dict:
+        t0 = time.perf_counter()
+        terms = tokenize(q)
+        if circle and not near and not terms:
+            near = (circle[0], circle[1])  # geo-only: rank nearest first
+        today = dt.date.today().isoformat()
+        base = InternalQuery(
+            terms=terms, timeout=timeout,
+            bbox=bbox.to_list() if bbox else None, circle=list(circle) if circle else None,
+            near=list(near) if near else None, half_life_km=half_life_km, k=k,
+            kind=kind, sort=sort, today=today, date_from=today if upcoming else None,
+            past_events=past_events)
+
+        # phase 1: statistics of the whole tree, then expand the query once for everyone
+        stats, groups, expanded, spelling = None, None, {}, {}
+        if terms:
+            st = await self.tree_stats(base.model_copy(update={"expand": True}))
+            stats = Stats.from_dict(st)
+            groups, expanded, spelling = expand_query(terms, st.get("variants", {}), stats)
+        # phase 2: the query
+        res = await self.tree_search(base.model_copy(update={
+            "stats": stats.to_dict() if stats else None, "groups": groups}))
+        nodes = res["nodes"]
+        return {
+            "query": q, "terms": terms, "expanded": expanded, "spelling": spelling,
+            "coordinator": self.id,
+            "took_ms": round((time.perf_counter() - t0) * 1000, 1),
+            # the gemeenten that were asked, and whether any of them did not answer
+            "nodes": nodes,
+            "partial": any(v["status"] != "ok" for v in nodes.values()),
+            "hits": res["hits"],
+        }
+
+
+def merge_hits(hits: list[dict], sort: str, k: int) -> list[dict]:
+    best: dict[str, dict] = {}
+    for h in hits:
+        if h["id"] not in best or h["score"] > best[h["id"]]["score"]:
+            best[h["id"]] = h
+    if sort == "newest":
+        return sorted(best.values(), key=lambda h: (h.get("date") or "", h["score"]), reverse=True)[:k]
+    if sort == "soonest":
+        return sorted(best.values(), key=lambda h: (h.get("date") or "9999", -h["score"]))[:k]
+    return sorted(best.values(), key=lambda h: -h["score"])[:k]
+
+
+# ---------------------------------------------------------------- app
+def create_app(cfg: Config | None = None) -> FastAPI:
+    cfg = cfg or Config()
+    node = Node(cfg)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        node.http = httpx.AsyncClient()
+        task = asyncio.create_task(node.gossip_loop())
+        yield
+        task.cancel()
+        for t in node.sites.tasks.values():
+            t.cancel()
+        await node.http.aclose()
+
+    app = FastAPI(title=f"geofed node {cfg.node_id}", lifespan=lifespan)
+    app.state.node = node
+
+    # -- who may change this node (admin.py): searching and reading stay public
+    login_lock = asyncio.Lock()
+
+    def admin_only(request: Request):
+        if node.admin.allowed(request.cookies.get(COOKIE), request.headers.get("authorization")):
+            return
+        if not node.admin.has_password:
+            raise HTTPException(401, "this node has no admin password yet; its operator sets one with "
+                                     "python -m geofed.admin set-password --data <data dir>")
+        raise HTTPException(401, "log in to change this node")
+    ADMIN = [Depends(admin_only)]
+
+    @app.get("/admin/session")
+    def admin_session(request: Request):
+        return {"required": node.admin.required, "has_password": node.admin.has_password,
+                "logged_in": node.admin.allowed(request.cookies.get(COOKIE), request.headers.get("authorization")),
+                "domain": node.domain.base, "child_suffix": node.domain.host if node.domain.enabled else None}
+
+    @app.post("/admin/login")
+    async def admin_login(body: LoginIn, response: Response):
+        async with login_lock:  # one attempt at a time, and a wrong one costs a second
+            if not node.admin.check_password(body.password):
+                await asyncio.sleep(1)
+                raise HTTPException(401, "wrong password" if node.admin.has_password else "no password set on this node")
+        response.set_cookie(COOKIE, node.admin.new_session(), max_age=SESSION_HOURS * 3600, path="/",
+                            httponly=True, samesite="strict", secure=node.cfg.url.startswith("https://"))
+        return {"logged_in": True}
+
+    @app.post("/admin/logout")
+    def admin_logout(response: Response):
+        response.delete_cookie(COOKIE, path="/")
+        return {"logged_in": False}
+
+    @app.get("/", response_class=HTMLResponse)
+    def ui():
+        return HTMLResponse((Path(__file__).parent / "static" / "index.html").read_text(),
+                            headers={"Cache-Control": "no-cache"})
+
+    @app.get("/health")
+    def health():
+        return {"id": node.id, "type": "gemeente" if node.is_leaf else "aggregator",
+                "children": node.children.ids, "docs": node.index.count({node.id}),
+                "peers_alive": len(node.registry.alive())}
+
+    # -- the owner of this node, and how its crawler introduces itself
+    @app.get("/settings")
+    def get_settings():
+        return {**node.settings.public(), "crawls": node.is_leaf}
+
+    @app.put("/settings", dependencies=ADMIN)
+    def put_settings(body: SettingsIn):
+        try:
+            return {**node.settings.update(body), "crawls": node.is_leaf}
+        except SettingsError as exc:
+            raise HTTPException(400, str(exc))
+
+    # -- coordinates → a readable address (cached; asks OpenStreetMap's Nominatim once per spot)
+    @app.get("/geo/reverse", dependencies=ADMIN)
+    async def reverse(lat: float = Query(..., ge=-90, le=90), lon: float = Query(..., ge=-180, le=180)):
+        return {"lat": lat, "lon": lon, "address": await node.geocoder.address(lat, lon)}
+
+    @app.get("/geo/search", dependencies=ADMIN)
+    async def geo_search(q: str = Query(..., min_length=3, max_length=200)):
+        """An address → matching spots inside this node's region (Nominatim, cached)."""
+        try:
+            hits = await node.geocoder.search(q, node.cfg.region)
+        except (httpx.HTTPError, ValueError):
+            raise HTTPException(502, "adres opzoeken lukt nu niet; probeer het later opnieuw of kies op de kaart")
+        return {"query": q, "results": [h for h in hits if h["inside"]], "elsewhere": sum(not h["inside"] for h in hits)}
+
+    # -- this node's own region: its outline and name
+    @app.get("/region")
+    def get_region():
+        return node.area.info()
+
+    @app.put("/region", dependencies=ADMIN)
+    def put_region(body: RegionIn):
+        """{"name": …} renames, {"geojson": …} replaces the outline (Polygon, MultiPolygon,
+        Feature or FeatureCollection); both at once is fine."""
+        if body.name is None and body.geojson is None:
+            raise HTTPException(400, "give a name, a geojson, or both")
+        try:
+            return node.area.update(body.geojson, body.name)
+        except AreaError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.delete("/region", dependencies=ADMIN)
+    def reset_region():
+        """Back to the original region (GEOFED_REGION), outline and name."""
+        return node.area.reset()
+
+    @app.get("/contact", response_class=HTMLResponse)
+    def contact_page():
+        """Where the crawler's User-Agent points: who runs this node (the app's contact view)."""
+        return ui()
+
+    # -- federation
+    @app.get("/federation/peers")
+    def peers():
+        return {"self": node.id, "peers": [
+            {**p.to_dict(), "alive": node.registry.is_alive(p)}
+            for p in node.registry.peers.values()]}
+
+    @app.post("/federation/gossip")
+    def gossip(g: Gossip):
+        node.registry.merge(g.peers)
+        return {"peers": node.registry.snapshot()}
+
+    @app.get("/federation/route")
+    def route(lat: float, lon: float):
+        p = node.registry.owner_for_point(lat, lon)  # the gemeente that stores documents here
+        return {"owner": p.id if p else None, "url": p.url if p else None}
+
+    @app.get("/federation/status")
+    async def status(path: str = "", timeout: float = Query(2.0, gt=0, le=10)):
+        """This node and, for an aggregator, every region below it, checked live."""
+        return await node.status([p for p in path.split(",") if p], timeout)
+
+    # -- an aggregator's child regions
+    def aggregator_only():
+        if node.is_leaf:
+            raise HTTPException(400, f"{node.id!r} is a gemeente node; it has no child regions")
+
+    @app.get("/children")
+    def list_children():
+        aggregator_only()
+        reg = node.registry
+        return {"region": node.id, "children": [
+            {**e, "display_name": node.children.name_of(e["id"]),
+             "role": reg.peers[e["id"]].role if e["id"] in reg.peers else None,
+             "alive": reg.is_alive(reg.peers[e["id"]]) if e["id"] in reg.peers else False}
+            for e in node.children.entries.values()]}
+
+    @app.post("/children", dependencies=ADMIN)
+    def add_child(body: ChildIn):
+        aggregator_only()
+        try:
+            return node.children.upsert(body)
+        except ChildError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.delete("/children/{cid}", dependencies=ADMIN)
+    def remove_child(cid: str):
+        aggregator_only()
+        try:
+            return {"removed": node.children.remove(cid)}
+        except KeyError:
+            raise HTTPException(404, f"{cid!r} is not a child of {node.id!r}")
+
+    # -- documents: only a gemeente node takes them, and only for its own gemeente
+    def gemeente_only(what: str):
+        if not node.is_leaf:
+            raise HTTPException(403, f"{node.id!r} is an aggregator and holds no documents; "
+                                     f"{what} on the gemeente's own node")
+
+    @app.post("/documents", dependencies=ADMIN)
+    async def put_one(doc: DocIn):
+        gemeente_only("send documents")
+        return await node.ingest([doc.model_dump()])
+
+    @app.post("/documents/bulk", dependencies=ADMIN)
+    async def put_bulk(docs: list[DocIn]):
+        gemeente_only("send documents")
+        return await node.ingest([d.model_dump() for d in docs])
+
+    @app.post("/documents/delete", dependencies=ADMIN)
+    async def delete_many(body: DeleteIn):
+        gemeente_only("delete documents")
+        return {"removed": sum(node.index.delete(i) for i in body.ids)}
+
+    @app.delete("/documents/{doc_id}", dependencies=ADMIN)
+    async def delete(doc_id: str):
+        gemeente_only("delete documents")
+        return {"removed": {node.id: node.index.delete(doc_id)}}
+
+    # -- the crawl list. A node manages and crawls only its own sites: there is no
+    #    forwarding, so no node can start a crawl on another, and aggregators have none.
+    async def at_region(rid: str, request: Request, local, body: dict | None = None):
+        if rid != node.id:
+            peer = node.registry.peers.get(rid)
+            where = f" ({peer.url})" if peer else ""
+            raise HTTPException(403, f"the sites of {rid!r} are managed on its own node{where}, not on {node.id!r}")
+        gemeente_only("sites are added and crawled")
+        try:
+            return await local()
+        except KeyError:
+            raise HTTPException(404, "no such site")
+        except SiteError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/regions/{rid}/sites")
+    async def list_sites(rid: str, request: Request):
+        async def local():
+            return {"region": node.id, "sites": node.sites.list(), "excluded": node.sites.excluded}
+        return await at_region(rid, request, local)
+
+    @app.post("/regions/{rid}/sites", dependencies=ADMIN)
+    async def add_site(rid: str, body: SiteIn, request: Request):
+        async def local():
+            return node.sites.add(body)
+        return await at_region(rid, request, local, body.model_dump())
+
+    @app.post("/regions/{rid}/sites/crawl", dependencies=ADMIN)
+    async def crawl_all_sites(rid: str, request: Request):
+        """Crawl every entry of the list."""
+        async def local():
+            return node.sites.start_all()
+        return await at_region(rid, request, local)
+
+    @app.patch("/regions/{rid}/sites/{site_id}", dependencies=ADMIN)
+    async def edit_site(rid: str, site_id: str, body: SiteEdit, request: Request):
+        async def local():
+            return node.sites.edit(site_id, body)
+        return await at_region(rid, request, local)
+
+    @app.post("/regions/{rid}/sites/{site_id}/crawl", dependencies=ADMIN)
+    async def crawl_site(rid: str, site_id: str, request: Request):
+        async def local():
+            return node.sites.start(site_id)
+        return await at_region(rid, request, local)
+
+    @app.post("/regions/{rid}/sites/include", dependencies=ADMIN)
+    async def include_site(rid: str, body: dict, request: Request):
+        """Put a removed site back in the list, with its settings: {"url": …}."""
+        async def local():
+            return node.sites.include(str(body.get("url", "")))
+        return await at_region(rid, request, local)
+
+    @app.delete("/regions/{rid}/sites/excluded", dependencies=ADMIN)
+    async def forget_site(rid: str, request: Request, url: str = Query(...)):
+        """Drop the record of a removed site: no longer listed, no longer blocked."""
+        async def local():
+            return node.sites.forget(url)
+        return await at_region(rid, request, local)
+
+    @app.delete("/regions/{rid}/sites/{site_id}", dependencies=ADMIN)
+    async def remove_site(rid: str, site_id: str, request: Request, keep_docs: bool = False):
+        async def local():
+            return await node.sites.remove(site_id, keep_docs)
+        return await at_region(rid, request, local)
+
+    # -- internal (node-to-node)
+    @app.post("/internal/stats")
+    async def internal_stats(q: InternalQuery):
+        return await node.tree_stats(q)
+
+    @app.post("/internal/search")
+    async def internal_search(q: InternalQuery):
+        return await node.tree_search(q)
+
+    # -- public search
+    @app.get("/search")
+    async def search(
+        q: str = "",
+        bbox: str | None = Query(None, description="minLon,minLat,maxLon,maxLat"),
+        lat: float | None = None, lon: float | None = None,
+        radius_km: float | None = Query(None, gt=0),
+        near: str | None = Query(None, description="lat,lon — boost results near this point"),
+        half_life_km: float = Query(500.0, gt=0),
+        k: int = Query(10, ge=1, le=100),
+        timeout: float = Query(None, gt=0),
+        kind: Literal["page", "news", "event"] | None = None,
+        sort: Literal["relevance", "newest", "soonest"] = "relevance",
+        upcoming: bool = Query(False, description="events: only those that have not ended"),
+        past_events: bool = Query(False, description="also return events that ended before today"),
+    ):
+        try:
+            b = BBox.parse(bbox) if bbox else None
+            near_pt = tuple(float(x) for x in near.split(",")) if near else None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        circle = None
+        if radius_km is not None:
+            if lat is None or lon is None:
+                raise HTTPException(400, "radius_km needs lat and lon")
+            circle = (lat, lon, radius_km)
+        if not q and not b and not circle and not kind:
+            raise HTTPException(400, "give q, kind, bbox or lat/lon/radius_km")
+        return await node.search(q, b, circle, near_pt, half_life_km, k, timeout or cfg.timeout,
+                                 kind, sort, upcoming, past_events)
+
+    return app
+
+

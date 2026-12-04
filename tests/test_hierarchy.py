@@ -1,0 +1,164 @@
+"""Gemeente nodes hold the documents; aggregator nodes ask the regions below them, live."""
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+
+from geofed.node import Config, create_app
+
+ROOT = Path(__file__).resolve().parent.parent
+TREE = {  # id: (region file, children)
+    "nederland": ("nederland", "noord-brabant"),
+    "noord-brabant": ("noord-brabant", "vught,s-hertogenbosch"),
+    "vught": ("vught", ""),
+    "s-hertogenbosch": ("s-hertogenbosch", ""),
+}
+
+
+class Router(httpx.AsyncBaseTransport):
+    """Sends http://<node id>/… to that node's app, in-process."""
+
+    def __init__(self, apps):
+        self.transports = {nid: httpx.ASGITransport(app=app) for nid, app in apps.items()}
+        self.down: set[str] = set()
+
+    async def handle_async_request(self, request):
+        if request.url.host in self.down or request.url.host not in self.transports:
+            raise httpx.ConnectError("down", request=request)
+        return await self.transports[request.url.host].handle_async_request(request)
+
+
+def federation(monkeypatch, tmp_path):
+    apps = {}
+    for nid, (region, children) in TREE.items():
+        for k, v in {"GEOFED_NODE_ID": nid, "GEOFED_URL": f"http://{nid}", "GEOFED_CHILDREN": children,
+                     "GEOFED_REGION": str(ROOT / "regions" / f"{region}.geojson"),
+                     "GEOFED_DATA_DIR": str(tmp_path / nid)}.items():
+            monkeypatch.setenv(k, v)
+        apps[nid] = create_app(Config())
+    router = Router(apps)
+    nodes = {nid: app.state.node for nid, app in apps.items()}
+    for n in nodes.values():
+        n.http = httpx.AsyncClient(transport=router)
+        for other in nodes.values():  # what gossip would do
+            n.registry.merge([{**other.registry.me.to_dict(), "heartbeat": 1}])
+    client = lambda nid: httpx.AsyncClient(transport=router, base_url=f"http://{nid}")
+    return nodes, router, client
+
+
+DOCS = [
+    {"title": "Kerstmarkt Vught", "body": "kerstmarkt op het Marktveld", "location": {"lat": 51.655, "lon": 5.29}},
+    {"title": "Kerstmarkt Den Bosch", "body": "kerstmarkt op de Parade", "location": {"lat": 51.688, "lon": 5.304}},
+    {"title": "Kerstmarkt Eindhoven", "body": "kerstmarkt", "location": {"lat": 51.44, "lon": 5.47}},
+]
+
+
+def test_only_gemeenten_store_and_aggregators_fan_out(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+
+    async def go():
+        # aggregators take no documents: a province cannot index on its gemeenten's behalf
+        for agg in ("nederland", "noord-brabant"):
+            async with client(agg) as c:
+                assert (await c.post("/documents/bulk", json=DOCS)).status_code == 403
+        # a gemeente keeps only what lies in its own gemeente, and passes nothing on
+        async with client("vught") as c:
+            r = (await c.post("/documents/bulk", json=DOCS)).json()
+        assert r["stored"] == {"vught": 1}
+        assert sorted(r["rejected"].values()) == ["belongs to s-hertogenbosch", "outside every gemeente"]
+        async with client("s-hertogenbosch") as c:
+            assert (await c.post("/documents", json=DOCS[1])).json()["stored"] == {"s-hertogenbosch": 1}
+        assert nodes["nederland"].index.count() == nodes["noord-brabant"].index.count() == 0
+        assert nodes["s-hertogenbosch"].index.count() == 1
+
+        found = {}
+        for nid in TREE:
+            async with client(nid) as c:
+                res = (await c.get("/search", params={"q": "kerstmarkt"})).json()
+            found[nid] = ({h["title"] for h in res["hits"]}, set(res["nodes"]))
+        both = {"Kerstmarkt Vught", "Kerstmarkt Den Bosch"}
+        assert found["nederland"] == (both, {"vught", "s-hertogenbosch"})   # via Noord-Brabant
+        assert found["noord-brabant"] == (both, {"vught", "s-hertogenbosch"})
+        assert found["vught"] == ({"Kerstmarkt Vught"}, {"vught"})          # never asks higher levels
+        assert found["s-hertogenbosch"] == ({"Kerstmarkt Den Bosch"}, {"s-hertogenbosch"})
+
+        # no caching: a new document is found by the next search
+        async with client("vught") as c:
+            await c.post("/documents", json={"title": "Kerstconcert", "body": "kerstmarkt en concert",
+                                             "location": {"lat": 51.65, "lon": 5.3}})
+        async with client("nederland") as c:
+            res = (await c.get("/search", params={"q": "kerstmarkt"})).json()
+        assert len(res["hits"]) == 3
+
+        # a gemeente that does not answer makes the result partial, the rest still comes back
+        router.down.add("s-hertogenbosch")
+        async with client("noord-brabant") as c:
+            res = (await c.get("/search", params={"q": "kerstmarkt"})).json()
+        assert res["partial"] and res["nodes"]["s-hertogenbosch"]["status"].startswith("error")
+        assert "Kerstmarkt Den Bosch" not in {h["title"] for h in res["hits"]} and len(res["hits"]) == 2
+
+    asyncio.run(go())
+
+
+def test_status_page_and_managing_children(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+
+    def flat(tree, depth=0):
+        yield depth, tree
+        for c in tree.get("children", []):
+            yield from flat(c, depth + 1)
+
+    async def go():
+        async with client("noord-brabant") as nb, client("nederland") as nl, client("vught") as v:
+            # a gemeente that never ran (no address) and one with an address that does not answer
+            assert (await nb.post("/children", json={"id": "tilburg"})).status_code == 200
+            assert (await nb.post("/children", json={"id": "breda", "name": "Gemeente Breda",
+                                                     "url": "http://breda"})).status_code == 200
+            router.down.add("s-hertogenbosch")
+            tree = (await nl.get("/federation/status")).json()
+            rows = {t["id"]: (d, t["status"]) for d, t in flat(tree)}
+            assert rows == {"nederland": (0, "up"), "noord-brabant": (1, "up"), "vught": (2, "up"),
+                            "s-hertogenbosch": (2, "down"), "tilburg": (2, "unknown"), "breda": (2, "down")}
+            names = {t["id"]: t["name"] for _, t in flat(tree)}
+            assert names["tilburg"] == "Gemeente Tilburg" and names["vught"] == "Gemeente Vught"
+
+            # searches still work, and say which gemeenten were missing
+            res = (await nl.get("/search", params={"q": "kerstmarkt"})).json()
+            assert res["partial"] and res["nodes"]["vught"]["status"] == "ok"
+            assert res["nodes"]["tilburg"]["status"] == "unknown"
+
+            # the list is saved, refuses loops and bad ids, and only aggregators have one
+            saved = json.loads((tmp_path / "noord-brabant" / "children.json").read_text())
+            assert [c["id"] for c in saved] == ["vught", "s-hertogenbosch", "tilburg", "breda"]
+            assert (await nb.post("/children", json={"id": "nederland"})).status_code == 400
+            assert (await nb.post("/children", json={"id": "Den Bosch!"})).status_code == 400
+            assert (await v.get("/children")).status_code == 400
+            assert (await nb.delete("/children/tilburg")).status_code == 200
+            assert (await nb.delete("/children/tilburg")).status_code == 404
+            assert nodes["noord-brabant"].registry.me.children == ["vught", "s-hertogenbosch", "breda"]
+
+    asyncio.run(go())
+
+
+def test_a_node_manages_and_crawls_only_its_own_sites(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+
+    async def go():
+        site = {"url": "www.zinindenbosch.example", "crawl": False}
+        async with client("noord-brabant") as nb, client("vught") as v, client("s-hertogenbosch") as b:
+            # the province can neither add, list nor crawl a gemeente's sites…
+            r = await nb.post("/regions/s-hertogenbosch/sites", json=site)
+            assert r.status_code == 403 and "own node" in r.json()["detail"]
+            assert (await nb.get("/regions/s-hertogenbosch/sites")).status_code == 403
+            assert (await nb.post("/regions/noord-brabant/sites", json=site)).status_code == 403
+            # …and neither can another gemeente
+            assert (await v.post("/regions/s-hertogenbosch/sites", json=site)).status_code == 403
+            # the gemeente itself can
+            r = await b.post("/regions/s-hertogenbosch/sites", json=site)
+            assert r.status_code == 200, r.text
+            sid = r.json()["id"]
+            assert (await v.post(f"/regions/s-hertogenbosch/sites/{sid}/crawl")).status_code == 403
+        assert nodes["noord-brabant"].sites.sites == {} and len(nodes["s-hertogenbosch"].sites.sites) == 1
+
+    asyncio.run(go())

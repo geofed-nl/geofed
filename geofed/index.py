@@ -1,0 +1,378 @@
+"""Per-node index: inverted index with BM25 plus a coarse spatial grid.
+
+Scoring uses BM25 with *caller-supplied* corpus statistics, so a federation
+coordinator can gather global document frequencies first (phase 1) and every
+node then scores with the same numbers (phase 2). Without that, scores from a
+small node and a big node are not comparable.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import heapq
+import json
+import math
+import os
+import re
+import threading
+import unicodedata
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from typing import Iterable
+
+from .geo import BBox, haversine_km
+
+_TOKEN = re.compile(r"\w+", re.UNICODE)
+STOPWORDS = frozenset(
+    "a an and are as at be by for from has in is it its of on or that the to was "
+    "were with de het een en van der die das und le la les et".split())
+
+K1, B = 1.2, 0.75
+FRESH_BOOST, FRESH_HALF_LIFE_DAYS = 0.6, 14.0  # recent news / soon events: up to 1.6x
+PAST_EVENT_FACTOR = 0.5
+
+
+def _day(iso) -> dt.date | None:
+    try:
+        return dt.date.fromisoformat(iso[:10]) if iso else None
+    except (TypeError, ValueError):
+        return None
+
+
+def freshness(data: dict, today: dt.date) -> float:
+    """Ranking factor from a document's date: fresh news and upcoming events first."""
+    kind = data.get("kind")
+    if kind == "news":
+        d = _day(data.get("date"))
+        if d:
+            return 1 + FRESH_BOOST * 0.5 ** (max((today - d).days, 0) / FRESH_HALF_LIFE_DAYS)
+    elif kind == "event":
+        start, end = _day(data.get("date")), _day(data.get("ends")) or _day(data.get("date"))
+        if end and end < today:
+            return PAST_EVENT_FACTOR
+        if start:
+            return 1 + FRESH_BOOST * 0.5 ** (max((start - today).days, 0) / FRESH_HALF_LIFE_DAYS)
+    return 1.0
+GRID_DEG = 1.0  # spatial grid cell size in degrees
+
+
+def _within_edits(a: str, b: str, maxd: int) -> bool:
+    """Levenshtein distance between a and b is at most maxd (with early exit)."""
+    if abs(len(a) - len(b)) > maxd:
+        return False
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        if min(cur) > maxd:
+            return False
+        prev = cur
+    return prev[-1] <= maxd
+
+
+def tokenize(text: str) -> list[str]:
+    text = unicodedata.normalize("NFKD", text.lower())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return [t for t in _TOKEN.findall(text) if len(t) > 1 and t not in STOPWORDS]
+
+
+@dataclass
+class Stats:
+    n_docs: int = 0
+    total_len: int = 0
+    df: dict[str, int] = field(default_factory=dict)
+
+    def merge(self, o: "Stats") -> None:
+        self.n_docs += o.n_docs
+        self.total_len += o.total_len
+        for t, c in o.df.items():
+            self.df[t] = self.df.get(t, 0) + c
+
+    @property
+    def avgdl(self) -> float:
+        return self.total_len / self.n_docs if self.n_docs else 1.0
+
+    def to_dict(self) -> dict:
+        return {"n_docs": self.n_docs, "total_len": self.total_len, "df": self.df}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Stats":
+        return cls(d["n_docs"], d["total_len"], dict(d["df"]))
+
+
+@dataclass
+class Doc:
+    id: str
+    owner: str
+    data: dict
+    length: int
+    tf: Counter
+    lat: float | None
+    lon: float | None
+
+    @property
+    def has_location(self) -> bool:
+        return self.lat is not None and self.lon is not None
+
+
+def _cell(lat: float, lon: float) -> tuple[int, int]:
+    return (math.floor(lat / GRID_DEG), math.floor(lon / GRID_DEG))
+
+
+class LocalIndex:
+    """Thread-safe in-memory index with an append-only JSONL log for durability."""
+
+    def __init__(self, data_dir: str | None = None):
+        self.docs: dict[str, Doc] = {}
+        self.postings: dict[str, set[str]] = defaultdict(set)
+        self.grid: dict[tuple[int, int], set[str]] = defaultdict(set)
+        self._lock = threading.RLock()
+        self._log = None
+        if data_dir:
+            os.makedirs(data_dir, exist_ok=True)
+            path = os.path.join(data_dir, "docs.jsonl")
+            if os.path.exists(path):
+                self._replay(path)
+                self._compact(path)
+            self._log = open(path, "a", encoding="utf-8")
+
+    # ---- persistence -------------------------------------------------
+    def _replay(self, path: str) -> None:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if rec["op"] == "put":
+                    self._put(rec["doc"], rec["owner"])
+                elif rec["op"] == "del":
+                    self._delete(rec["id"])
+
+    def _compact(self, path: str) -> None:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for d in self.docs.values():
+                f.write(json.dumps({"op": "put", "owner": d.owner, "doc": d.data}) + "\n")
+        os.replace(tmp, path)
+
+    def _append(self, rec: dict) -> None:
+        if self._log:
+            self._log.write(json.dumps(rec) + "\n")
+            self._log.flush()
+
+    # ---- mutation ----------------------------------------------------
+    def put(self, doc: dict, owner: str) -> None:
+        with self._lock:
+            self._put(doc, owner)
+            self._append({"op": "put", "owner": owner, "doc": doc})
+
+    def delete(self, doc_id: str) -> bool:
+        with self._lock:
+            ok = self._delete(doc_id)
+            if ok:
+                self._append({"op": "del", "id": doc_id})
+            return ok
+
+    def _put(self, doc: dict, owner: str) -> None:
+        self._delete(doc["id"])
+        text = " ".join(str(doc.get(k) or "") for k in ("title", "title", "body"))  # title x2 = boost
+        text += " " + " ".join(doc.get("tags") or [])
+        tokens = tokenize(text)
+        loc = doc.get("location")
+        lat, lon = (loc["lat"], loc["lon"]) if loc else (None, None)
+        d = Doc(doc["id"], owner, doc, len(tokens), Counter(tokens), lat, lon)
+        self.docs[d.id] = d
+        for t in d.tf:
+            self.postings[t].add(d.id)
+        if d.has_location:
+            self.grid[_cell(lat, lon)].add(d.id)
+
+    def _delete(self, doc_id: str) -> bool:
+        d = self.docs.pop(doc_id, None)
+        if not d:
+            return False
+        for t in d.tf:
+            s = self.postings.get(t)
+            if s:
+                s.discard(doc_id)
+                if not s:
+                    del self.postings[t]
+        if d.has_location:
+            self.grid[_cell(d.lat, d.lon)].discard(doc_id)
+        return True
+
+    # ---- introspection -----------------------------------------------
+    def count(self, owners: set[str] | None = None) -> int:
+        if owners is None:
+            return len(self.docs)
+        return sum(1 for d in self.docs.values() if d.owner in owners)
+
+    def extent(self, owner: str) -> BBox | None:
+        """Bounding box of located docs this node owns (advertised via gossip)."""
+        pts = [(d.lon, d.lat) for d in self.docs.values() if d.owner == owner and d.has_location]
+        return BBox.of_points(pts) if pts else None
+
+    def stats(self, terms: Iterable[str], owners: set[str] | None) -> Stats:
+        with self._lock:
+            docs = [d for d in self.docs.values() if owners is None or d.owner in owners]
+            df = {}
+            for t in set(terms):
+                ids = self.postings.get(t, ())
+                df[t] = sum(1 for i in ids if owners is None or self.docs[i].owner in owners)
+            return Stats(len(docs), sum(d.length for d in docs), df)
+
+    def variants(self, terms: Iterable[str], owners: set[str] | None,
+                 per_kind: int = 10) -> dict[str, dict[str, str]]:
+        """Indexed words related to each query term, for query expansion:
+
+        * "fuzzy": a likely typo or spelling variant (adventzondag → adventszondag);
+          1 edit for words of 4+ letters, 2 edits from 8 letters.
+        * "compound": a longer word that starts or ends with the term. Dutch and
+          German glue words together, so "zondag" should also find "adventszondag".
+
+        Returns {term: {variant: kind}}, at most per_kind of each kind (most common first).
+        """
+        with self._lock:
+            def df(t: str) -> int:
+                return sum(1 for i in self.postings.get(t, ())
+                           if owners is None or self.docs[i].owner in owners)
+
+            out: dict[str, dict[str, str]] = {}
+            for t in set(terms):
+                if len(t) < 4 or t.isdigit():
+                    continue
+                maxd = 2 if len(t) >= 8 else 1
+                fuzzy, compound = [], []
+                for w in self.postings:
+                    if w == t:
+                        continue
+                    if len(w) >= len(t) + 3 and (w.startswith(t) or w.endswith(t)):
+                        compound.append(w)
+                    elif w[0] == t[0] and _within_edits(t, w, maxd):
+                        fuzzy.append(w)
+                found = {}
+                for kind, words in (("fuzzy", fuzzy), ("compound", compound)):
+                    ranked = sorted(((df(w), w) for w in words), reverse=True)
+                    found.update({w: kind for n, w in ranked[:per_kind] if n})
+                if found:
+                    out[t] = found
+            return out
+
+    # ---- search ------------------------------------------------------
+    def _unlocated(self) -> set[str]:
+        return {i for i, d in self.docs.items() if not d.has_location}
+
+    def _geo_candidates(self, bbox: BBox) -> set[str]:
+        lat0, lon0 = _cell(bbox.min_lat, bbox.min_lon)
+        lat1, lon1 = _cell(bbox.max_lat, bbox.max_lon)
+        if (lat1 - lat0 + 1) * (lon1 - lon0 + 1) > len(self.grid):
+            ids: set[str] = set()
+            for s in self.grid.values():
+                ids |= s
+            return ids
+        out: set[str] = set()
+        for a in range(lat0, lat1 + 1):
+            for o in range(lon0, lon1 + 1):
+                out |= self.grid.get((a, o), set())
+        return out
+
+    def search(self, terms: list[str], stats: Stats | None, *, owners: set[str] | None = None,
+               bbox: BBox | None = None, circle: tuple[float, float, float] | None = None,
+               near: tuple[float, float] | None = None, half_life_km: float = 500.0,
+               k: int = 10, groups: list[list[tuple[str, float]]] | None = None,
+               kind: str | None = None, date_from: str | None = None, sort: str = "relevance",
+               today: dt.date | None = None, past_events: bool = False,
+               area_in: bool = False) -> list[dict]:
+        """Return top-k hits. circle = (lat, lon, radius_km); near = (lat, lon) boost.
+
+        groups expands each query term into weighted alternatives, e.g.
+        [[("adventzondag", 1.0), ("adventszondag", 0.8)], ...]: a document scores the
+        best alternative of every group, so a doc matching two variants of one word
+        is not counted twice. Without groups every term is its own group.
+
+        kind: only "page", "news" or "event" documents. date_from: only documents dated
+        (events: ending) on or after this ISO date. sort: "relevance" (with a freshness
+        boost for news and events), "newest" (date descending) or "soonest" (ascending).
+        past_events: also return events that ended before today (hidden by default).
+        area_in: documents without a position are about the owner's whole area; they pass
+        a bbox or circle filter when that area meets it (the caller knows the area).
+        """
+        today = today or dt.date.today()
+        today_s = today.isoformat()
+        if groups is None:
+            groups = [[(t, 1.0)] for t in terms]
+        terms = list(dict.fromkeys(t for g in groups for t, _ in g))
+        with self._lock:
+            if circle and not bbox:
+                bbox = BBox.around(*circle)
+            if terms:
+                cand: set[str] = set()
+                for t in terms:
+                    cand |= self.postings.get(t, set())
+                if bbox:
+                    cand &= self._geo_candidates(bbox) | (self._unlocated() if area_in else set())
+            elif bbox:
+                cand = self._geo_candidates(bbox) | (self._unlocated() if area_in else set())
+            else:
+                cand = set(self.docs)
+
+            stats = stats or self.stats(terms, owners)
+            avgdl = stats.avgdl
+            idf = {t: math.log(1 + (stats.n_docs - stats.df.get(t, 0) + 0.5)
+                               / (stats.df.get(t, 0) + 0.5)) for t in set(terms)}
+
+            def scored():
+                for i in cand:
+                    d = self.docs[i]
+                    if owners is not None and d.owner not in owners:
+                        continue
+                    if kind and d.data.get("kind", "page") != kind:
+                        continue
+                    if (not past_events and d.data.get("kind") == "event"
+                            and (d.data.get("ends") or d.data.get("date") or today_s)[:10] < today_s):
+                        continue
+                    if date_from or sort != "relevance":
+                        when = d.data.get("date")
+                        if not when:
+                            continue
+                        if date_from and (d.data.get("ends") or when)[:10] < date_from:
+                            continue
+                    dist = None
+                    if bbox or circle or near:
+                        if not d.has_location:
+                            if (bbox or circle) and not area_in:
+                                continue
+                        else:
+                            if bbox and not bbox.contains(d.lon, d.lat):
+                                continue
+                            if circle and haversine_km(circle[0], circle[1], d.lat, d.lon) > circle[2]:
+                                continue
+                            if near:
+                                dist = haversine_km(near[0], near[1], d.lat, d.lon)
+                    text = 0.0
+                    norm = K1 * (1 - B + B * d.length / avgdl)
+                    for g in groups:
+                        best = 0.0
+                        for t, w in g:
+                            f = d.tf.get(t, 0)
+                            if f:
+                                best = max(best, w * idf[t] * f * (K1 + 1) / (f + norm))
+                        text += best
+                    score = text if terms else 1.0
+                    if d.data.get("kind") in ("news", "event"):
+                        score *= freshness(d.data, today)
+                    if near:
+                        # distance decay with a half-life; docs without location get the floor
+                        decay = 0.5 ** (dist / half_life_km) if dist is not None else 0.0
+                        score *= 0.3 + 0.7 * decay
+                    yield score, dist, d
+
+            if sort == "newest":
+                top = heapq.nlargest(k, scored(), key=lambda x: (x[2].data["date"], x[0]))
+            elif sort == "soonest":
+                top = heapq.nsmallest(k, scored(), key=lambda x: (x[2].data["date"], -x[0]))
+            else:
+                top = heapq.nlargest(k, scored(), key=lambda x: x[0])
+            return [{**d.data, "score": round(s, 6), "owner": d.owner,
+                     "distance_km": None if dist is None else round(dist, 1)}
+                    for s, dist, d in top]

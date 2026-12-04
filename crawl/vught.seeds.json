@@ -1,0 +1,68 @@
+[
+ {
+  "url": "https://www.vught.nl/",
+  "name": "gemeente",
+  "lat": null,
+  "lon": null,
+  "source": "config",
+  "local": true,
+  "scope": null,
+  "max_pages": null,
+  "categories": []
+ },
+ {
+  "url": "https://www.nmkampvught.nl/",
+  "name": "Nationaal Monument Kamp Vught",
+  "lat": null,
+  "lon": null,
+  "source": "config",
+  "local": true,
+  "scope": null,
+  "max_pages": null,
+  "categories": []
+ },
+ {
+  "url": "https://www.omroepbrabant.nl/lokaal/vught",
+  "name": "regional news, Vught section",
+  "lat": null,
+  "lon": null,
+  "source": "config",
+  "local": false,
+  "scope": "/lokaal/vught",
+  "max_pages": null,
+  "categories": []
+ },
+ {
+  "url": "https://www.omroepbrabant.nl/lokaal/helvoirt",
+  "name": "",
+  "lat": null,
+  "lon": null,
+  "source": "config",
+  "local": false,
+  "scope": "/lokaal/helvoirt",
+  "max_pages": null,
+  "categories": []
+ },
+ {
+  "url": "https://www.omroepbrabant.nl/lokaal/cromvoirt",
+  "name": "",
+  "lat": null,
+  "lon": null,
+  "source": "config",
+  "local": false,
+  "scope": "/lokaal/cromvoirt",
+  "max_pages": null,
+  "categories": []
+ },
+ {
+  "url": "https://nl.wikipedia.org/wiki/Vught",
+  "name": "",
+  "lat": null,
+  "lon": null,
+  "source": "config",
+  "local": false,
+  "scope": null,
+  "max_pages": 1,
+  "categories": []
+ }
+]

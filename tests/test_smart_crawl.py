@@ -1,0 +1,351 @@
+"""Main content, news and events, feeds, deduplication and incremental recrawls,
+against fictitious websites served from memory (no network)."""
+import asyncio
+import datetime as dt
+import json
+from pathlib import Path
+
+import httpx
+
+from geofed.crawler.crawl import Crawler
+from geofed.crawler.dates import find_dates, norm_iso
+from geofed.crawler.discover import SiteSeed
+from geofed.crawler.extract import extract
+from geofed.crawler.feeds import parse_feed
+from geofed.crawler.geoparse import Gazetteer
+from geofed.crawler.state import CrawlState
+from geofed.geo import Region
+from geofed.index import LocalIndex
+
+ROOT = Path(__file__).resolve().parent.parent
+CFG = json.loads((ROOT / "crawl" / "vught.json").read_text())
+VUGHT = Region(json.loads((ROOT / "regions" / "vught.geojson").read_text()))
+TODAY = dt.date(2026, 12, 4)
+
+NAV = '<header class="site-header"><nav><a href="/">Home</a><a href="/nieuws/">Nieuws</a><a href="/agenda/">Agenda</a>' \
+      '<a href="/over/">Over ons</a><a href="/contact/">Contact</a></nav></header>'
+SIDEBAR = ('<aside class="sidebar"><div class="widget"><h3>Recente berichten</h3><ul>'
+           '<li><a href="/nieuws/a/">Ander bericht</a> <span class="post-date">1 december 2026</span></li>'
+           '<li><a href="/nieuws/b/">Nog een bericht</a> <span class="post-date">28 november 2026</span></li>'
+           '</ul></div></aside>')
+FOOTER = '<footer>Dorpsblad Vught · Taalstraat 1, 5261 BA Vught · <a href="/privacy/">Privacy</a></footer>'
+TEMPLATE = "<p>Steun de lokale journalistiek en word vandaag nog lid van onze vereniging.</p>"
+
+
+def page(title, body, head="", body_class=""):
+    return (f"<html lang='nl'><head><title>{title}</title>{head}</head><body class='{body_class}'>"
+            f"{NAV}<div class='content-wrap'>{body}</div>{SIDEBAR}{FOOTER}</body></html>")
+
+
+def article(title, date_text, paragraphs, teaser=True):
+    t = ('<div class="teaser"><span class="meta">7 december 2021</span><a href="/familieberichten/">'
+         'Familieberichten</a></div>') if teaser else ""
+    ps = "".join(f"<p>{p}</p>" for p in paragraphs)
+    return page(title, f'<article class="post type-post hentry">{t}<h1>{title}</h1>'
+                       f'<span class="updated">{date_text}</span>{ps}{TEMPLATE}</article>',
+                head='<link rel="alternate" type="application/rss+xml" href="/feed/">')
+
+
+EVENTS_JSONLD = json.dumps([
+    {"@context": "http://schema.org", "@type": "Event", "name": "Kerstconcert Oude Kerk",
+     "startDate": "2026-12-12T19:00:00+01:00", "url": "https://agenda.example/agenda/kerstconcert/",
+     "description": "&lt;p&gt;Meditatief kerstconcert met koor.&lt;/p&gt;",
+     "location": {"@type": "Place", "name": "Oude kerk", "address": {
+         "@type": "PostalAddress", "streetAddress": "Van Grevenbroeckstraat", "postalCode": "5268 AB",
+         "addressLocality": "Helvoirt"}}},
+    {"@context": "http://schema.org", "@type": "Event", "name": "Winterglow Oisterwijk",
+     "startDate": "2026-12-11T16:00:00+01:00", "url": "https://agenda.example/agenda/winterglow/",
+     "location": {"@type": "Place", "name": "de Lind", "address": {
+         "@type": "PostalAddress", "postalCode": "5061 HV", "addressLocality": "Oisterwijk"}}},
+    {"@context": "http://schema.org", "@type": "MusicEvent", "name": "Sinterklaasavond",
+     "startDate": "2026-12-05", "url": "https://agenda.example/agenda/sinterklaas/"},
+])
+
+CARDS = "".join(
+    f'<div class="agenda-item"><h3><a href="/activiteiten/{slug}/">{name}</a></h3>'
+    f'<p>{date} · Wijkcentrum De Wolfskamer</p></div>'
+    for slug, name, date in [("bingo", "Bingo-avond", "za 12 december 20:00"),
+                             ("repair", "Repair Café", "15 december 2026 10:00"),
+                             ("koor", "Open repetitie koor", "18-12-2026 19:30")])
+
+
+def feed_xml(items):
+    return ('<?xml version="1.0"?><rss version="2.0"><channel><title>Dorpsblad</title>' +
+            "".join(f"<item><title>{t}</title><link>https://dorpsblad.example{u}</link>"
+                    f"<pubDate>{d}</pubDate></item>" for t, u, d in items) + "</channel></rss>")
+
+
+def make_sites():
+    long_text = ["Zondag 6 december is het de tweede adventszondag, een moment van bezinning en "
+                 "voorbereiding op het kerstfeest, met muziek van het koor.",
+                 "Voorganger is dominee Van Alphen uit Zaltbommel, de organist is Nico Olie, en na afloop "
+                 "is er koffie in de consistoriekamer voor iedereen die wil blijven."]
+    home_links = "".join(f'<li><a href="/nieuws/{i}/">Bericht nummer {i}</a></li>' for i in range(25))
+    return {
+        "dorpsblad.example": {
+            "/": (page("Dorpsblad Vught", f"<p>Welkom bij het dorpsblad.</p><ul>{home_links}</ul>"
+                                          '<a href="/nieuws/advent/">advent</a><a href="/homepage/">home</a>'
+                                          '<a href="/nieuws/oud/">oud</a><a href="/agenda/">agenda</a>',
+                       head='<link rel="alternate" type="application/rss+xml" href="/feed/">'), {}),
+            "/homepage/": (article("Over het dorpsblad", "1 januari 2026",
+                                   ["Het dorpsblad is de krant voor Vught, Cromvoirt en Helvoirt, al sinds 1950, "
+                                    "en wordt gemaakt door vrijwilligers uit alle kernen van de gemeente."] * 3,
+                                   teaser=False), {}),
+            "/over/": (article("Over het dorpsblad", "1 januari 2026",
+                               ["Het dorpsblad is de krant voor Vught, Cromvoirt en Helvoirt, al sinds 1950, "
+                                "en wordt gemaakt door vrijwilligers uit alle kernen van de gemeente."] * 3,
+                               teaser=False), {}),
+            "/nieuws/advent/": (article("2e adventszondag in Helvoirt", "4 december 2026", long_text),
+                                {"etag": '"advent-v1"'}),
+            "/nieuws/oud/": (article("Oud bericht", "3 maart 2025", ["Een oud bericht over de Taalstraat "
+                                                                     "in Vught, met veel tekst erbij."] * 2), {}),
+            "/nieuws/alleen-in-feed/": (article("Nieuw: markt verhuist", "4 december 2026",
+                                                ["De weekmarkt verhuist naar het Marktveld in Vught, "
+                                                 "zo besloot de gemeenteraad."] * 2), {}),
+            "/agenda/": (page("Agenda", f"<h1>Agenda</h1><div class='list'>{CARDS}</div>"
+                                        '<iframe src="https://agenda.example/"></iframe>'), {}),
+            "/feed/": (feed_xml([("2e adventszondag", "/nieuws/advent/", "Fri, 04 Dec 2026 09:00:00 +0100"),
+                                 ("Markt verhuist", "/nieuws/alleen-in-feed/", "Fri, 04 Dec 2026 11:00:00 +0100")]),
+                       {"content-type": "application/rss+xml"}),
+            **{f"/nieuws/{i}/": (article(f"Bericht {i}", "2 december 2026",
+                                         [f"Dit is bericht {i} uit Vught over onderwerp {i * 7} met genoeg tekst "
+                                          f"om als echte inhoud te tellen, nummer {i}."]), {}) for i in range(6)},
+        },
+        "agenda.example": {
+            "/": (page("Regio-agenda", "<h1>Agenda</h1><p>Alle activiteiten in de regio Helvoirt.</p>",
+                       head=f'<script type="application/ld+json">{EVENTS_JSONLD}</script>'), {}),
+        },
+    }
+
+
+SITES = make_sites()
+REQUESTS: list[tuple[str, dict]] = []
+
+
+def handler(request: httpx.Request) -> httpx.Response:
+    REQUESTS.append((str(request.url), dict(request.headers)))
+    site = SITES.get(request.url.host, {})
+    if request.url.path == "/robots.txt":
+        return httpx.Response(404)
+    entry = site.get(request.url.path)
+    if entry is None:
+        return httpx.Response(404, text="not found")
+    body, headers = entry
+    etag = headers.get("etag")
+    if etag and request.headers.get("if-none-match") == etag:
+        return httpx.Response(304, headers={"etag": etag})
+    h = {"content-type": headers.get("content-type", "text/html; charset=utf-8")}
+    if etag:
+        h["etag"] = etag
+    return httpx.Response(200, text=body, headers=h)
+
+
+def crawl(state=None, force=False, news_only=False, seeds=None, **crawl_cfg):
+    cfg = json.loads(json.dumps(CFG))
+    cfg["crawl"].update(per_host_delay_s=0, concurrency=4, **crawl_cfg)
+    out, deleted = {}, []
+
+    async def sink(batch):
+        out.update({d["id"]: d for d in batch})
+
+    async def deleter(ids):
+        deleted.extend(ids)
+
+    async def go():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+        c = Crawler(cfg, Gazetteer(cfg["gazetteer"], VUGHT), sink, client, deleter=deleter,
+                    state=state, today=TODAY, force=force, news_only=news_only)
+        stats = await c.run(seeds if seeds is not None else [
+            SiteSeed("https://dorpsblad.example/", "Dorpsblad", 51.6535, 5.29, "osm", True),
+            SiteSeed("https://agenda.example/", source="config", local=False)])
+        return c, stats
+
+    c, stats = asyncio.run(go())
+    return out, deleted, c, stats
+
+
+def by_url(docs):
+    return {d["url"]: d for d in docs.values()}
+
+
+# ---------------------------------------------------------------- extraction
+def test_article_main_content_and_date():
+    p = extract(SITES["dorpsblad.example"]["/nieuws/advent/"][0],
+                "https://dorpsblad.example/nieuws/advent/", TODAY)
+    assert p.kind == "news" and p.published == "2026-12-04"  # not the 2021 teaser date
+    assert "tweede adventszondag" in p.main_text
+    for junk in ("Over ons", "Recente berichten", "Privacy", "Ander bericht"):
+        assert junk not in p.main_text, junk
+    assert "5261 BA" in p.text  # the footer still counts as location evidence
+    assert p.feeds == ["https://dorpsblad.example/feed/"]
+
+
+def test_jsonld_events_and_listing_events():
+    p = extract(SITES["agenda.example"]["/"][0], "https://agenda.example/", TODAY)
+    assert [e.name for e in p.events] == ["Kerstconcert Oude Kerk", "Winterglow Oisterwijk", "Sinterklaasavond"]
+    e = p.events[0]
+    assert e.start == "2026-12-12T19:00" and e.postal_code == "5268 AB" and e.description == "Meditatief kerstconcert met koor."
+    q = extract(SITES["dorpsblad.example"]["/agenda/"][0], "https://dorpsblad.example/agenda/", TODAY)
+    assert [(e.name, e.start) for e in q.events] == [("Bingo-avond", "2026-12-12T20:00"),
+                                                     ("Repair Café", "2026-12-15T10:00"),
+                                                     ("Open repetitie koor", "2026-12-18T19:30")]
+    assert q.events[0].url == "https://dorpsblad.example/activiteiten/bingo/"
+
+
+def test_hub_page_keeps_only_intro():
+    p = extract(SITES["dorpsblad.example"]["/"][0], "https://dorpsblad.example/", TODAY)
+    assert p.kind == "hub"
+
+
+def test_dates_and_feeds():
+    assert find_dates("za 12 dec 19:30", TODAY, future=True) == [(3, "2026-12-12T19:30")]
+    assert find_dates("6 januari", TODAY, future=True)[0][1] == "2027-01-06"
+    assert find_dates("6 januari", TODAY)[0][1] == "2026-01-06"
+    assert norm_iso("Fri, 04 Dec 2026 09:00:00 +0100") == "2026-12-04T09:00"
+    items = parse_feed('<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>A</title>'
+                       '<link rel="alternate" href="/a"/><published>2026-12-01T10:00:00Z</published></entry></feed>',
+                       "https://x.example/feed")
+    assert [(i.url, i.published) for i in items] == [("https://x.example/a", "2026-12-01T10:00")]
+
+
+# ---------------------------------------------------------------- crawling
+def test_smart_crawl_documents():
+    docs, _, crawler, stats = crawl(CrawlState())
+    urls = by_url(docs)
+    # events: one document each, filtered by their own venue
+    events = {d["title"]: d for d in docs.values() if d["kind"] == "event"}
+    assert "Kerstconcert Oude Kerk" in events and "Winterglow Oisterwijk" not in events
+    assert events["Kerstconcert Oude Kerk"]["date"] == "2026-12-12T19:00"
+    assert events["Kerstconcert Oude Kerk"]["url"] == "https://agenda.example/agenda/kerstconcert/"
+    assert "geo:postcode" in events["Kerstconcert Oude Kerk"]["tags"]
+    assert {"Bingo-avond", "Repair Café", "Open repetitie koor"} <= set(events)
+    assert stats.events_elsewhere >= 1
+    # news with its date; the article that only the feed links to was found too
+    advent = urls["https://dorpsblad.example/nieuws/advent/"]
+    assert advent["kind"] == "news" and advent["date"] == "2026-12-04"
+    feed_only = urls["https://dorpsblad.example/nieuws/alleen-in-feed/"]
+    assert feed_only["kind"] == "news" and feed_only["date"] == "2026-12-04"
+    # template line repeated on every article is gone; near-duplicate page indexed once
+    assert "word vandaag nog lid" not in advent["body"]
+    assert ("https://dorpsblad.example/homepage/" in urls) != ("https://dorpsblad.example/over/" in urls)
+    assert stats.duplicates >= 1
+    # the homepage is a hub: its intro, not its list of links
+    assert len(urls["https://dorpsblad.example/"]["body"]) < 200
+
+
+def test_incremental_recrawl(tmp_path):
+    state = CrawlState(tmp_path / "state.json")
+    first, _, _, _ = crawl(state)
+    advent_id = by_url(first)["https://dorpsblad.example/nieuws/advent/"]["id"]
+    bingo_id = next(d["id"] for d in first.values() if d["title"] == "Bingo-avond")
+
+    # the site changes: an article is removed, an agenda item cancelled
+    site = SITES["dorpsblad.example"]
+    saved = dict(site)
+    try:
+        del site["/nieuws/oud/"]
+        site["/agenda/"] = (site["/agenda/"][0].replace(
+            '<div class="agenda-item"><h3><a href="/activiteiten/bingo/">Bingo-avond</a></h3>'
+            '<p>za 12 december 20:00 · Wijkcentrum De Wolfskamer</p></div>', ""), {})
+        REQUESTS.clear()
+        state = CrawlState(tmp_path / "state.json")  # reloaded from disk
+        second, deleted, _, stats = crawl(state, force=True)
+    finally:
+        site.clear()
+        site.update(saved)
+
+    advent_requests = [h for u, h in REQUESTS if u.endswith("/nieuws/advent/")]
+    assert advent_requests and advent_requests[0].get("if-none-match") == '"advent-v1"'
+    assert advent_id not in second            # 304: not downloaded, not re-indexed
+    assert stats.not_modified >= 1 and stats.unchanged >= 5
+    assert by_url(first)["https://dorpsblad.example/nieuws/oud/"]["id"] in deleted  # page gone
+    assert bingo_id in deleted                 # event no longer listed
+    assert advent_id not in deleted
+
+
+def test_revisit_policy_skips_old_news(tmp_path):
+    state = CrawlState(tmp_path / "state.json")
+    crawl(state)
+    REQUESTS.clear()
+    crawl(CrawlState(tmp_path / "state.json"))  # not forced: an hour later, nothing old is due
+    fetched = {u for u, _ in REQUESTS}
+    assert "https://dorpsblad.example/nieuws/oud/" not in fetched      # old news: 90 days
+    assert "https://dorpsblad.example/" in fetched                     # hubs: every run
+
+
+def test_news_only_reads_feeds(tmp_path):
+    state = CrawlState(tmp_path / "state.json")
+    crawl(state)
+    REQUESTS.clear()
+    docs, _, _, stats = crawl(CrawlState(tmp_path / "state.json"), news_only=True, seeds=[])
+    fetched = {u.split("dorpsblad.example")[-1] for u, _ in REQUESTS if "dorpsblad" in u}
+    assert "/feed/" in fetched and "/agenda/" not in fetched and stats.feeds == 1
+
+
+# ---------------------------------------------------------------- index
+def test_index_kinds_dates_and_freshness():
+    idx = LocalIndex()
+    idx.put({"id": "old", "title": "Markt nieuws", "body": "markt", "kind": "news", "date": "2026-01-10"}, "v")
+    idx.put({"id": "new", "title": "Markt nieuws", "body": "markt", "kind": "news", "date": "2026-12-03"}, "v")
+    idx.put({"id": "past", "title": "Markt", "body": "markt", "kind": "event", "date": "2026-11-01"}, "v")
+    idx.put({"id": "soon", "title": "Markt", "body": "markt", "kind": "event", "date": "2026-12-06"}, "v")
+    idx.put({"id": "later", "title": "Markt", "body": "markt", "kind": "event", "date": "2027-02-01"}, "v")
+    idx.put({"id": "page", "title": "Markt", "body": "markt"}, "v")
+    ids = lambda **kw: [h["id"] for h in idx.search(["markt"], None, today=TODAY, **kw)]
+    assert ids(kind="news")[0] == "new"                                   # fresher news ranks higher
+    assert ids(kind="event", date_from="2026-12-04", sort="soonest") == ["soon", "later"]
+    assert ids(kind="news", sort="newest") == ["new", "old"]
+    assert "past" not in ids() and "soon" in ids()                        # past events are hidden
+    assert ids(past_events=True).index("past") > ids(past_events=True).index("page")  # and sink when asked for
+
+
+def test_embedded_agenda_is_crawled_without_following_external_links():
+    docs, _, crawler, _ = crawl(CrawlState(), follow_external=False, max_sites=1, seeds=[
+        SiteSeed("https://dorpsblad.example/", "Dorpsblad", 51.6535, 5.29, "osm", True)])
+    titles = {d["title"] for d in docs.values() if d["kind"] == "event"}
+    assert "Kerstconcert Oude Kerk" in titles and "Winterglow Oisterwijk" not in titles
+    assert crawler.sites["agenda.example"].seed.source == "embedded"
+
+
+def test_event_listed_on_two_pages_survives_when_one_drops_it(tmp_path):
+    site = SITES["dorpsblad.example"]
+    saved = dict(site)
+    detail = page("Bingo-avond", "<h1>Bingo-avond</h1><p>za 12 december 20:00 · Wijkcentrum De Wolfskamer, "
+                                 "Vught. Kom gezellig meespelen, er zijn mooie prijzen te winnen.</p>")
+    try:
+        site["/activiteiten/bingo/"] = (detail, {})
+        first, *_ = crawl(CrawlState(tmp_path / "s.json"))
+        bingo = [d["id"] for d in first.values() if d["title"] == "Bingo-avond"]
+        assert len(bingo) == 1  # one event, though two pages list it
+        site["/agenda/"] = (site["/agenda/"][0].replace("Bingo-avond", "Bingo"), {})  # agenda drops it
+        _, deleted, _, _ = crawl(CrawlState(tmp_path / "s.json"), force=True)
+        assert bingo[0] not in deleted   # the detail page still has it
+    finally:
+        site.clear()
+        site.update(saved)
+
+
+def test_embedded_site_stays_local_when_embedding_page_is_not_modified(tmp_path):
+    site = SITES["dorpsblad.example"]
+    saved = dict(site)
+    try:
+        site["/agenda/"] = (site["/agenda/"][0], {"etag": '"agenda-v1"'})
+        seeds = [SiteSeed("https://dorpsblad.example/agenda/", "Dorpsblad", 51.6535, 5.29, "osm", True)]
+        crawl(CrawlState(tmp_path / "s.json"), follow_external=False, max_sites=1, seeds=seeds)
+        state = CrawlState(tmp_path / "s.json")
+        assert state.sites["agenda.example"]["local"]
+        _, deleted, crawler, stats = crawl(state, force=True, follow_external=False, max_sites=1, seeds=seeds)
+        assert stats.not_modified >= 1                # the embedding page answered 304
+        assert crawler.sites["agenda.example"].local  # yet the agenda is still a local site
+        assert not deleted
+    finally:
+        site.clear()
+        site.update(saved)
+
+
+def test_frame_makes_existing_site_local(tmp_path):
+    seeds = [SiteSeed("https://dorpsblad.example/agenda/", "Dorpsblad", 51.6535, 5.29, "osm", True)]
+    state = CrawlState(tmp_path / "s.json")
+    state.pages["https://agenda.example/"] = {"docs": ["x"], "fetched": 1, "v": 0}  # known, not local yet
+    _, _, crawler, _ = crawl(state, follow_external=False, max_sites=1, seeds=seeds)
+    assert crawler.sites["agenda.example"].local and state.sites["agenda.example"]["local"]
