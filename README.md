@@ -1,6 +1,6 @@
 # geofed: a geographically federated search engine
 
-Search is organised like the country itself. **Gemeente nodes** each hold the index of one municipality. **Aggregator nodes** (a province, the country) hold no documents: each lists the regions directly below it, and a search there asks all of them, live, every time. Nothing is cached or copied upwards. There is no central master. Nodes find each other through gossip.
+Search is organised like the country itself. **Crawl nodes** each hold the index of one municipality. **Aggregator nodes** (a province, the country) hold no documents: each lists the regions directly below it, and a search there asks all of them, live, every time. Nothing is cached or copied upwards. There is no central master. Nodes find each other through gossip.
 
 ```
   client ──► nederland (:8001)                aggregator: asks its children
@@ -9,22 +9,22 @@ Search is organised like the country itself. **Gemeente nodes** each hold the in
              noord-brabant (:8002)            aggregator: asks its children
               ┌──┴───────────────┐
               ▼                  ▼
-     s-hertogenbosch (:8003)   vught (:8004)  gemeente: inverted index + spatial grid
+     s-hertogenbosch (:8003)   vught (:8004)  crawl node: inverted index + spatial grid
               └── phase 1: term stats, summed up the tree (global BM25)
-                  phase 2: top-k per gemeente, merged at every level ──► ranked hits
+                  phase 2: top-k per crawl node, merged at every level ──► ranked hits
 ```
 
 ## How it works
 
 | Concern | Approach |
 |---|---|
-| **Node types** | A node with `GEOFED_CHILDREN` is an aggregator: it stores nothing and forwards searches to those child regions, which may be aggregators themselves (Nederland → Noord-Brabant → Vught). A node without children is a gemeente node and keeps an index. |
+| **Node types** | A node with `GEOFED_CHILDREN` is an aggregator: it stores nothing and forwards searches to those child regions, which may be aggregators themselves (Nederland → Noord-Brabant → Vught). A node without children is a crawl node and keeps an index. |
 | **Membership** | Gossip with heartbeat counters. Each round, a node pushes its view (including its children) to 3 random peers. A peer is *down* once its heartbeat stops rising (`GEOFED_FAIL_AFTER`). New nodes join through any seed. |
-| **Writes** | Only a gemeente node accepts documents, and only those located in its own gemeente (or without a location). It does not pass documents on to other nodes, and aggregators refuse writes (`403`). So a gemeente's content is always crawled on that gemeente's own node: a province cannot crawl on its behalf. |
-| **Search** | A gemeente node searches only its own index; it never asks a higher level. An aggregator asks every child whose outline touches the query area (`bbox` or radius), each child does the same, and every level merges the top k of its children. No caching: each search asks the gemeenten again. |
-| **Ranking** | Two-phase *DFS-then-fetch*: document frequencies are summed over every gemeente in the tree first, so each gemeente scores with the same global BM25 statistics and scores compare across municipalities. An optional `near=lat,lon` applies distance decay with a half-life (`half_life_km`). |
-| **Failure** | There are no copies: a gemeente that is down or does not answer is missing from the results. The response lists every gemeente that was asked in `nodes` and sets `partial`. |
-| **Storage** | In-memory index with an append-only JSONL log per gemeente node. The log is replayed and compacted at startup. |
+| **Writes** | Only a crawl node accepts documents, and only those located in its own municipality (or without a location). It does not pass documents on to other nodes, and aggregators refuse writes (`403`). So a crawl node's content is always crawled on that node: a province cannot crawl on its behalf. |
+| **Search** | A crawl node searches only its own index; it never asks a higher level. An aggregator asks every child whose outline touches the query area (`bbox` or radius), each child does the same, and every level merges the top k of its children. No caching: each search asks the crawl nodes again. |
+| **Ranking** | Two-phase *DFS-then-fetch*: document frequencies are summed over every crawl node in the tree first, so each crawl node scores with the same global BM25 statistics and scores compare across municipalities. An optional `near=lat,lon` applies distance decay with a half-life (`half_life_km`). |
+| **Failure** | There are no copies: a crawl node that is down or does not answer is missing from the results. The response lists every crawl node that was asked in `nodes` and sets `partial`. |
+| **Storage** | In-memory index with an append-only JSONL log per crawl node node. The log is replayed and compacted at startup. |
 
 ## Run it
 
@@ -36,14 +36,14 @@ pytest -q tests
 
 Open any node in the browser: each shows its own region next to the logo and searches its own part of the tree.
 
-Aggregator nodes have a **Status** tab (`/?view=status`): every region below them, checked live when the page loads and every 5 seconds after, with documents and response time per gemeente. There you also add, change and remove child regions. A child that is not running shows as offline; a child with a configured address is asked even before it joins the gossip. In the demo, Noord-Brabant also lists Boxtel, Sint-Michielsgestel, Heusden, Oisterwijk, Tilburg, Eindhoven, Breda, Helmond and Oss, which have no node yet.
+Aggregator nodes have a **Status** tab (`/?view=status`): every region below them, checked live when the page loads and every 5 seconds after, with documents and response time per crawl node. There you also add, change and remove child regions. A child that is not running shows as offline; a child with a configured address is asked even before it joins the gossip. In the demo, Noord-Brabant also lists Boxtel, Sint-Michielsgestel, Heusden, Oisterwijk, Tilburg, Eindhoven, Breda, Helmond and Oss, which have no node yet.
 
 Nodes by hand:
 ```bash
-# a gemeente
+# a crawl node
 GEOFED_NODE_ID=vught GEOFED_URL=http://10.0.0.5:8000 GEOFED_REGION=regions/vught.geojson \
 GEOFED_SEEDS=http://10.0.1.5:8000 GEOFED_DATA_DIR=./data uvicorn geofed.server:app --host 0.0.0.0
-# a province above it
+# a province aggregate node above it
 GEOFED_NODE_ID=noord-brabant GEOFED_URL=http://10.0.1.5:8000 GEOFED_REGION=regions/noord-brabant.geojson \
 GEOFED_CHILDREN=vught,s-hertogenbosch uvicorn geofed.server:app --host 0.0.0.0
 ```
