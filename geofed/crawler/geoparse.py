@@ -91,3 +91,20 @@ class PinnedPlacer:
         if site_point and self.owns(*site_point):
             return Placement(0.0, site_point[0], site_point[1], "site", None, True)
         return Placement(0.0, None, None, "area", None, True)
+
+
+class PlaceListPlacer:
+    """For a general website (nos.nl): a page counts only if it is about the gemeente by
+    the place list (places.py). It is placed at gemeente level, about the whole area;
+    events keep their own venue (point_ok) if it lies in the gemeente."""
+
+    def __init__(self, matcher, owns):
+        self.matcher = matcher
+        self.owns = owns
+
+    def point_ok(self, lat: float, lon: float) -> bool:
+        return self.owns(lat, lon)
+
+    def place(self, page: Page, site_point: tuple[float, float] | None = None) -> Placement:
+        ok, name = self.matcher.about(page.title, page.main_text, page.postal_codes)
+        return Placement(1.0 if ok else 0.0, None, None, "area", name, False)

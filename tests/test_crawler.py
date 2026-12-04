@@ -106,15 +106,13 @@ def test_focused_crawl():
     assert "https://gemeente.example/private/x" not in urls
     assert stats.robots_blocked == 1
     assert "facebook.com" not in crawler.sites
-    # discovered + promoted via postcode: its non-mentioning /teams page is indexed too
-    assert crawler.sites["voetbal.example"].local
-    assert "https://voetbal.example/teams" in urls
+    # a crawl never leaves its website: other websites are only suggested, never crawled
+    assert "voetbal.example" not in crawler.sites and not any("voetbal" in u for u in urls)
+    assert "voetbal.example" in crawler.suggested
     # scoped news: Vught article in, Eindhoven article out, not expanded outside scope
     assert "https://nieuws.example/nieuws/1" in urls
     assert "https://nieuws.example/nieuws/2" not in urls
     assert "https://nieuws.example/nieuws/3" not in crawler.seen
-    # weakly related external site is neither indexed nor promoted
-    assert not crawler.sites["winkel-denbosch.example"].local
     assert not any("winkel-denbosch" in u for u in urls)
 
 
@@ -124,8 +122,6 @@ def test_placement():
     assert "geo:jsonld" in bakker["tags"] and "Helvoirt" in bakker["tags"]
     assert bakker["location"] == {"lat": 51.632, "lon": 5.231}
     assert "geo:site" in docs["https://gemeente.example/afval"]["tags"]
-    assert "geo:postcode" in docs["https://voetbal.example/"]["tags"]
-    assert docs["https://voetbal.example/teams"]["location"] == docs["https://voetbal.example/"]["location"]
     for d in docs.values():  # every document lands inside the Vught region
         assert VUGHT.contains(d["location"]["lat"], d["location"]["lon"]), d["url"]
 

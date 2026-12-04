@@ -7,13 +7,15 @@ arrived from the command-line crawler. After that the list is what counts: the c
 is not read again, and every entry can be edited, crawled and removed in the same way.
 
 An entry is either
-* local (default): the crawl stays on the website and every page belongs to this
-  gemeente; a page without its own location inside the gemeente is placed at the
-  site's location (its pin, or the gemeente's centre);
-* regional: the crawl also follows links to other websites (external_max_sites, each
-  external_max_pages_per_site), and on every website only pages about this gemeente
-  are kept, placed by their coordinates, postcode or place names. Websites that have
-  their own entry, or are excluded, are left to that entry.
+* local (default, "Lokale website"): the whole website is crawled and every page
+  belongs to this gemeente, placed at the site's pin or address, else the whole gemeente;
+* general (local false, "Algemene website", e.g. nos.nl): the website is not crawled.
+  Only articles found for the gemeente's place names in its news sitemap, its feeds and
+  an optional section page (the entry's scope) are fetched (crawler/lookup.py), and kept
+  if they are about the gemeente (places.py), at gemeente level.
+
+No crawl ever leaves its website. Links from local websites to other websites are
+collected as suggestions, which the operator can add to the list or dismiss.
 
 Removing an entry deletes its documents and keeps the site out (also out of
 command-line crawls) until it is added again or allowed again.
@@ -38,11 +40,12 @@ import httpx
 from pydantic import BaseModel, Field
 
 from .sitetypes import TYPES, TypeError_, clean, profile
+from .crawler.lookup import candidates
 from .crawler.crawl import Crawler
 from .crawler.state import CrawlState
 from .crawler.discover import SiteSeed
 from .crawler.extract import normalize_url
-from .crawler.geoparse import Gazetteer, PinnedPlacer
+from .crawler.geoparse import Gazetteer, PinnedPlacer, PlaceListPlacer
 
 if TYPE_CHECKING:
     from .node import Node
@@ -50,12 +53,18 @@ if TYPE_CHECKING:
 log = logging.getLogger("geofed.sites")
 
 DEFAULT_CRAWL = {
-    "max_sites": 1, "max_pages_per_site": 50, "max_depth": 3, "follow_external": False,
-    "external_min_relevance": 3, "min_relevance": 1, "per_host_delay_s": 1.0, "concurrency": 4,
+    "max_sites": 1, "max_pages_per_site": 50, "max_depth": 3,
+    "min_relevance": 1, "per_host_delay_s": 1.0, "concurrency": 4,
     "timeout_s": 15, "max_bytes": 2_000_000, "user_agent": "geofed-crawler/0.1", "skip_hosts": [],
-    # a regional entry follows links to other websites: at most this many, this many pages each
-    "external_max_sites": 15, "external_max_pages_per_site": 20,
 }
+
+
+# links to these are everywhere and never a website of the gemeente: not suggested
+NOT_SUGGESTED = ("facebook.com", "instagram.com", "twitter.com", "x.com", "linkedin.com", "youtube.com",
+                 "youtu.be", "tiktok.com", "pinterest.com", "whatsapp.com", "google.com", "goo.gl", "apple.com",
+                 "microsoft.com", "wikipedia.org", "wikimedia.org", "openstreetmap.org", "list-manage.com",
+                 "mailchimp.com", "wordpress.org", "wordpress.com", "w3.org", "schema.org", "cloudflare.com",
+                 "vimeo.com", "spotify.com", "flickr.com", "t.me", "threads.net", "bsky.app")
 
 
 class SiteIn(BaseModel):
@@ -65,7 +74,7 @@ class SiteIn(BaseModel):
     lon: float | None = Field(None, ge=-180, le=180)
     max_pages: int | None = Field(None, ge=1, le=5000)
     scope: str | None = None   # only crawl paths under this prefix, e.g. /nieuws
-    local: bool = True         # False: a regional site, keep only pages about this gemeente
+    local: bool = True         # False: a general website (nos.nl): only articles about this gemeente
     types: list[str] = []      # overheid, bedrijf, vereniging, nieuws, evenementen, persoonlijk (sitetypes.py)
     crawl: bool = True         # start crawling right away
 
@@ -147,6 +156,8 @@ class SiteManager:
         self.client_factory = client_factory
         self.sites: dict[str, dict] = {}
         self.excluded: list[dict] = []          # removed sites: {url, host, scope, name, at}
+        self.suggestions: dict[str, dict] = {}  # websites linked from local sites: host -> {url, n, from, at}
+        self.dismissed: set[str] = set()        # suggestions the operator turned down
         self.config_imported = False            # the config's seeds are copied into the list once
         self.area_version = AREA_VERSION
         self.doc_site: dict[str, str] = {}      # document id → site id
@@ -171,6 +182,8 @@ class SiteManager:
                     self.doc_site[d] = s["id"]
             self.excluded = [{k: v for k, v in e.items() if k != "source"} for e in data.get("excluded", [])]
             self.area_version = data.get("area_version", 0)
+            self.suggestions = data.get("suggestions", {})
+            self.dismissed = set(data.get("dismissed", []))
 
     # ---- storage ------------------------------------------------------
     def _save(self) -> None:
@@ -179,7 +192,8 @@ class SiteManager:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"sites": list(self.sites.values()), "excluded": self.excluded,
-                                   "config_imported": self.config_imported, "area_version": self.area_version},
+                                   "config_imported": self.config_imported, "area_version": self.area_version,
+                                   "suggestions": self.suggestions, "dismissed": sorted(self.dismissed)},
                                   ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(self.path)
 
@@ -187,7 +201,7 @@ class SiteManager:
         out = {k: v for k, v in s.items() if k not in ("doc_ids", "crawl_state")}
         out["doc_count"] = len(s.get("doc_ids", []))
         out["types"] = s.get("types") or []
-        p = profile(out["types"], self.crawl_cfg)
+        p = self._profile(s)
         out["profile"] = {"max_pages": s.get("max_pages") or p["max_pages"], "max_depth": p["max_depth"],
                           "every_h": p["every_h"]}
         out["next_crawl"] = (s["last_crawl"] + p["every_h"] * 3600
@@ -455,6 +469,42 @@ class SiteManager:
         except TypeError_ as exc:
             raise SiteError(str(exc))
 
+    def _profile(self, s: dict) -> dict:
+        p = profile(s.get("types") or [], self.crawl_cfg)
+        if not s.get("local", True) and not p["every_h"]:
+            p["every_h"] = 24  # a general website: looked up daily (a sitemap and a feed, cheap)
+        return p
+
+    # ---- suggestions: other websites that local websites link to
+    def _known_host(self, host: str) -> bool:
+        return (any(x["host"] == host for x in self.sites.values()) or any(e["host"] == host for e in self.excluded)
+                or host in self.dismissed or any(host == h or host.endswith("." + h) for h in NOT_SUGGESTED))
+
+    def _collect(self, s: dict, found: dict[str, dict]) -> None:
+        for host, f in found.items():
+            if self._known_host(host):
+                continue
+            e = self.suggestions.setdefault(host, {"url": f["url"], "n": 0, "from": [], "at": time.time()})
+            e["n"] += f["n"]
+            if s["id"] not in e["from"]:
+                e["from"].append(s["id"])
+
+    def suggestion_list(self) -> list[dict]:
+        out = []
+        for host, e in self.suggestions.items():
+            if self._known_host(host):
+                continue
+            names = [self.sites[i].get("name") or self.sites[i]["host"] for i in e["from"] if i in self.sites]
+            out.append({"host": host, "url": e["url"], "links": e["n"], "from": names})
+        return sorted(out, key=lambda x: (-len(x["from"]), -x["links"], x["host"]))[:100]
+
+    def dismiss(self, host: str) -> dict:
+        host = host.strip().lower()
+        self.dismissed.add(host)
+        self.suggestions.pop(host, None)
+        self._save()
+        return {"dismissed": host}
+
     def types_of_doc(self, doc_id: str) -> list[str]:
         """The types of the website a document comes from (shown with search results)."""
         s = self.sites.get(self.doc_site.get(doc_id))
@@ -465,7 +515,7 @@ class SiteManager:
         now = now or time.time()
         out = []
         for sid, s in self.sites.items():
-            every = profile(s.get("types") or [], self.crawl_cfg)["every_h"]
+            every = self._profile(s)["every_h"]
             busy = sid in self.tasks and not self.tasks[sid].done()
             if every and s.get("last_crawl") and not busy and now - s["last_crawl"] >= every * 3600:
                 out.append(sid)
@@ -518,10 +568,7 @@ class SiteManager:
             self._save()
             local = bool(s.get("local", True))
             others = {x["host"] for x in self.sites.values() if x["id"] != s["id"] and x["host"] != s["host"]}
-            cfg = {"crawl": {**self.crawl_cfg,
-                             # local: this website only (+ embedded pages); regional: links to other websites too
-                             "max_sites": 1 if local else 1 + int(self.crawl_cfg["external_max_sites"]),
-                             "follow_external": not local, "promote_local": False,
+            cfg = {"crawl": {**self.crawl_cfg, "max_sites": 1,  # this website only (+ pages it embeds)
                              "skip_hosts": sorted(set(self.crawl_cfg.get("skip_hosts", [])) | others
                                                   | {e["host"] for e in self.excluded})}}
             if getattr(self.node, "settings", None):
@@ -529,15 +576,34 @@ class SiteManager:
             # local: pages default to the site's location; regional: only pages about the gemeente
             # (a site with no known position has none: the crawler may find its address on the home page)
             # its types decide how deep, how many pages, which links first and how often pages are revisited
-            prof = profile(s.get("types") or [], self.crawl_cfg)
+            prof = self._profile(s)
             cfg["crawl"]["max_depth"] = prof["max_depth"]
             cfg["crawl"]["focus"] = prof["focus"]
-            seed = SiteSeed(s["url"], s["name"], s["lat"] if local else None, s["lon"] if local else None,
-                            source="list", local=local, scope=s["scope"],
-                            max_pages=s["max_pages"] or prof["max_pages"])
             venues = venue_gazetteer(self.node.cfg.region, self.node.id)
             gaz = venues or name_gazetteer(self.node)
-            placer = PinnedPlacer((s["lat"], s["lon"]) if s.get("pinned") else None, self._owns) if local else gaz
+            client = self.client_factory() if self.client_factory else None
+            lookup = None
+            if local:
+                seeds = [SiteSeed(s["url"], s["name"], s["lat"], s["lon"], source="list", local=True,
+                                  scope=s["scope"], max_pages=s["max_pages"] or prof["max_pages"])]
+                placer = PinnedPlacer((s["lat"], s["lon"]) if s.get("pinned") else None, self._owns)
+            else:
+                # a general website: only the articles found for this gemeente's names, no links followed
+                matcher = self.node.places.matcher()
+                ua = cfg["crawl"].get("user_agent") or self.crawl_cfg["user_agent"]
+                probe = client or httpx.AsyncClient(timeout=self.crawl_cfg["timeout_s"], headers={"User-Agent": ua})
+                try:
+                    # the section page: the entry's scope, or the path of its URL (omroepbrabant.nl/lokaal/vught)
+                    path = urlsplit(s["url"]).path
+                    section = s.get("scope") or (path if path not in ("", "/") else None)
+                    urls, lookup = await candidates(probe, s["url"], section, matcher)
+                finally:
+                    if probe is not client:
+                        await probe.aclose()
+                limit = s["max_pages"] or prof["max_pages"]
+                seeds = [SiteSeed(u, s["name"], source="list", local=False, max_pages=limit) for u in urls]
+                cfg["crawl"]["max_depth"] = 0
+                placer = PlaceListPlacer(matcher, self._owns)
 
             async def sink(docs: list[dict]) -> None:
                 r = await self.node.ingest(docs, adopt=False)
@@ -549,18 +615,25 @@ class SiteManager:
             state = CrawlState(data=s.get("crawl_state") or {}, revisit_hours=prof["revisit"])
             # crawled before state was kept: old documents this crawl does not produce again go
             legacy = set(s.get("doc_ids", [])) if not state.pages else set()
-            client = self.client_factory() if self.client_factory else None
+            if not local:
+                # from before general websites: pages a followed link brought in from other websites
+                legacy |= {d for d in s.get("doc_ids", []) if d in self.node.index.docs
+                           and host_of(self.node.index.docs[d].data.get("url")) != s["host"]}
             crawler = Crawler(cfg, placer, sink, client,
-                              deleter=self._delete_ids, state=state, force=force,
-                              venues=venues if local else gaz,
+                              deleter=self._delete_ids, state=state, force=force and local,
+                              venues=venues if local else gaz, news_only=not local,
                               geocoder=lambda a: self.node.geocoder.locate(a, self.node.cfg.region))
             self.running[s["id"]] = crawler
             try:
-                stats = await crawler.run([seed], progress_every=30)
-                s["last_stats"] = dict(stats.__dict__)
+                stats = await crawler.run(seeds, progress_every=30)
+                s["last_stats"] = {**stats.__dict__, **({"lookup": lookup} if lookup else {})}
                 if legacy:
                     await self._delete_ids(sorted(legacy - state.doc_ids()))
-                if stats.fetched == 0 and not (stats.not_modified or stats.not_due):
+                if local:
+                    self._collect(s, crawler.suggested)
+                if not local:
+                    s["state"] = "done"  # no new articles about the gemeente is a normal outcome
+                elif stats.fetched == 0 and not (stats.not_modified or stats.not_due):
                     s["state"] = "error"
                     s["error"] = (
                         "De website weigert de crawler (HTTP 403, ook op robots.txt): de beveiliging van "
@@ -584,7 +657,7 @@ class SiteManager:
                 s["doc_ids"] = []
                 for doc_id in sorted(state.doc_ids()):
                     self._attach(s, doc_id)
-                found = next((x for x in crawler.sites.values() if x.seed is seed), None)
+                found = next((x for x in crawler.sites.values() if x.seed is seeds[0]), None) if local else None
                 if found and found.address and not s.get("pinned"):  # its own postal address, looked up
                     s.update(lat=found.seed.lat, lon=found.seed.lon, address=found.address, located=True)
                 if not s.get("pinned"):

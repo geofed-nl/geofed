@@ -38,6 +38,7 @@ from .geocode import ReverseGeocoder
 from .geo import BBox, Region
 from .index import LocalIndex, Stats, tokenize
 from .membership import Membership, MembershipError
+from .places import PlaceList, PlacesError
 from .settings import NodeSettings, SettingsError, SettingsIn
 from .sites import SiteEdit, SiteError, SiteIn, SiteManager, crawl_settings
 
@@ -88,6 +89,19 @@ class InternalQuery(BaseModel):
 
 class LoginIn(BaseModel):
     password: str = Field(max_length=500)
+
+
+class HostIn(BaseModel):
+    host: str = Field(max_length=300)
+
+
+class PlacesIn(BaseModel):
+    names: list[dict] = Field(max_length=2000)
+    postcodes: list[str] | None = Field(None, max_length=500)
+
+
+class FetchPlacesIn(BaseModel):
+    code: str | None = Field(None, max_length=10)
 
 
 class ParentIn(BaseModel):
@@ -213,6 +227,8 @@ class Node:
         self.geocoder = ReverseGeocoder(self, os.path.join(cfg.data_dir, "geocache.json") if cfg.data_dir else None,
                                         os.environ.get("GEOFED_NOMINATIM", "https://nominatim.openstreetmap.org/reverse"))
         self.membership = Membership(self, cfg.parent_file)
+        # the gemeente's place names: which articles of general websites are about it (places.py)
+        self.places = PlaceList(self, os.path.join(cfg.data_dir, "places.json") if cfg.data_dir else None)
         self.sites = SiteManager(self, cfg.sites_file)
         self.sites.sync()  # the config's seeds into the list (once), and an entry for unclaimed documents
 
@@ -621,6 +637,33 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         node.registry.merge(g.peers)
         return {"peers": node.registry.snapshot()}
 
+    # -- the gemeente's place names (places.py): which articles of general websites count
+    def leaf_only():
+        if not node.is_leaf:
+            raise HTTPException(400, f"{node.id!r} is an aggregator: it has no place list")
+
+    @app.get("/places")
+    def get_places():
+        leaf_only()
+        return node.places.public()
+
+    @app.put("/places", dependencies=ADMIN)
+    def put_places(body: PlacesIn):
+        leaf_only()
+        try:
+            return node.places.update(body.names, body.postcodes)
+        except PlacesError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/places/fetch", dependencies=ADMIN)
+    async def fetch_places(body: FetchPlacesIn):
+        """Fill the list from CBS (wijken, buurten, postcodes) and BAG (woonplaatsen) at PDOK."""
+        leaf_only()
+        try:
+            return await node.places.fetch(body.code)
+        except PlacesError as exc:
+            raise HTTPException(400, str(exc))
+
     # -- joining: the aggregator this node hangs under (membership.py)
     def parent_info() -> dict:
         info = node.membership.info()
@@ -741,7 +784,15 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.get("/regions/{rid}/sites")
     async def list_sites(rid: str, request: Request):
         async def local():
-            return {"region": node.id, "sites": node.sites.list(), "excluded": node.sites.excluded}
+            return {"region": node.id, "sites": node.sites.list(), "excluded": node.sites.excluded,
+                    "suggestions": node.sites.suggestion_list()}
+        return await at_region(rid, request, local)
+
+    @app.post("/regions/{rid}/sites/suggestions/dismiss", dependencies=ADMIN)
+    async def dismiss_suggestion(rid: str, body: HostIn, request: Request):
+        """A suggested website that does not belong in the list: no longer suggested."""
+        async def local():
+            return node.sites.dismiss(body.host)
         return await at_region(rid, request, local)
 
     @app.post("/regions/{rid}/sites", dependencies=ADMIN)

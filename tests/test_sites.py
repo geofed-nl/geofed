@@ -209,22 +209,6 @@ def web(request):
     return httpx.Response(200, text=body, headers={"content-type": "text/html"}) if body else httpx.Response(404)
 
 
-def test_unticked_follows_external_links_and_keeps_only_pages_about_the_gemeente(node):
-    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(web))
-
-    async def go():
-        node.http = httpx.AsyncClient()
-        node.sites.add(SiteIn(url="www.vught.example", crawl=False))   # its own entry
-        regional = node.sites.add(SiteIn(url="regio.example", local=False))
-        await node.sites.tasks[regional["id"]]
-        return node.sites.get(regional["id"])
-
-    s = asyncio.run(go())
-    urls = {node.index.docs[i].data["url"] for i in s["doc_ids"]}
-    assert urls == {"https://regio.example/", "https://ander.example/kermis"}  # not the Amsterdam page
-    assert all(node.index.docs[i].owner == "vught" for i in s["doc_ids"])
-
-
 def test_ticked_stays_on_the_website(node):
     node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(web))
 

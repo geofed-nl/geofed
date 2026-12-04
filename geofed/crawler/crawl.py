@@ -1,11 +1,10 @@
 """A polite, geographically focused crawler.
 
-Sites *located* in the region (from OSM/Wikidata or marked local) are crawled
-fully, up to the page limit. Other sites, such as regional news or Wikipedia,
-only contribute pages that are demonstrably about the region. Outbound links
-from relevant pages lead to new sites. A new site is promoted to "local" once a
-page shows a postcode or coordinates inside the region, so the crawl finds local
-websites that are missing from open data.
+A crawl never leaves the website it was given. A local website (located in the region)
+is crawled fully, up to the page limit. A general website (nos.nl) is not crawled at
+all: only the articles that lookup.py finds for the gemeente are fetched, and kept if
+they are about it (places.py). Links to other websites are remembered as suggestions
+(`Crawler.suggested`), never followed.
 
 What a page becomes in the index:
 * its main content, not menus and sidebars; link-heavy overview pages keep only their intro
@@ -143,6 +142,7 @@ class Crawler:
         self.emitted: set[str] = set()
         self.event_body: dict[str, int] = {}
         self.near = NearDuplicates()
+        self.suggested: dict[str, dict] = {}  # other websites linked from this one: host -> {url, n}
         for url, e in self.state.pages.items():  # pages indexed in earlier runs count as "seen" text
             if e.get("sim") is not None and e.get("docs"):
                 self.near.add(e["sim"], e["docs"][0])
@@ -165,7 +165,7 @@ class Crawler:
                 seed.local = True
                 if seed.lat is None and known.get("lat") is not None:
                     seed.lat, seed.lon = known["lat"], known["lon"]
-            limit = seed.max_pages or (self.c.get("external_max_pages_per_site") if seed.source == "discovered" else None)
+            limit = seed.max_pages
             site = Site(host, seed, seed.local, limit or self.c["max_pages_per_site"],
                         seed.scope, delay=self.c["per_host_delay_s"])
             self.sites[host] = site
@@ -328,16 +328,7 @@ class Crawler:
             # the first page (usually the homepage / address) fixes the site's location;
             # later pages without their own geo evidence inherit it
             site.seed.lat, site.seed.lon = pl.lat, pl.lon
-        if (not site.local and pl.in_region_evidence and site.seed.source == "discovered"
-                and self.c.get("promote_local", True)):
-            site.local = True  # new local website found by crawling
-            self.stats.promoted += 1
-            self.state.sites[host] = {"local": True, "lat": site.seed.lat, "lon": site.seed.lon}
-            log.info("promoted %s to local site", host)
-
-        threshold = (self.c["external_min_relevance"] if site.seed.source == "discovered"
-                     else self.c["min_relevance"])
-        relevant = site.local or pl.relevance >= threshold
+        relevant = site.local or pl.relevance >= self.c["min_relevance"]
         docs = [] if page.noindex else self._documents(page, pl, site, relevant)
         if not docs:
             self.stats.skipped_irrelevant += 1
@@ -421,13 +412,11 @@ class Crawler:
             if lh == site.host or self.sites.get(lh) is site:
                 if expand_site:
                     self.enqueue(link, depth + 1, site)
-            elif (self.c["follow_external"] and (site.local or pl.relevance >= self.c["min_relevance"])
-                  and not self._skipped_host(lh)):
-                existing = self.sites.get(lh)
-                if existing:
-                    self.enqueue(link, 0, existing)
-                else:
-                    self.add_site(SiteSeed(link, source="discovered", local=False))
+            elif site.local and lh and not self._skipped_host(lh):
+                # a crawl never leaves the website; a link elsewhere is only remembered, so
+                # its operator can add that website to the list if it belongs there
+                s = self.suggested.setdefault(lh, {"url": f"{urlsplit(link).scheme}://{urlsplit(link).netloc}/", "n": 0})
+                s["n"] += 1
 
     # ---- documents ------------------------------------------------------
     def _documents(self, page: Page, pl, site: Site, relevant: bool) -> list[dict]:

@@ -85,7 +85,7 @@ Set `crawl.user_agent` in `crawl/vught.json` to include your own contact URL or 
 
 **What gets indexed:**
 - Local sites: every page, up to `max_pages_per_site`.
-- Regional and general sites: only pages that are about the region. Relevance is scored from place-name mentions (Vught, Helvoirt, Cromvoirt, Kamp Vught, Fort Isabella, …), Vught postcodes and in-boundary coordinates.
+- General websites (nos.nl, bd.nl): not crawled. Only their articles about the gemeente's places are looked up and kept (see *General websites* below).
 
 **Where each page is placed**, in order of preference:
 1. schema.org or `geo.position` coordinates on the page
@@ -124,11 +124,41 @@ Every entry is the same kind of thing, however it got into the list:
 
 **Addresses found while crawling:** a postal address on a website (schema.org `address`, an `<address>` element, or a Dutch address with a full postcode in the text, e.g. *Taalstraat 1, 5261 BD Vught*) is looked up with the node's address search. On a local site's home page or contact page it becomes the site's position (if it lies in the gemeente) and its other pages follow; an event's venue street gives that event its spot. PO boxes and addresses outside the gemeente are not used. Command-line crawls with `--node` use the node's lookup too.
 
-**Positions only from clear evidence:** a page gets a point on the map only when something says where it is: its own coordinates, the site's pin, the website's own address, or (for regional sites) a postcode or place from the crawl config. Otherwise it has no point and is about the **whole gemeente**: it shows no dot on the map, says *hele gemeente* in the results, and passes a `bbox` or radius filter whenever the gemeente's outline meets it. Nothing is put at the gemeente's centre for lack of a position. Data from before this rule was converted once at startup (`area_version` in `sites.json`).
+**Positions only from clear evidence:** a page gets a point on the map only when something says where it is: its own coordinates, the site's pin, the website's own address, or an event venue. Otherwise it has no point and is about the **whole gemeente**: it shows no dot on the map, says *hele gemeente* in the results, and passes a `bbox` or radius filter whenever the gemeente's outline meets it. Nothing is put at the gemeente's centre for lack of a position. Data from before this rule was converted once at startup (`area_version` in `sites.json`).
 
 Each entry can be edited (name, page limit, path prefix, lokaal/regionaal, location), crawled, or removed; **Alles crawlen** crawls the whole list, a few sites at a time.
-- **Alleen pagina's voor deze gemeente indexeren** ticked (default, *local*): the crawl stays on the website and every page belongs to this gemeente. A page without its own coordinates in the gemeente goes to the site's pin, else to the website's own address (coordinates or postcode on its home page, or the same on several pages).
-- Unticked (*regional*): the crawl also follows links to other websites (at most `external_max_sites`, 15, with `external_max_pages_per_site`, 20, pages each; set them in the config's `crawl` section), and on every website only pages about this gemeente are kept, placed by their coordinates, postcode or place names. Websites that have their own entry in the list, or are excluded, are left alone. Without a crawl config for the gemeente, its own name is the only place name used to judge that.
+- **Lokale website** (default, `local: true`): the whole website is crawled and every page belongs to this gemeente. A page without its own coordinates in the gemeente goes to the site's pin, else to the website's own address (coordinates or postcode on its home page, or the same on several pages).
+- **Algemene website** (`local: false`, e.g. nos.nl, bd.nl, Omroep Brabant): see *General websites* below.
+
+**No crawl leaves its website.** Links from local websites to other websites are not followed. They're listed under **Voorgestelde websites** on the Index page, with the sites that link to them, to add or dismiss (`suggestions` in the list; social media and the like are never suggested).
+
+### General websites
+
+A general website writes about the whole country or region. It is not crawled. Its own search is usually closed to robots (NOS, BD and Omroep Brabant all disallow `/zoeken` in robots.txt), so candidates come from what the site publishes for machines ([geofed/crawler/lookup.py](geofed/crawler/lookup.py)):
+
+1. its **news sitemap**, listed in robots.txt: recent articles (14 days) with title and keywords;
+2. its **RSS/Atom feeds**, advertised on the home page;
+3. optionally a **section page** for this gemeente (the entry's scope, or the path of its URL, e.g. `omroepbrabant.nl/lokaal/vught`): every article it links to.
+
+An article from the sitemap or a feed is a candidate when a strong place name is in its title, keywords or URL. Only candidates are fetched (at most 60 per lookup), and each is kept only if it is about the gemeente by the place list. General websites are looked up daily, or as their website type says. Everything stays at gemeente level: the articles are about the *hele gemeente*, unless they carry their own coordinates or an event venue in the gemeente.
+
+### Place names
+
+Each gemeente node has a place list ([geofed/places.py](geofed/places.py)), edited under **Instellingen → Plaatsen**. **Ophalen bij CBS en BAG** fills it from PDOK by gemeentecode (found by name, e.g. GM0865 for Vught):
+
+- the gemeente and its BAG **woonplaatsen**: *strong*, unless the woonplaats name also exists elsewhere in the country;
+- its CBS **wijken and buurten**: *weak*. CBS wording is cleaned ("Verspr huizen Brokkenbroek en Laar" → Brokkenbroek, Laar), and generic names (Centrum, Villapark) are dropped;
+- the gemeente's **postcodes** (PC4).
+
+The operator can change each name's strength (strong, weak, off) and add names of their own (Kasteel Maurick, IJzeren Man).
+
+An article is about the gemeente if any of these holds:
+- a strong name is in its title or opening;
+- strong names are mentioned at least 4 times, so a passing mention doesn't count;
+- it gives a postcode of the gemeente;
+- a weak name is in its title or opening and a strong name appears anywhere.
+
+Names match as whole words with Dutch endings ("Vughtse", "Vughtenaren"), but never inside other words: the *Vughterstraat* in Den Bosch is not Vught. Without a fetched list, only the gemeente's own name counts.
 
 A re-crawl removes pages that have disappeared. Removing an entry deletes its pages and **excludes** the site: the node refuses its documents, also from the command-line crawler, until you add it again or click *Weer toestaan*, which puts it back in the list with its earlier settings (crawl it again to fetch its pages). *Definitief verwijderen* forgets a removed site: no longer listed and no longer blocked.
 
@@ -159,6 +189,8 @@ The boundary, OSM and Wikidata data are © OpenStreetMap contributors (ODbL) and
 | `GET /geo/reverse?lat=&lon=` | the street address at a spot, for showing where a site is. Looked up once at OpenStreetMap's Nominatim with the node's User-Agent, at most one request per second, and cached in `geocache.json` in the data dir |
 | `GET /geo/search?q=` | an address typed on the Sites page → matching spots inside this node's region (Nominatim, same rules and cache) |
 | `DELETE /regions/{region}/sites/excluded?url=` | forget a removed site: it is no longer listed nor blocked (`POST …/sites/include {url}` puts it back in the list instead) |
+| `GET /places` / `PUT /places` | the gemeente's place names `{names: [{name, strength: strong\|weak\|off, source}], postcodes}`; `POST /places/fetch {code?}` fills them from CBS and BAG at PDOK |
+| `POST /regions/{region}/sites/suggestions/dismiss` | `{host}`: a suggested website that doesn't belong in the list |
 | `GET /federation/parent` | the aggregator this node hangs under, and the state: `none`, `setup` (region not set yet), `waiting`, `requested` or `member`. `PUT {url}` asks to join (only an aggregator is accepted), `DELETE` leaves. Under a domain the parent follows from the name |
 | `GET /children` → `requests` | nodes that asked to join this aggregator; `POST /children {id}` admits one, `POST /children/{id}/decline` turns it down |
 | `GET /admin/session` | `{required, has_password, logged_in, domain, child_suffix}`: whether changes need a login here |

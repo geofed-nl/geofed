@@ -193,6 +193,10 @@
   .sdot.bad { background:#ff6b6b; box-shadow:0 0 0 3px rgba(255,107,107,.15) }
   .sdot.off { background:transparent; border:2px solid var(--mute) }
   .tpick { display:flex; flex-wrap:wrap; gap:6px }
+  .plrow { display:grid; grid-template-columns:minmax(0,1fr) 90px 110px 28px; gap:8px; align-items:center; padding:3px 0; border-top:1px solid var(--line) }
+  .plrow .src { color:var(--mute); font-size:12px } .plrow select { padding:3px 6px }
+  #pl-list { max-height:360px; overflow:auto; margin:8px 0 }
+  .sugg { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:8px; align-items:center; padding:6px 0; border-top:1px solid var(--line) }
   .tchip { display:inline-flex; align-items:center; gap:5px; padding:4px 10px; border:1px solid var(--line); border-radius:999px; font-size:12.5px; cursor:pointer; user-select:none }
   .tchip input { margin:0; accent-color:var(--accent) } .tchip:has(input:checked) { border-color:var(--accent); background:rgba(95,211,166,.1) }
   .stype { display:inline-block; font-size:10.5px; padding:0 6px; border-radius:999px; border:1px solid var(--line); color:var(--mute); margin-right:4px; white-space:nowrap; line-height:16px }
@@ -330,6 +334,19 @@
         <div class="admin"><button class="btn" id="set-save">Opslaan</button></div>
       </form>
       <div class="meta" id="set-msg" style="margin-top:12px"></div>
+      <div id="pl" hidden>
+        <h3>Plaatsen</h3>
+        <div class="hint">Met deze namen kiest de node uit algemene websites (nos.nl, bd.nl) alleen de artikelen over deze gemeente. <b>Sterk</b>: telt in de kop of de opening van een artikel. <b>Zwak</b>: wijken, buurten en namen die ook elders bestaan; die tellen alleen naast een sterke naam. Alles blijft op gemeenteniveau.</div>
+        <div class="addr admin"><input type="text" id="pl-code" placeholder="gemeentecode, bijv. GM0865 (leeg: op naam zoeken)" autocomplete="off">
+          <button type="button" class="sec" id="pl-fetch">Ophalen bij CBS en BAG</button></div>
+        <div class="f" id="pl-info"></div>
+        <div id="pl-list"></div>
+        <div class="addr admin"><input type="text" id="pl-new" placeholder="eigen naam toevoegen, bijv. Kasteel Maurick" autocomplete="off">
+          <button type="button" class="sec" id="pl-add">Toevoegen</button></div>
+        <label class="fld">Postcodes van de gemeente (4 cijfers)<input type="text" id="pl-pc" placeholder="bijv. 5261, 5262, 5268" autocomplete="off"></label>
+        <div class="admin" style="margin-top:8px"><button type="button" class="btn" id="pl-save">Plaatsen opslaan</button></div>
+        <div class="meta" id="pl-msg"></div>
+      </div>
       <div id="fed">
         <h3>Federatie</h3>
         <div class="hint" id="fed-role"></div>
@@ -358,16 +375,22 @@
         <div class="lbl">Soort website</div>
         <div class="tpick" id="s-types"></div>
         <div class="hint">Bepaalt hoeveel pagina’s er worden gelezen, welke links eerst (nieuws, agenda) en hoe vaak de website vanzelf opnieuw wordt geïndexeerd. Meerdere kan.</div>
-        <div class="lbl">Locatie</div>
-        <div class="pin"><b id="s-pin">de hele gemeente</b> <button type="button" class="sec" id="s-pick">Locatie kiezen…</button>
-          <button type="button" class="sec" id="s-pin-clear" hidden>Geen vaste plek</button></div>
-        <div class="hint">Zonder vaste plek hoort de website bij de hele gemeente, tenzij hij zelf zijn adres noemt.</div>
+        <div class="lbl">Bron</div>
+        <div class="tpick" id="s-kind">
+          <label class="tchip"><input type="radio" name="s-kind" value="local" checked>Lokale website</label>
+          <label class="tchip"><input type="radio" name="s-kind" value="general">Algemene website</label>
+        </div>
+        <div class="hint" id="s-kind-hint"></div>
+        <div id="s-loc">
+          <div class="lbl">Locatie</div>
+          <div class="pin"><b id="s-pin">de hele gemeente</b> <button type="button" class="sec" id="s-pick">Locatie kiezen…</button>
+            <button type="button" class="sec" id="s-pin-clear" hidden>Geen vaste plek</button></div>
+          <div class="hint">Zonder vaste plek hoort de website bij de hele gemeente, tenzij hij zelf zijn adres noemt.</div>
+        </div>
         <div class="row">
           <input type="number" id="s-max" min="1" max="5000" placeholder="max. pagina’s (50)">
           <input type="text" id="s-scope" placeholder="padvoorvoegsel, bijv. /nieuws" autocomplete="off">
         </div>
-        <label class="chk"><input type="checkbox" id="s-local" checked> Alleen pagina’s voor deze gemeente indexeren</label>
-        <div class="hint">Aan: blijft op deze website, elke pagina hoort bij deze gemeente. Uit: volgt ook links naar andere websites en indexeert overal alleen pagina’s over deze gemeente.</div>
         <div><button class="btn" id="s-add">Toevoegen &amp; indexeren</button></div>
       </form>
       <div class="meta" id="s-msg" style="margin-top:12px"></div>
@@ -1048,7 +1071,7 @@ async function loadSites() {
     if (want !== region) return;
     if (!res.ok) { $("s-list").innerHTML = `<div class="f err">${esc(errText(r))}</div>`; return; }
     busy = r.sites.some(s => s.state === "crawling" || s.state === "queued");
-    renderSites(r.sites, r.excluded || []);
+    renderSites(r.sites, r.excluded || [], false, r.suggestions || []);
   } catch { $("s-list").innerHTML = `<div class="f err">node niet bereikbaar</div>`; }
   finally {
     if (want === region) sitesTimer = setTimeout(loadSites, busy ? 2000 : 10000);
@@ -1209,6 +1232,20 @@ const typeBadges = types => (types || []).map(t => `<span class="stype" title="$
 const checkedTypes = root => [...root.querySelectorAll('input[name="type"]:checked')].map(i => i.value);
 const everyNl = h => !h ? null : h <= 24 ? "elke dag" : h <= 24 * 7 ? "elke week" : "elke maand";
 $("s-types").innerHTML = typeChips("type");
+// a source is local (the whole website belongs to the gemeente) or general (nos.nl: only its articles about the gemeente)
+const KIND_HINT = {
+  local: "Een website van of over deze gemeente: de hele website wordt gelezen en elke pagina hoort bij de gemeente. Links naar andere websites worden niet gevolgd, maar als voorstel bewaard.",
+  general: "Een website over het hele land of de regio (nos.nl, bd.nl): hij wordt niet doorzocht. Alleen artikelen over de plaatsen van deze gemeente worden opgezocht via zijn nieuws-sitemap, zijn feed en een eventuele pagina voor deze gemeente.",
+};
+const SCOPE_HINT = { local: "padvoorvoegsel, bijv. /nieuws", general: "pagina voor deze gemeente, bijv. /lokaal/vught" };
+function showKind() {
+  const k = document.querySelector('input[name="s-kind"]:checked').value;
+  $("s-kind-hint").textContent = KIND_HINT[k];
+  $("s-loc").hidden = k === "general";
+  $("s-scope").placeholder = SCOPE_HINT[k];
+}
+document.querySelectorAll('input[name="s-kind"]').forEach(r => r.onchange = showKind);
+showKind();
 
 function siteRow(s) {
   const place = sitePlace(s);
@@ -1223,10 +1260,12 @@ function siteRow(s) {
           <div class="fld">Soort website<div class="tpick">${typeChips("type", s.types)}</div></div>
           <div class="row">
             <label class="fld">Max. pagina’s<input type="number" name="max_pages" min="1" max="5000" placeholder="${s.profile?.max_pages || 50} (uit het type)" value="${s.max_pages || ""}"></label>
-            <label class="fld">Alleen pad<input type="text" name="scope" placeholder="bijv. /nieuws" value="${esc(s.scope || "")}"></label>
+            <label class="fld">${s.local === false ? "Pagina voor deze gemeente" : "Alleen pad"}<input type="text" name="scope" placeholder="${s.local === false ? "bijv. /lokaal/vught" : "bijv. /nieuws"}" value="${esc(s.scope || "")}"></label>
           </div>
-          <label class="chk"><input type="checkbox" name="local" ${s.local === false ? "" : "checked"}> Alleen pagina’s voor deze gemeente indexeren</label>
-          <div class="hint">Aan: blijft op deze website, elke pagina hoort bij deze gemeente. Uit: volgt ook links naar andere websites en indexeert overal alleen pagina’s over deze gemeente.</div>
+          <div class="fld">Bron<div class="tpick">
+            <label class="tchip"><input type="radio" name="kind" value="local" ${s.local === false ? "" : "checked"}>Lokale website</label>
+            <label class="tchip"><input type="radio" name="kind" value="general" ${s.local === false ? "checked" : ""}>Algemene website</label></div></div>
+          <div class="hint">Lokaal: de hele website hoort bij de gemeente. Algemeen: alleen artikelen over de plaatsen van de gemeente, opgezocht via sitemap, feed en de pagina voor deze gemeente.</div>
         </fieldset>
         <fieldset><legend>Locatie</legend>
           <div class="pin"><b class="where-out">${place}</b></div>
@@ -1239,12 +1278,15 @@ function siteRow(s) {
     </form>` : "";
   const pages = s.state === "crawling" && st ? `${st.indexed} <span class="c-mute">/ ${st.fetched}</span>` : `${s.doc_count}`;
   const settings = [
-    s.local === false ? "volgt externe links" : "alleen deze website" + (s.pinned ? " · speld" : s.lat != null ? " · adres" : " · hele gemeente"),
-    s.scope ? `alleen ${esc(s.scope)}` : null,
+    s.local === false ? "algemeen: alleen artikelen over de gemeente" : "lokaal" + (s.pinned ? " · speld" : s.lat != null ? " · adres" : " · hele gemeente"),
+    s.scope ? (s.local === false ? `pagina ${esc(s.scope)}` : `alleen ${esc(s.scope)}`) : null,
     `max. ${s.max_pages || s.profile?.max_pages || 50}`,
     everyNl(s.profile?.every_h) ? `${everyNl(s.profile.every_h)} opnieuw` : null,
   ].filter(Boolean).join(" · ");
-  const where = s.local === false ? "volgt ook links naar andere websites; overal alleen pagina’s over de gemeente"
+  const look = s.last_stats?.lookup;
+  const where = s.local === false
+    ? "algemene website: alleen artikelen over de plaatsen van de gemeente" +
+      (look ? ` · laatste keer ${look.seen} artikelen bekeken, ${look.candidates} opgehaald` : "")
     : place;
   return `<div class="srow site" data-id="${esc(s.id)}">
     <div class="c-name"><div class="t" title="${esc(s.name || host)}">${esc(s.name || host)}</div>
@@ -1265,7 +1307,7 @@ function siteRow(s) {
 }
 
 // paging: the filter first, then pages of sitePageSize; the page survives the refreshes during a crawl
-let sitePage = 0, sitePageSize = +(localStorage.getItem("sitePageSize") || 10), lastSites = [], lastExcluded = [];
+let sitePage = 0, sitePageSize = +(localStorage.getItem("sitePageSize") || 10), lastSites = [], lastExcluded = [], lastSuggestions = [];
 $("s-filter").addEventListener("input", () => { sitePage = 0; editing = null; renderSites(lastSites, lastExcluded, true); });
 function pager(page, pages, from, to, total) {
   if (total <= 10) return "";
@@ -1283,9 +1325,9 @@ function pager(page, pages, from, to, total) {
   </div>`;
 }
 
-function renderSites(sites, excluded = [], force = false) {
+function renderSites(sites, excluded = [], force = false, suggestions = lastSuggestions) {
   const list = $("s-list");
-  lastSites = sites; lastExcluded = excluded;
+  lastSites = sites; lastExcluded = excluded; lastSuggestions = suggestions;
   if (editing && !force && list.querySelector(".sedit")) return;  // don't wipe an open edit form
   const busy = sites.filter(s => s.state === "crawling" || s.state === "queued").length;
   $("s-head").hidden = false;
@@ -1308,7 +1350,23 @@ function renderSites(sites, excluded = [], force = false) {
         <div class="u">${esc(e.url)}${e.scope ? " · alleen " + esc(e.scope) : ""}</div>
         <button class="sec admin" data-include="${esc(e.url)}">Weer toestaan</button>
         <button class="sec danger admin" data-forget="${esc(e.url)}">Definitief verwijderen</button></div>`).join("") : "";
-  list.innerHTML = rows + ex;
+  const sg = suggestions.length ? `<h3 class="sgroup">Voorgestelde websites <span class="n">${suggestions.length}</span></h3>
+      <div class="hint">Websites waar de lokale websites naar linken. Ze worden niet gecrawld: voeg ze toe als ze bij deze gemeente horen, of negeer ze.</div>` +
+      suggestions.map(x => `<div class="sugg"><div><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.host)}</a></div>
+        <div class="u">gelinkt vanaf ${x.from.map(esc).join(", ")} · ${x.links} link${x.links === 1 ? "" : "s"}</div></div>
+        <button class="sec admin" data-suggest="${esc(x.url)}">Toevoegen…</button>
+        <button class="sec admin" data-dismiss="${esc(x.host)}">Negeren</button></div>`).join("") : "";
+  list.innerHTML = rows + sg + ex;
+  list.querySelectorAll("[data-suggest]").forEach(b => b.onclick = () => {
+    $("s-url").value = b.dataset.suggest; $("s-name").value = "";
+    $("s-form").scrollIntoView({ behavior: "smooth", block: "start" }); $("s-name").focus();
+    msg("Kies de bron en het soort website, en klik Toevoegen & indexeren.", "");
+  });
+  list.querySelectorAll("[data-dismiss]").forEach(b => b.onclick = async () => {
+    await fetch(`/regions/${encodeURIComponent(region)}/sites/suggestions/dismiss`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ host: b.dataset.dismiss }) });
+    loadSites();
+  });
   list.querySelectorAll("[data-page]").forEach(b => b.onclick = () => {
     sitePage = +b.dataset.page; editing = null; renderSites(lastSites, lastExcluded, true);
     $("s-head").scrollIntoView({ block: "nearest" });
@@ -1354,7 +1412,7 @@ function renderSites(sites, excluded = [], force = false) {
     if (f) f.onsubmit = async ev => {
       ev.preventDefault();
       const body = { name: f.name.value.trim(), max_pages: f.max_pages.value ? +f.max_pages.value : null,
-                     scope: f.scope.value.trim() || null, local: f.local.checked, types: checkedTypes(f) };
+                     scope: f.scope.value.trim() || null, local: f.kind.value === "local", types: checkedTypes(f) };
       if (picked !== undefined) Object.assign(body, picked || { lat: null, lon: null });  // only a changed location is sent
       const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/${encodeURIComponent(s.id)}`, {
         method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -1402,8 +1460,9 @@ $("s-form").addEventListener("submit", async ev => {
   ev.preventDefault();
   const body = { url: $("s-url").value.trim(), name: $("s-name").value.trim(),
                  max_pages: $("s-max").value ? +$("s-max").value : null, scope: $("s-scope").value.trim() || null,
-                 local: $("s-local").checked, types: checkedTypes($("s-types")), crawl: true };
-  if (pin) Object.assign(body, pin);
+                 local: document.querySelector('input[name="s-kind"]:checked').value === "local",
+                 types: checkedTypes($("s-types")), crawl: true };
+  if (pin && body.local) Object.assign(body, pin);
   $("s-add").disabled = true;
   try {
     const res = await fetch(`/regions/${encodeURIComponent(region)}/sites`, {
@@ -1412,7 +1471,7 @@ $("s-form").addEventListener("submit", async ev => {
     if (!res.ok) { msg(errText(r), "err"); return; }
     msg(`${r.url} toegevoegd aan ${regionName(peers[region]) || region} — wordt nu gecrawld.`, "ok");
     ["s-url", "s-name", "s-max", "s-scope"].forEach(id => $(id).value = "");
-    $("s-local").checked = true;
+    document.querySelector('input[name="s-kind"][value="local"]').checked = true; showKind();
     $("s-types").innerHTML = typeChips("type");
     setPin(null);
     loadSites();
@@ -1452,6 +1511,7 @@ function showSettings(s) {
   $("set-ua-why").textContent = { custom: "(zelf ingesteld)", contact: "(uit de contactgegevens)",
     config: "(uit de crawlconfiguratie: vul een website of e-mailadres in, zodat websitebeheerders weten wie crawlt)" }[s.user_agent_source] || "";
   $("set-crawler").hidden = !s.crawls;
+  loadPlaces(s.crawls);
   $("set-contact-link").href = "/contact";
 }
 async function loadSettings() {
@@ -1641,6 +1701,59 @@ $("rg-reset").onclick = async () => {
   rmsg("Oorspronkelijk gebied hersteld.", "ok");
 };
 $("set-nodename-reset").onclick = () => { if (regionInfo) $("set-nodename").value = regionInfo.original_name; };
+
+// ---------------------------------------------------------------- places: which articles of general websites are about the gemeente
+let places = [];
+const plmsg = (text, cls = "") => { $("pl-msg").textContent = text; $("pl-msg").className = "meta " + cls; };
+const SOURCE_NL = { gemeente: "gemeente", woonplaats: "woonplaats", wijk: "wijk", buurt: "buurt", eigen: "eigen" };
+function showPlaces(p) {
+  places = p.names.map(n => ({ ...n }));
+  $("pl-code").value = p.code || "";
+  $("pl-pc").value = (p.postcodes || []).join(", ");
+  $("pl-info").textContent = p.default
+    ? "Nog niet opgehaald: alleen de naam van de gemeente telt. Haal de woonplaatsen, wijken en buurten op bij het CBS en de BAG."
+    : `${p.gemeente || ""}${p.code ? " (" + p.code + ")" : ""} · ${places.filter(n => n.strength === "strong").length} sterk, ` +
+      `${places.filter(n => n.strength === "weak").length} zwak` + (p.fetched ? ` · opgehaald ${new Date(p.fetched * 1000).toLocaleDateString(LOCALE)}` : "");
+  renderPlaces();
+}
+function renderPlaces() {
+  $("pl-list").innerHTML = places.map((n, i) => `<div class="plrow"><span>${esc(n.name)}</span><span class="src">${esc(SOURCE_NL[n.source] || n.source || "")}</span>
+      <select data-i="${i}">${[["strong", "Sterk"], ["weak", "Zwak"], ["off", "Uit"]].map(([v, l]) =>
+        `<option value="${v}" ${n.strength === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+      ${n.source === "eigen" ? `<button type="button" class="sec admin" data-rm="${i}" title="verwijderen">×</button>` : "<span></span>"}</div>`).join("");
+  $("pl-list").querySelectorAll("select").forEach(sel => sel.onchange = () => places[+sel.dataset.i].strength = sel.value);
+  $("pl-list").querySelectorAll("[data-rm]").forEach(b => b.onclick = () => { places.splice(+b.dataset.rm, 1); renderPlaces(); });
+  $("pl-list").querySelectorAll("select").forEach(sel => sel.disabled = document.body.classList.contains("locked"));
+}
+async function loadPlaces(crawls) {
+  $("pl").hidden = !crawls;
+  if (!crawls) return;
+  try { showPlaces(await (await fetch("/places")).json()); } catch { plmsg("node niet bereikbaar", "err"); }
+}
+$("pl-add").onclick = () => {
+  const name = $("pl-new").value.trim();
+  if (!name) return;
+  if (!places.some(n => n.name.toLowerCase() === name.toLowerCase())) places.push({ name, strength: "strong", source: "eigen" });
+  $("pl-new").value = ""; renderPlaces();
+};
+$("pl-fetch").onclick = async () => {
+  $("pl-fetch").disabled = true; plmsg("Ophalen bij PDOK…");
+  try {
+    const res = await fetch("/places/fetch", { method: "POST", headers: { "content-type": "application/json" },
+                                               body: JSON.stringify({ code: $("pl-code").value.trim() || null }) });
+    const r = await res.json();
+    if (!res.ok) { plmsg(errText(r), "err"); return; }
+    showPlaces(r); plmsg("Opgehaald. Kijk de sterktes na en sla op als je iets wijzigt.", "ok");
+  } catch { plmsg("node niet bereikbaar", "err"); }
+  finally { $("pl-fetch").disabled = false; }
+};
+$("pl-save").onclick = async () => {
+  const res = await fetch("/places", { method: "PUT", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ names: places, postcodes: $("pl-pc").value.split(/[\s,;]+/).filter(Boolean) }) });
+  const r = await res.json();
+  if (!res.ok) { plmsg(errText(r), "err"); return; }
+  showPlaces(r); plmsg("Opgeslagen. Geldt vanaf de volgende keer dat de algemene websites worden opgezocht.", "ok");
+};
 
 // ---------------------------------------------------------------- federation: the parent this node hangs under
 const fmsg = (text, cls = "") => { $("fed-msg").textContent = text; $("fed-msg").className = "meta " + cls; };
