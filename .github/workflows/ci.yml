@@ -1,4 +1,5 @@
 name: tests and image
+# pull requests: tests only. The image is built from main (after a merge) and from version tags.
 on:
   push: { branches: [main], tags: ["v*"] }
   pull_request:
@@ -14,7 +15,7 @@ jobs:
   image:
     # publishes ghcr.io/geofed-nl/geofed, which the crawl-node and aggregate-node repositories run
     needs: test
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions: { contents: read, packages: write }
     steps:
