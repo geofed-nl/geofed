@@ -189,7 +189,7 @@
   .sgroup { font-size:14px; margin:22px 0 2px; font-weight:600 } .sgroup .n { color:var(--mute); font-weight:400; margin-left:4px }
   .sgroup + .hint { margin-bottom:6px } .f { font-size:12px; color:var(--mute); margin-top:2px } .f a { color:var(--mute) } .f.err { color:var(--bad) }
   .state { font-size:10.5px; padding:1px 6px; border-radius:4px; border:1px solid var(--line); text-transform:uppercase; letter-spacing:.04em; font-weight:500 }
-  .state.done { border-color:#2f6b55; color:var(--accent) } .state.error, .state.interrupted, .state.cancelled { border-color:#8a3b3b; color:var(--bad) }
+  .state.done { border-color:#2f6b55; color:var(--accent) } .state.alias { border-color:#5a4a1c; color:#f2d48a } .state.error, .state.interrupted, .state.cancelled { border-color:#8a3b3b; color:var(--bad) }
   .state.crawling, .state.queued { border-color:#7a6431; color:#f2b25c }
 
   /* ---- status view (aggregator nodes) ---- */
@@ -1099,7 +1099,7 @@ function ago(iso) {
   return d <= 0 ? "vandaag" : d === 1 ? "gisteren" : d < 14 ? `${d} dagen geleden` : d < 60 ? `${Math.round(d / 7)} weken geleden` : "";
 }
 
-const STATE_NL = { done: "klaar", crawling: "bezig", queued: "in wachtrij", error: "fout",
+const STATE_NL = { alias: "alias", done: "klaar", crawling: "bezig", queued: "in wachtrij", error: "fout",
   interrupted: "onderbroken", cancelled: "geannuleerd", new: "nieuw" };
 
 // ---------------------------------------------------------------- status (aggregator nodes)
@@ -1267,7 +1267,7 @@ showKind();
 function sameText(host, o) {
   const other = `<a data-same="${esc(o.host)}">${esc(o.name)}</a>`;
   const plain = host.replace(/^www\./, "").split("/")[0];
-  return o.how === "redirects" ? `Zelfde website als ${other}: ${esc(plain)} stuurt door naar ${esc(o.host)}.<span class="admin"> Deze kan uit de lijst.</span>`
+  return o.how === "redirects" ? `Zelfde website als ${other}: ${esc(plain)} stuurt door naar ${esc(o.host)}, dus alleen die wordt geïndexeerd.<span class="admin"> Deze kan uit de lijst.</span>`
     : o.how === "redirected" ? `Zelfde website als ${other}, dat hierheen doorstuurt.`
     : `Zelfde website als ${other}.`;
 }
@@ -1321,7 +1321,7 @@ function siteRow(s) {
     <div class="c-when c-mute">${when && s.state !== "crawling" ? when : s.state === "crawling" ? "bezig…" : "nog niet"}</div>
     <div class="c-set c-mute" title="${esc(where)}">${settings}</div>
     ${form ? "<div></div>" : `<div class="acts admin">
-      <button class="sec" data-act="crawl" ${running ? "disabled" : ""}>${s.last_crawl || s.doc_count ? "Opnieuw indexeren" : "Indexeren"}</button>
+      ${s.alias_of ? "" : `<button class="sec" data-act="crawl" ${running ? "disabled" : ""}>${s.last_crawl || s.doc_count ? "Opnieuw indexeren" : "Indexeren"}</button>`}
       <button class="sec" data-act="edit">Bewerken</button>
       <button class="sec danger" data-act="remove">Verwijderen</button>
     </div>`}

@@ -143,6 +143,7 @@ class Crawler:
         self.event_body: dict[str, int] = {}
         self.near = NearDuplicates()
         self.suggested: dict[str, dict] = {}  # other websites linked from this one: host -> {url, n}
+        self.redirects: dict[str, str] = {}  # host -> the skipped host its pages redirect to
         for url, e in self.state.pages.items():  # pages indexed in earlier runs count as "seen" text
             if e.get("sim") is not None and e.get("docs"):
                 self.near.add(e["sim"], e["docs"][0])
@@ -280,7 +281,7 @@ class Crawler:
     # ---- processing ---------------------------------------------------
     async def _process(self, url: str, depth: int, host: str) -> None:
         site = self.sites[host]
-        if site.fetched >= site.max_pages:
+        if site.fetched >= site.max_pages or host in self.redirects:  # an alias: one redirect says enough
             return
         entry = self.state.pages.get(url)
         if entry and not self.force and not self.state.due(entry, today=self.today):
@@ -311,8 +312,13 @@ class Crawler:
             if entry:
                 entry.update(fetched=now, status=res.status)
             return
-        self.stats.fetched += 1
         final_url = normalize_url(res.url) or url
+        if host_of(final_url) != host and self._skipped_host(host_of(final_url)):
+            # redirected to a website crawled by its own entry (bezoekvught.nl → visitvught.nl):
+            # this one is an alias of it, and is not crawled as well
+            self.redirects[host] = host_of(final_url)
+            return
+        self.stats.fetched += 1
         if host_of(final_url) != host and host_of(final_url) not in self.sites:
             self.sites[host_of(final_url)] = site  # redirect alias, e.g. vught.nl → www.vught.nl
         page = extract(res.body, final_url, self.today,
