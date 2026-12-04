@@ -176,7 +176,7 @@ curl 'localhost:8004/search?kind=event&upcoming=true&sort=soonest'  # Vught only
 
 Put the federation under one domain, with names following the tree: `geofed.nl` → `noord-brabant.geofed.nl` → `vught.noord-brabant.geofed.nl`. You keep the DNS. To hand a name to an operator you trust, you add one record. They run the node on their own server with HTTPS and their own admin password. Step by step: [docs/DEPLOY.md](docs/DEPLOY.md).
 
-Each node type has a ready-made repository with Docker Compose and automatic HTTPS: [geofed/crawl-node](https://github.com/geofed/crawl-node) for crawl nodes (gemeenten, the lowest level) and [geofed/aggregate-node](https://github.com/geofed/aggregate-node) for aggregate nodes (provinces, the country; they can hang under each other). A new node needs no region file. Its operator logs in, sets the outline and contact details, and names its parent. The parent's operator then adds it, or under a domain it joins by itself.
+Each node type has a ready-made repository with Docker Compose and automatic HTTPS: [geofed-nl/crawl-node](https://github.com/geofed-nl/crawl-node) for crawl nodes (gemeenten, the lowest level) and [geofed-nl/aggregate-node](https://github.com/geofed-nl/aggregate-node) for aggregate nodes (provinces, the country; they can hang under each other). A new node needs no region file. Its operator logs in, sets the outline and contact details, and names its parent. The parent's operator then adds it, or under a domain it joins by itself.
 
 ## Configuration
 

@@ -52,15 +52,15 @@ There is a ready-made repository for each node type. The operator picks the one 
 
 | Repository | Node type | Under it |
 |---|---|---|
-| [geofed/crawl-node](https://github.com/geofed/crawl-node) | crawl node: indexes the websites of one area (a gemeente) | nothing: the lowest level |
-| [geofed/aggregate-node](https://github.com/geofed/aggregate-node) | aggregate node: no index, asks the nodes below it (a province, the country) | crawl nodes and other aggregate nodes |
+| [geofed-nl/crawl-node](https://github.com/geofed-nl/crawl-node) | crawl node: indexes the websites of one area (a gemeente) | nothing: the lowest level |
+| [geofed-nl/aggregate-node](https://github.com/geofed-nl/aggregate-node) | aggregate node: no index, asks the nodes below it (a province, the country) | crawl nodes and other aggregate nodes |
 
-Both run the same image, `ghcr.io/geofed/geofed`, behind Caddy, which requests the Let's Encrypt certificate and renews it automatically.
+Both run the same image, `ghcr.io/geofed-nl/geofed`, behind Caddy, which requests the Let's Encrypt certificate and renews it automatically.
 
 The operator needs a server with Docker and ports 80 and 443 open to the internet. No region file is needed: the node starts empty.
 
 ```bash
-git clone https://github.com/geofed/crawl-node.git && cd crawl-node
+git clone https://github.com/geofed-nl/crawl-node.git && cd crawl-node
 cp .env.example .env
 ```
 
@@ -127,7 +127,7 @@ GEOFED_NODE_PASSWORD='…' python -m geofed.crawler crawl crawl/vught.json --nod
 ## Checklist for a new gemeente
 
 1. You: add `vught.noord-brabant.geofed.nl` (CNAME or A) and send the operator the name and domain.
-2. Operator: copy [geofed/crawl-node](https://github.com/geofed/crawl-node), fill in `.env`, and run `docker compose up -d`.
+2. Operator: copy [geofed-nl/crawl-node](https://github.com/geofed-nl/crawl-node), fill in `.env`, and run `docker compose up -d`.
 3. Operator: log in, set the outline, the name and the contact details.
 4. The node joins `noord-brabant` by itself. Check it on the status page of `https://noord-brabant.geofed.nl`.
 5. Operator: add websites under **Index**.
