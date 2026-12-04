@@ -23,7 +23,7 @@ from .dates import to_date
 HOUR = 3600.0
 # Bump when extraction changes what a page becomes (content, kind, events, dates): pages
 # processed by an older version are fetched and processed again, not answered with a 304.
-EXTRACTOR_VERSION = 6  # 6: event venues located by their street address
+EXTRACTOR_VERSION = 7  # 7: event dates from eventSchedule, event ids by their page
 DEFAULT_REVISIT_HOURS = {
     "hub": 0,          # overview pages and homepages: this is where new content appears
     "feed": 0,
