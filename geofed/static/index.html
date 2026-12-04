@@ -104,10 +104,10 @@
 
   /* ---- sites view ---- */
   .sites h2 { font-size:18px; font-weight:600; margin:0 0 4px } .sites .lead { color:var(--mute); margin:0 0 16px; font-size:13px }
-  input[type=text], input[type=number], input[type=email], input[type=url], input[type=tel], select {
+  input[type=text], input[type=number], input[type=email], input[type=url], input[type=tel], input[type=password], select {
          flex:1; min-width:0; box-sizing:border-box; padding:8px 10px; border-radius:6px; border:1px solid var(--line);
          background:var(--panel); color:var(--ink); font:inherit; outline:none }
-  input[type=text]:focus, input[type=number]:focus, input[type=email]:focus, input[type=url]:focus, input[type=tel]:focus, select:focus {
+  input[type=text]:focus, input[type=number]:focus, input[type=email]:focus, input[type=url]:focus, input[type=tel]:focus, input[type=password]:focus, select:focus {
          border-color:var(--accent) }
   input::placeholder { color:var(--mute); opacity:1 }
   #s-form { display:grid; gap:8px; max-width:520px } #s-form .row { display:flex; gap:6px }
@@ -130,7 +130,7 @@
   .fed-state { margin:6px 0 } .fed-state b { color:var(--ink) }
   .req { display:flex; gap:10px; align-items:center; padding:8px 0; border-top:1px solid var(--line) } .req .sbody { flex:1 } body:not(.locked) .lock-note { display:none }
   #login-modal { border:1px solid var(--line); border-radius:10px; background:var(--bg); color:inherit; padding:22px; width:min(380px, 92vw) }
-  #login-modal::backdrop { background:rgba(0,0,0,.55) } #login-modal h3 { margin:0 0 6px } #login-modal input { width:100%; margin:10px 0 }
+  #login-modal::backdrop { background:rgba(0,0,0,.55) } #login-modal h3 { margin:0 0 6px } #login-modal input { width:100%; margin:12px 0 8px; display:block }
   .s-side { position:sticky; top:14px } #s-form h3 { font-size:15px; margin:0 0 2px }
   @media (max-width: 1000px) { .s-layout { grid-template-columns:minmax(0, 1fr) } .s-side { position:static } }
   .s-main { container-type:inline-size; min-width:0 }
@@ -192,6 +192,11 @@
   .sdot.ok { background:var(--accent); box-shadow:0 0 0 3px rgba(95,211,166,.15) }
   .sdot.bad { background:#ff6b6b; box-shadow:0 0 0 3px rgba(255,107,107,.15) }
   .sdot.off { background:transparent; border:2px solid var(--mute) }
+  .tpick { display:flex; flex-wrap:wrap; gap:6px }
+  .tchip { display:inline-flex; align-items:center; gap:5px; padding:4px 10px; border:1px solid var(--line); border-radius:999px; font-size:12.5px; cursor:pointer; user-select:none }
+  .tchip input { margin:0; accent-color:var(--accent) } .tchip:has(input:checked) { border-color:var(--accent); background:rgba(95,211,166,.1) }
+  .stype { display:inline-block; font-size:10.5px; padding:0 6px; border-radius:999px; border:1px solid var(--line); color:var(--mute); margin-right:4px; white-space:nowrap; line-height:16px }
+  .crumb .stype { margin-left:6px }
   .kind { font-size:11px; color:var(--mute); margin-left:6px; font-weight:400 }
   .state.up { border-color:#2f6b55; color:var(--accent) } .state.down, .state.loop { border-color:#8a3b3b; color:var(--bad) }
   .state.unknown { color:var(--mute) }
@@ -350,6 +355,9 @@
         <h3>Website toevoegen</h3>
         <input type="text" id="s-url" placeholder="website, bijv. vught.nu" autocomplete="off" required>
         <input type="text" id="s-name" placeholder="naam (optioneel)" autocomplete="off">
+        <div class="lbl">Soort website</div>
+        <div class="tpick" id="s-types"></div>
+        <div class="hint">Bepaalt hoeveel pagina’s er worden gelezen, welke links eerst (nieuws, agenda) en hoe vaak de website vanzelf opnieuw wordt geïndexeerd. Meerdere kan.</div>
         <div class="lbl">Locatie</div>
         <div class="pin"><b id="s-pin">de hele gemeente</b> <button type="button" class="sec" id="s-pick">Locatie kiezen…</button>
           <button type="button" class="sec" id="s-pin-clear" hidden>Geen vaste plek</button></div>
@@ -369,7 +377,7 @@
           <h3 id="s-count"></h3>
           <button class="sec admin" id="s-all">Alles indexeren</button>
           <span class="f" id="s-busy"></span>
-          <input type="search" id="s-filter" placeholder="filter op naam of adres" autocomplete="off">
+          <input type="search" id="s-filter" placeholder="filter op naam, adres of soort" autocomplete="off">
         </div>
         <div id="s-list"></div>
       </div>
@@ -822,7 +830,7 @@ async function search(ev, frame = !!ev) {
       ${ev ? dateTile(h) : ""}
       ${c ? `<a class="crumb" href="${esc(h.url)}" target="_blank" rel="noopener" tabindex="-1">
                <span class="fav">${esc(c.host[0]?.toUpperCase() || "?")}</span>
-               <span style="min-width:0"><span class="site">${esc(c.host)}</span><span class="path">${esc(c.path)}</span></span></a>` : ""}
+               <span style="min-width:0"><span class="site">${esc(c.host)}${typeBadges(h.site_types)}</span><span class="path">${esc(c.path)}</span></span></a>` : ""}
       <h3>${title}</h3>
       ${ev ? `<div class="evmeta">${eventLine(h)}</div>` : ""}
       ${when}<div class="snip">${snippet(h.body, terms)}</div>
@@ -1186,6 +1194,22 @@ let editing = null;  // id of the entry whose edit form is open
 const sitePlace = s => s.pinned ? `speld op ${s.lat.toFixed(4)}, ${s.lon.toFixed(4)}`
   : s.address && s.lat != null ? `adres van de website: ${s.address}`
   : s.lat != null ? `adres van de website (${s.lat.toFixed(4)}, ${s.lon.toFixed(4)})` : "de hele gemeente";
+// website types (sitetypes.py): they steer the crawl and are shown with every result
+const SITE_TYPES = {
+  overheid: ["Overheid", "gemeente, provincie, waterschap: veel pagina’s, elke week"],
+  bedrijf: ["Bedrijf", "winkel of bedrijf: een paar pagina’s, elke maand"],
+  vereniging: ["Vereniging", "club of stichting: nieuws en agenda eerst, elke week"],
+  nieuws: ["Nieuws", "nieuwssite: artikelen eerst, elke dag"],
+  evenementen: ["Evenementen", "agenda: evenementen eerst, elke dag"],
+  persoonlijk: ["Persoonlijk", "persoonlijke site of blog: een paar pagina’s, elke maand"],
+};
+const typeChips = (name, chosen = []) => Object.entries(SITE_TYPES).map(([k, [label, help]]) =>
+  `<label class="tchip" title="${esc(help)}"><input type="checkbox" name="${name}" value="${k}" ${chosen.includes(k) ? "checked" : ""}>${label}</label>`).join("");
+const typeBadges = types => (types || []).map(t => `<span class="stype" title="${esc(SITE_TYPES[t]?.[1] || "")}">${esc(SITE_TYPES[t]?.[0] || t)}</span>`).join("");
+const checkedTypes = root => [...root.querySelectorAll('input[name="type"]:checked')].map(i => i.value);
+const everyNl = h => !h ? null : h <= 24 ? "elke dag" : h <= 24 * 7 ? "elke week" : "elke maand";
+$("s-types").innerHTML = typeChips("type");
+
 function siteRow(s) {
   const place = sitePlace(s);
   const host = s.url.replace(/^https?:\/\//, "").replace(/\/$/, "");
@@ -1196,8 +1220,9 @@ function siteRow(s) {
       <div class="sedit-grid">
         <fieldset><legend>Algemeen</legend>
           <label class="fld">Naam<input type="text" name="name" placeholder="${esc(host)}" value="${esc(s.name || "")}"></label>
+          <div class="fld">Soort website<div class="tpick">${typeChips("type", s.types)}</div></div>
           <div class="row">
-            <label class="fld">Max. pagina’s<input type="number" name="max_pages" min="1" max="5000" placeholder="50" value="${s.max_pages || ""}"></label>
+            <label class="fld">Max. pagina’s<input type="number" name="max_pages" min="1" max="5000" placeholder="${s.profile?.max_pages || 50} (uit het type)" value="${s.max_pages || ""}"></label>
             <label class="fld">Alleen pad<input type="text" name="scope" placeholder="bijv. /nieuws" value="${esc(s.scope || "")}"></label>
           </div>
           <label class="chk"><input type="checkbox" name="local" ${s.local === false ? "" : "checked"}> Alleen pagina’s voor deze gemeente indexeren</label>
@@ -1216,13 +1241,15 @@ function siteRow(s) {
   const settings = [
     s.local === false ? "volgt externe links" : "alleen deze website" + (s.pinned ? " · speld" : s.lat != null ? " · adres" : " · hele gemeente"),
     s.scope ? `alleen ${esc(s.scope)}` : null,
-    s.max_pages ? `max. ${s.max_pages}` : null,
+    `max. ${s.max_pages || s.profile?.max_pages || 50}`,
+    everyNl(s.profile?.every_h) ? `${everyNl(s.profile.every_h)} opnieuw` : null,
   ].filter(Boolean).join(" · ");
   const where = s.local === false ? "volgt ook links naar andere websites; overal alleen pagina’s over de gemeente"
     : place;
   return `<div class="srow site" data-id="${esc(s.id)}">
     <div class="c-name"><div class="t" title="${esc(s.name || host)}">${esc(s.name || host)}</div>
-      <div class="u"><a href="${esc(s.url)}" target="_blank" rel="noopener" title="${esc(s.url)}">${esc(host)}</a></div></div>
+      <div class="u"><a href="${esc(s.url)}" target="_blank" rel="noopener" title="${esc(s.url)}">${esc(host)}</a></div>
+      ${s.types?.length ? `<div>${typeBadges(s.types)}</div>` : ""}</div>
     <div><span class="state ${esc(s.state)}">${esc(STATE_NL[s.state] || s.state)}</span></div>
     <div class="c-num" title="pagina’s geïndexeerd">${pages}</div>
     <div class="c-when c-mute">${when && s.state !== "crawling" ? when : s.state === "crawling" ? "bezig…" : "nog niet"}</div>
@@ -1263,7 +1290,7 @@ function renderSites(sites, excluded = [], force = false) {
   const busy = sites.filter(s => s.state === "crawling" || s.state === "queued").length;
   $("s-head").hidden = false;
   const q = $("s-filter").value.trim().toLowerCase();
-  const shown = q ? sites.filter(s => `${s.name} ${s.url}`.toLowerCase().includes(q)) : sites;
+  const shown = q ? sites.filter(s => `${s.name} ${s.url} ${(s.types || []).map(t => SITE_TYPES[t]?.[0] || t).join(" ")}`.toLowerCase().includes(q)) : sites;
   const pages = Math.max(1, Math.ceil(shown.length / sitePageSize));
   sitePage = Math.min(Math.max(0, sitePage), pages - 1);
   const from = sitePage * sitePageSize, slice = shown.slice(from, from + sitePageSize);
@@ -1327,7 +1354,7 @@ function renderSites(sites, excluded = [], force = false) {
     if (f) f.onsubmit = async ev => {
       ev.preventDefault();
       const body = { name: f.name.value.trim(), max_pages: f.max_pages.value ? +f.max_pages.value : null,
-                     scope: f.scope.value.trim() || null, local: f.local.checked };
+                     scope: f.scope.value.trim() || null, local: f.local.checked, types: checkedTypes(f) };
       if (picked !== undefined) Object.assign(body, picked || { lat: null, lon: null });  // only a changed location is sent
       const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/${encodeURIComponent(s.id)}`, {
         method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -1375,7 +1402,7 @@ $("s-form").addEventListener("submit", async ev => {
   ev.preventDefault();
   const body = { url: $("s-url").value.trim(), name: $("s-name").value.trim(),
                  max_pages: $("s-max").value ? +$("s-max").value : null, scope: $("s-scope").value.trim() || null,
-                 local: $("s-local").checked, crawl: true };
+                 local: $("s-local").checked, types: checkedTypes($("s-types")), crawl: true };
   if (pin) Object.assign(body, pin);
   $("s-add").disabled = true;
   try {
@@ -1386,6 +1413,7 @@ $("s-form").addEventListener("submit", async ev => {
     msg(`${r.url} toegevoegd aan ${regionName(peers[region]) || region} — wordt nu gecrawld.`, "ok");
     ["s-url", "s-name", "s-max", "s-scope"].forEach(id => $(id).value = "");
     $("s-local").checked = true;
+    $("s-types").innerHTML = typeChips("type");
     setPin(null);
     loadSites();
   } catch (e) { msg("node niet bereikbaar", "err"); }

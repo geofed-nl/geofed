@@ -180,8 +180,12 @@ class Crawler:
             return
         self.seen.add(url)
         self._n += 1
-        # feed items first, then local sites, then breadth-first
+        # feed items first, then local sites, then breadth-first; links to what the site's
+        # types care about (its news, its agenda) a step ahead of the rest
         prio = priority if priority is not None else depth + (0 if site.local else 2)
+        focus = self.c.get("focus")
+        if priority is None and focus is not None and focus.search(url):
+            prio -= 1
         self.queue.put_nowait((prio, self._n, url, depth, site.host))
 
     # ---- politeness ---------------------------------------------------

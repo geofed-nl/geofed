@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Callable
 import httpx
 from pydantic import BaseModel, Field
 
+from .sitetypes import TYPES, TypeError_, clean, profile
 from .crawler.crawl import Crawler
 from .crawler.state import CrawlState
 from .crawler.discover import SiteSeed
@@ -65,6 +66,7 @@ class SiteIn(BaseModel):
     max_pages: int | None = Field(None, ge=1, le=5000)
     scope: str | None = None   # only crawl paths under this prefix, e.g. /nieuws
     local: bool = True         # False: a regional site, keep only pages about this gemeente
+    types: list[str] = []      # overheid, bedrijf, vereniging, nieuws, evenementen, persoonlijk (sitetypes.py)
     crawl: bool = True         # start crawling right away
 
 
@@ -72,6 +74,7 @@ class SiteEdit(BaseModel):
     """Change an entry; fields left out stay as they are. lat/lon null: back to the centre."""
     name: str | None = None
     local: bool | None = None
+    types: list[str] | None = None
     max_pages: int | None = Field(None, ge=1, le=5000)
     scope: str | None = None
     lat: float | None = Field(None, ge=-90, le=90)
@@ -183,6 +186,12 @@ class SiteManager:
     def public(self, s: dict) -> dict:
         out = {k: v for k, v in s.items() if k not in ("doc_ids", "crawl_state")}
         out["doc_count"] = len(s.get("doc_ids", []))
+        out["types"] = s.get("types") or []
+        p = profile(out["types"], self.crawl_cfg)
+        out["profile"] = {"max_pages": s.get("max_pages") or p["max_pages"], "max_depth": p["max_depth"],
+                          "every_h": p["every_h"]}
+        out["next_crawl"] = (s["last_crawl"] + p["every_h"] * 3600
+                             if p["every_h"] and s.get("last_crawl") else None)
         if s["id"] in self.running:
             out["stats"] = dict(self.running[s["id"]].stats.__dict__)
         return out
@@ -206,12 +215,12 @@ class SiteManager:
 
     def _new_site(self, url: str, name: str = "", local: bool = True,
                   lat: float | None = None, lon: float | None = None, scope: str | None = None,
-                  max_pages: int | None = None, state: str = "new") -> dict:
+                  max_pages: int | None = None, state: str = "new", types: list[str] | None = None) -> dict:
         # no position unless one is known: then the site is about the whole gemeente
         pinned = lat is not None and lon is not None
         s = {"id": uuid.uuid4().hex[:10], "url": url, "host": host_of(url), "name": name,
              "local": local, "lat": round(lat, 6) if pinned else None, "lon": round(lon, 6) if pinned else None,
-             "pinned": pinned, "max_pages": max_pages, "scope": scope, "added": time.time(),
+             "pinned": pinned, "max_pages": max_pages, "scope": scope, "types": types or [], "added": time.time(),
              "state": state, "last_crawl": None, "last_stats": None, "error": None, "doc_ids": []}
         self.sites[s["id"]] = s
         return s
@@ -257,7 +266,8 @@ class SiteManager:
                 if not url or self.is_excluded(url) or any(x["url"] == url for x in self.sites.values()):
                     continue
                 self._new_site(url, seed.get("name") or seed.get("note") or "", bool(seed.get("local", False)),
-                               seed.get("lat"), seed.get("lon"), seed.get("scope"), seed.get("max_pages"))
+                               seed.get("lat"), seed.get("lon"), seed.get("scope"), seed.get("max_pages"),
+                               types=_types(seed.get("types")))
             self.config_imported = True
         orphans = [d.data for i, d in self.node.index.docs.items()
                    if d.owner == self.node.id and i not in self.doc_site]
@@ -336,8 +346,9 @@ class SiteManager:
         self._check_pin(body.lat, body.lon)
         # adding a site overrides an earlier removal of it
         self.excluded = [e for e in self.excluded if e["host"] != host_of(url)]
+        types = self._types(body.types)
         s = self._new_site(url, body.name.strip(), body.local, body.lat, body.lon,
-                           _scope(body.scope), body.max_pages)
+                           _scope(body.scope), body.max_pages, types=types)
         self._save()
         if body.crawl and self.node.ready:  # not set up yet: the list waits for the region
             self.start(s["id"])
@@ -367,6 +378,8 @@ class SiteManager:
             s["local"] = body.local
         if "max_pages" in given:
             s["max_pages"] = body.max_pages
+        if "types" in given and body.types is not None:
+            s["types"] = self._types(body.types)  # how it is crawled: from its next crawl on
         if "scope" in given:
             s["scope"] = _scope(body.scope)
         if given & {"lat", "lon"}:
@@ -404,7 +417,7 @@ class SiteManager:
         # (its settings are kept, so "Weer toestaan" can put it back as it was)
         self.excluded.append({"url": s["url"], "host": s["host"], "scope": s.get("scope"),
                               "name": s.get("name", ""), "local": s.get("local", True),
-                              "max_pages": s.get("max_pages"),
+                              "max_pages": s.get("max_pages"), "types": s.get("types") or [],
                               "pin": [s["lat"], s["lon"]] if s.get("pinned") else None, "at": time.time()})
         del self.sites[site_id]
         self._save()
@@ -421,7 +434,7 @@ class SiteManager:
         if s is None:
             pin = e.get("pin") or [None, None]
             s = self._new_site(url, e.get("name", ""), e.get("local", True), pin[0], pin[1],
-                               e.get("scope"), e.get("max_pages"))
+                               e.get("scope"), e.get("max_pages"), types=_types(e.get("types")))
         self._save()
         return {"included": url, "site": self.public(s)}
 
@@ -434,6 +447,40 @@ class SiteManager:
             raise KeyError(url)
         self._save()
         return {"forgotten": url}
+
+    @staticmethod
+    def _types(types) -> list[str]:
+        try:
+            return clean(types)
+        except TypeError_ as exc:
+            raise SiteError(str(exc))
+
+    def types_of_doc(self, doc_id: str) -> list[str]:
+        """The types of the website a document comes from (shown with search results)."""
+        s = self.sites.get(self.doc_site.get(doc_id))
+        return (s.get("types") or []) if s else []
+
+    # ---- the schedule: a site with types is crawled again when its profile says so
+    def due(self, now: float | None = None) -> list[str]:
+        now = now or time.time()
+        out = []
+        for sid, s in self.sites.items():
+            every = profile(s.get("types") or [], self.crawl_cfg)["every_h"]
+            busy = sid in self.tasks and not self.tasks[sid].done()
+            if every and s.get("last_crawl") and not busy and now - s["last_crawl"] >= every * 3600:
+                out.append(sid)
+        return out
+
+    async def schedule_loop(self, every_s: float = 300) -> None:
+        """Start the crawls that are due (unchanged pages are skipped cheaply), every few minutes."""
+        while True:
+            await asyncio.sleep(every_s)
+            try:
+                if self.node.is_leaf and self.node.ready:
+                    for sid in self.due():
+                        self.start(sid, force=False)
+            except Exception:
+                log.exception("scheduled crawls failed")
 
     # ---- crawling -----------------------------------------------------
     def _ready(self) -> None:
@@ -481,8 +528,13 @@ class SiteManager:
                 cfg["crawl"]["user_agent"] = self.node.settings.user_agent()  # as the node's owner set it
             # local: pages default to the site's location; regional: only pages about the gemeente
             # (a site with no known position has none: the crawler may find its address on the home page)
+            # its types decide how deep, how many pages, which links first and how often pages are revisited
+            prof = profile(s.get("types") or [], self.crawl_cfg)
+            cfg["crawl"]["max_depth"] = prof["max_depth"]
+            cfg["crawl"]["focus"] = prof["focus"]
             seed = SiteSeed(s["url"], s["name"], s["lat"] if local else None, s["lon"] if local else None,
-                            source="list", local=local, scope=s["scope"], max_pages=s["max_pages"])
+                            source="list", local=local, scope=s["scope"],
+                            max_pages=s["max_pages"] or prof["max_pages"])
             venues = venue_gazetteer(self.node.cfg.region, self.node.id)
             gaz = venues or name_gazetteer(self.node)
             placer = PinnedPlacer((s["lat"], s["lon"]) if s.get("pinned") else None, self._owns) if local else gaz
@@ -494,7 +546,7 @@ class SiteManager:
                         self._attach(s, d["id"])
 
             # what this site's earlier crawls found, so this one only does new work
-            state = CrawlState(data=s.get("crawl_state") or {})
+            state = CrawlState(data=s.get("crawl_state") or {}, revisit_hours=prof["revisit"])
             # crawled before state was kept: old documents this crawl does not produce again go
             legacy = set(s.get("doc_ids", [])) if not state.pages else set()
             client = self.client_factory() if self.client_factory else None
@@ -542,6 +594,13 @@ class SiteManager:
                 if s["id"] in self.sites:
                     self._save()
                 await crawler.client.aclose()
+
+
+def _types(types) -> list[str]:
+    try:
+        return clean(types)
+    except TypeError_:
+        return [t for t in (types or []) if t in TYPES]
 
 
 def _scope(scope: str | None) -> str | None:

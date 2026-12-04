@@ -433,6 +433,7 @@ class Node:
                 area_in=self._area_meets(q))
             for h in hits:
                 h["served_by"] = self.id
+                h["site_types"] = self.sites.types_of_doc(h.get("id", ""))  # overheid, nieuws, …
                 if not h.get("location"):
                     h["area"] = self.id  # about the whole gemeente
             return {"hits": hits, "nodes": {self.id: {
@@ -498,8 +499,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         node.http = httpx.AsyncClient()
         task = asyncio.create_task(node.gossip_loop())
+        schedule = asyncio.create_task(node.sites.schedule_loop())  # sites crawled again as their types say
         yield
         task.cancel()
+        schedule.cancel()
         for t in node.sites.tasks.values():
             t.cancel()
         await node.http.aclose()

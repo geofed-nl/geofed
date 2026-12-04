@@ -152,7 +152,7 @@ The boundary, OSM and Wikidata data are © OpenStreetMap contributors (ODbL) and
 | `GET /federation/status` | this node and, on an aggregator, every region below it, checked live: `up`, `down` (with the error), `unknown` (never seen, no address) |
 | `GET /children` | an aggregator's child regions; `POST` `{id, name?, url?}` adds or changes one, `DELETE /children/{id}` removes it (the child node and its data stay) |
 | `GET /federation/route?lat=&lon=` | which gemeente stores documents at a point (`null` if none) |
-| `GET /regions/{region}/sites` | the node's crawl list and the `excluded` sites. Only the node's own list (`{region}` must be the node itself; other regions get `403` with the right node's address). `POST` `{url, name?, lat?, lon?, max_pages?, scope?, local?, crawl?}` adds an entry, `PATCH …/{id}` `{name?, lat?, lon?, max_pages?, scope?, local?}` edits one, `POST …/{id}/crawl` crawls one, `POST …/sites/crawl` crawls them all, `DELETE …/{id}` removes one and its pages, `POST …/sites/include {url}` lifts an exclusion. Aggregators have no list |
+| `GET /regions/{region}/sites` | the node's crawl list and the `excluded` sites. Only the node's own list (`{region}` must be the node itself; other regions get `403` with the right node's address). `POST` `{url, name?, types?, lat?, lon?, max_pages?, scope?, local?, crawl?}` adds an entry, `PATCH …/{id}` `{name?, types?, lat?, lon?, max_pages?, scope?, local?}` edits one, `POST …/{id}/crawl` crawls one, `POST …/sites/crawl` crawls them all, `DELETE …/{id}` removes one and its pages, `POST …/sites/include {url}` lifts an exclusion. Aggregators have no list |
 | `GET /settings` / `PUT /settings` | the owner's contact details `{name, organisation, email, phone, website}` and the crawler's `user_agent` (empty: generated); `GET` also returns the `effective_user_agent` and where it comes from |
 | `GET /region` / `PUT /region` / `DELETE /region` | this node's own region: `{name, geojson, custom, vertices, polygons}`. `PUT {name?, geojson?}` renames and/or replaces the outline, checked first (polygons only, valid coordinates, at most 100 000 corners); `DELETE` returns to `GEOFED_REGION` |
 | `GET /contact` | public page: who runs this node, the User-Agent it crawls with, and how to block it |
@@ -171,6 +171,26 @@ curl 'localhost:8001/search?q=kerst'                            # Nederland: ask
 curl 'localhost:8001/search?q=kerst&bbox=5.2,51.6,5.35,51.69'   # only the gemeenten touching the box
 curl 'localhost:8004/search?kind=event&upcoming=true&sort=soonest'  # Vught only
 ```
+
+## Website types
+
+Each website in the crawl list can have one or more types. They decide how it is crawled, and they are shown with every search result from that site (`site_types` in `/search`).
+
+| Type | Pages | Link depth | Visited first | Crawled again |
+|---|---|---|---|---|
+| `overheid` | 500 | 4 | news, agenda | every week |
+| `bedrijf` | 30 | 2 | – | every month |
+| `vereniging` | 100 | 3 | news, agenda | every week |
+| `nieuws` | 300 | 3 | news (fresh articles revisited after 3 h) | every day |
+| `evenementen` | 200 | 3 | agenda (upcoming events revisited after 12 h) | every day |
+| `persoonlijk` | 20 | 2 | – | every month |
+
+- **Several types:** the site gets the most generous value of each setting and the links of every type first.
+- **No type:** the node's defaults apply (50 pages, depth 3), and the site is only crawled when someone starts it.
+- **Page limit:** a `max_pages` set on the site wins over its type.
+- **Re-crawling:** scheduled crawls are incremental: unchanged pages cost one cheap request, or none until their revisit time.
+
+The profiles are in [geofed/sitetypes.py](geofed/sitetypes.py).
 
 ## Running it for real
 
