@@ -1,67 +1,77 @@
-# geofed on one server behind Nginx Proxy Manager: Nederland → Noord-Brabant → Vught.
+# geofed on Docker Swarm (Portainer) behind Nginx Proxy Manager: Nederland → Noord-Brabant → Vught.
 #
 # In Portainer: Stacks → Add stack → Web editor, paste this file, and set these
 # environment variables below the editor:
-#   NPM_NETWORK              the Docker network Nginx Proxy Manager is on (Networks in Portainer)
+#   NPM_NETWORK              the overlay network Nginx Proxy Manager is on (Networks in Portainer)
 #   NEDERLAND_PASSWORD       admin passwords, at least 10 characters each
 #   NOORD_BRABANT_PASSWORD
 #   VUGHT_PASSWORD
 #
 # Then add a proxy host in Nginx Proxy Manager for each name, forwarding to the
-# container name on port 8000, with a Let's Encrypt certificate and Force SSL:
+# alias on port 8000, with a Let's Encrypt certificate and Force SSL:
 #   geofed.nl                      → geofed-nederland:8000
 #   noord-brabant.geofed.nl        → geofed-noord-brabant:8000
 #   vught.noord-brabant.geofed.nl  → geofed-vught:8000
 #
 # The nodes find each other through their names (GEOFED_DOMAIN): Vught joins
 # Noord-Brabant and Noord-Brabant joins Nederland by themselves.
+#
+# Each node keeps its data in a local volume, so it must always run on the same
+# server: the services are pinned to a manager node. With several managers, use
+# node.hostname == <server> instead.
+version: "3.8"
+
 x-node: &node
   image: ghcr.io/geofed-nl/geofed:latest
-  restart: unless-stopped
-  networks: [proxy]
+  deploy:
+    replicas: 1                       # one node = one process: its index lives in memory
+    restart_policy: { condition: any, delay: 5s }
+    placement: { constraints: ["node.role == manager"] }
+    update_config: { order: stop-first }   # never two copies writing the same data
 
 services:
   nederland:
     <<: *node
-    container_name: geofed-nederland
     environment:
       GEOFED_DOMAIN: geofed.nl
       GEOFED_URL: https://geofed.nl
       GEOFED_NODE_ID: nederland            # the root: its id can't follow from the name
       GEOFED_ROLE: aggregator
       GEOFED_REGION: regions/nederland.geojson
-      GEOFED_ADMIN_PASSWORD: ${NEDERLAND_PASSWORD:?}
+      GEOFED_ADMIN_PASSWORD: ${NEDERLAND_PASSWORD}
     volumes: [nederland-data:/data]
+    networks: { proxy: { aliases: [geofed-nederland] } }
 
   noord-brabant:
     <<: *node
-    container_name: geofed-noord-brabant
     environment:
       GEOFED_DOMAIN: geofed.nl
       GEOFED_URL: https://noord-brabant.geofed.nl
       GEOFED_ROLE: aggregator
       GEOFED_REGION: regions/noord-brabant.geojson
-      GEOFED_ADMIN_PASSWORD: ${NOORD_BRABANT_PASSWORD:?}
+      GEOFED_ADMIN_PASSWORD: ${NOORD_BRABANT_PASSWORD}
     volumes: [noord-brabant-data:/data]
+    networks: { proxy: { aliases: [geofed-noord-brabant] } }
 
   vught:
     <<: *node
-    container_name: geofed-vught
     environment:
       GEOFED_DOMAIN: geofed.nl
       GEOFED_URL: https://vught.noord-brabant.geofed.nl
       GEOFED_ROLE: gemeente
       GEOFED_REGION: regions/vught.geojson   # the PDOK outline in the copied data wins over this
-      GEOFED_ADMIN_PASSWORD: ${VUGHT_PASSWORD:?}
+      GEOFED_ADMIN_PASSWORD: ${VUGHT_PASSWORD}
     volumes: [vught-data:/data]
+    networks: { proxy: { aliases: [geofed-vught] } }
 
 volumes:
   nederland-data:
   noord-brabant-data:
   vught-data:
-    name: geofed-vught-data   # a fixed name, so the local data can be copied in
+    external: true
+    name: geofed-vught-data   # created beforehand, with the local data copied in
 
 networks:
   proxy:
     external: true
-    name: ${NPM_NETWORK:?}
+    name: ${NPM_NETWORK}
