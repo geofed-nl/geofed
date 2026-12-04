@@ -157,6 +157,7 @@
   .srow.site .c-name .u a { color:var(--mute); font-size:12px } .srow.site .c-mute { color:var(--mute); font-size:12.5px }
   .srow.site .c-num { font-variant-numeric:tabular-nums } .srow.site .acts { margin:0; justify-content:flex-end }
   .srow.site .full { grid-column:1 / -1 } .srow.site .full.err { color:var(--bad); font-size:12.5px }
+  .srow.site .full.same { color:#f2d48a; font-size:12.5px } .srow.site .full.same a { color:inherit; text-decoration:underline; cursor:pointer }
   .srow.site .sedit { max-width:920px; margin:8px 0 6px; display:grid; gap:10px }
   .sedit-grid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:14px }
   .sedit fieldset { border:1px solid var(--line); border-radius:8px; padding:10px 12px 12px; margin:0; display:grid; gap:8px; align-content:start; min-width:0 }
@@ -1262,6 +1263,14 @@ function showKind() {
 document.querySelectorAll('input[name="s-kind"]').forEach(r => r.onchange = showKind);
 showKind();
 
+// two entries in the list that are one website (one redirects to the other): said on both
+function sameText(host, o) {
+  const other = `<a data-same="${esc(o.host)}">${esc(o.name)}</a>`;
+  const plain = host.replace(/^www\./, "").split("/")[0];
+  return o.how === "redirects" ? `Zelfde website als ${other}: ${esc(plain)} stuurt door naar ${esc(o.host)}.<span class="admin"> Deze kan uit de lijst.</span>`
+    : o.how === "redirected" ? `Zelfde website als ${other}, dat hierheen doorstuurt.`
+    : `Zelfde website als ${other}.`;
+}
 function siteRow(s) {
   const place = sitePlace(s);
   const host = s.url.replace(/^https?:\/\//, "").replace(/\/$/, "");
@@ -1317,6 +1326,7 @@ function siteRow(s) {
       <button class="sec danger" data-act="remove">Verwijderen</button>
     </div>`}
     ${s.error ? `<div class="full err">${esc(s.error)}</div>` : ""}
+    ${(s.same_as || []).map(o => `<div class="full same">${sameText(host, o)}</div>`).join("")}
     ${form ? `<div class="full">${form}</div>` : ""}
   </div>`;
 }
@@ -1377,6 +1387,9 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     $("s-url").value = b.dataset.suggest; $("s-name").value = "";
     $("s-form").scrollIntoView({ behavior: "smooth", block: "start" }); $("s-name").focus();
     msg("Kies de bron en het soort website, en klik Toevoegen & indexeren.", "");
+  });
+  list.querySelectorAll("[data-same]").forEach(a => a.onclick = () => {  // show the other one
+    $("s-filter").value = a.dataset.same; sitePage = 0; renderSites(lastSites, lastExcluded, true);
   });
   list.querySelectorAll("[data-dismiss]").forEach(b => b.onclick = async () => {
     await fetch(`/regions/${encodeURIComponent(region)}/sites/suggestions/dismiss`, {
