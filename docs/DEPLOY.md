@@ -48,79 +48,56 @@ Tell the operator three things: their node id (`vught`), their full name (`vught
 
 ## 2. Run a node (each operator)
 
-The operator needs:
+There is a ready-made repository for each node type. The operator picks the one that fits:
 
-- a server with Docker;
-- ports 80 and 443 open to the internet;
-- a GeoJSON file with the outline of their region, for example from PDOK (see the README).
+| Repository | Node type | Under it |
+|---|---|---|
+| [geofed/crawl-node](https://github.com/geofed/crawl-node) | crawl node: indexes the websites of one area (a gemeente) | nothing: the lowest level |
+| [geofed/aggregate-node](https://github.com/geofed/aggregate-node) | aggregate node: no index, asks the nodes below it (a province, the country) | crawl nodes and other aggregate nodes |
 
-Put three files in a folder:
+Both run the same image, `ghcr.io/geofed/geofed`, behind Caddy, which requests the Let's Encrypt certificate and renews it automatically.
 
-**`Caddyfile`**. Caddy requests the Let's Encrypt certificate and renews it automatically:
+The operator needs a server with Docker and ports 80 and 443 open to the internet. No region file is needed: the node starts empty.
 
-```
-vught.noord-brabant.geofed.nl {
-    reverse_proxy geofed:8000
-}
-```
-
-**`docker-compose.yml`**:
-
-```yaml
-services:
-  geofed:
-    build: https://github.com/<you>/geofed.git   # or: image: <your registry>/geofed
-    restart: unless-stopped
-    environment:
-      GEOFED_DOMAIN: geofed.nl
-      GEOFED_NODE_ID: vught
-      GEOFED_URL: https://vught.noord-brabant.geofed.nl
-      GEOFED_REGION: /region/vught.geojson
-      GEOFED_SEEDS: https://geofed.nl,https://noord-brabant.geofed.nl
-      # an aggregator lists the regions directly below it instead:
-      # GEOFED_CHILDREN: s-hertogenbosch,vught,boxtel
-    volumes:
-      - data:/data
-      - ./vught.geojson:/region/vught.geojson:ro
-  caddy:
-    image: caddy:2
-    restart: unless-stopped
-    ports: ["80:80", "443:443", "443:443/udp"]
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-volumes: { data: {}, caddy-data: {} }
+```bash
+git clone https://github.com/geofed/crawl-node.git && cd crawl-node
+cp .env.example .env
 ```
 
-**`vught.geojson`**: the region's outline.
+In `.env`, set:
 
-Then start it and set the password:
+```
+GEOFED_HOST=vught.noord-brabant.geofed.nl
+GEOFED_DOMAIN=geofed.nl
+GEOFED_ADMIN_PASSWORD=<at least 10 characters>
+```
+
+Under a domain, the node id (`vught`) and the parent (`noord-brabant.geofed.nl`) follow from `GEOFED_HOST`. Then:
 
 ```bash
 docker compose up -d
-docker compose exec geofed python -m geofed.admin set-password --data /data
 ```
 
-Open `https://vught.noord-brabant.geofed.nl`, click **Inloggen**, and fill in **Instellingen**:
+## 3. Set it up and join (each operator)
 
-- the name;
-- the contact details (they also go into the crawler's User-Agent);
-- the outline, if it needs changing.
+Open `https://vught.noord-brabant.geofed.nl`, click **Inloggen**, and go to **Instellingen**:
+
+1. **Gebied:** upload the outline as GeoJSON (for example from PDOK), or draw it on the map. Until this is done, the node stays out of the federation and refuses documents and crawls. A banner says so.
+2. **Naam** and **Beheerder:** the node's name and who runs it. The contact details also go into the crawler's User-Agent.
+3. **Federatie:** shows the node type and its parent.
+
+Once the outline is saved, the node gossips with its parent and asks to join:
+
+- **Under a domain,** the parent adds it by itself. The DNS record you made is the permission.
+- **Without a domain,** the operator enters the parent's address under **Federatie**. The parent's operator sees the request on its status page under **Aanmeldingen** and clicks **Toevoegen** or **Weigeren**.
+
+Only an aggregate node can be a parent. A crawl node refuses children, and a node can't choose a crawl node as its parent.
+
+A removed or declined node doesn't come back by itself. To include it later, add its id under **Regio toevoegen** on the status page.
 
 Then add websites under **Index**.
 
-Without Docker, it's the same with `uvicorn geofed.server:app --host 127.0.0.1 --port 8000`, the same environment variables, and any reverse proxy that does HTTPS.
-
-### The parent's side
-
-The aggregator above the new node (`noord-brabant`) adds `vught` to its children:
-
-1. Log in on its status page.
-2. Under **Regio toevoegen**, enter the id `vught`. There is no address field: with a domain, the address follows from the id and the form shows it.
-
-Or add the id to `GEOFED_CHILDREN` before the aggregator's first start.
-
-The new node is searched from the root as soon as its name resolves and it answers over HTTPS.
+Without Docker, it's the same with `uvicorn geofed.server:app --host 127.0.0.1 --port 8000`, the same environment variables (`GEOFED_ROLE=gemeente` or `aggregator`), and any reverse proxy that does HTTPS.
 
 ## Passwords
 
@@ -149,11 +126,11 @@ GEOFED_NODE_PASSWORD='…' python -m geofed.crawler crawl crawl/vught.json --nod
 
 ## Checklist for a new gemeente
 
-1. You: add `vught.noord-brabant.geofed.nl` (CNAME or A) and send the operator the id, name and domain.
-2. Operator: create the three files, run `docker compose up -d`, and set the password.
-3. Operator: check that `https://vught.noord-brabant.geofed.nl/federation/peers` works.
-4. Parent: add `vught` as a child.
-5. Operator: fill in the contact details and add websites.
+1. You: add `vught.noord-brabant.geofed.nl` (CNAME or A) and send the operator the name and domain.
+2. Operator: copy [geofed/crawl-node](https://github.com/geofed/crawl-node), fill in `.env`, and run `docker compose up -d`.
+3. Operator: log in, set the outline, the name and the contact details.
+4. The node joins `noord-brabant` by itself. Check it on the status page of `https://noord-brabant.geofed.nl`.
+5. Operator: add websites under **Index**.
 
 ## Limits
 

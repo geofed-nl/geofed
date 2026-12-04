@@ -20,6 +20,7 @@ import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from typing import Literal
@@ -36,6 +37,7 @@ from .federation import Peer, Registry
 from .geocode import ReverseGeocoder
 from .geo import BBox, Region
 from .index import LocalIndex, Stats, tokenize
+from .membership import Membership, MembershipError
 from .settings import NodeSettings, SettingsError, SettingsIn
 from .sites import SiteEdit, SiteError, SiteIn, SiteManager, crawl_settings
 
@@ -88,6 +90,10 @@ class LoginIn(BaseModel):
     password: str = Field(max_length=500)
 
 
+class ParentIn(BaseModel):
+    url: str = Field(max_length=300)
+
+
 class RegionIn(BaseModel):
     name: str | None = Field(None, max_length=200)
     geojson: dict | None = None
@@ -101,8 +107,14 @@ class Gossip(BaseModel):
 class Config:
     def __init__(self) -> None:
         e = os.environ.get
-        self.node_id = e("GEOFED_NODE_ID", "node-" + uuid.uuid4().hex[:6])
         self.url = e("GEOFED_URL", "http://127.0.0.1:8000")
+        self.domain = e("GEOFED_DOMAIN")
+        host = (urlsplit(self.url).hostname or "").lower()
+        base = (self.domain or "").strip(".").lower()
+        # under a domain the id is the first label of the node's name: vught.noord-brabant.geofed.nl → vught
+        derived = host.split(".", 1)[0] if base and host.endswith("." + base) else None
+        self.data_dir = e("GEOFED_DATA_DIR")
+        self.node_id = e("GEOFED_NODE_ID") or derived or self._lasting_id()
         region = e("GEOFED_REGION")
         if region and Path(region).exists():
             self.region = Region(json.loads(Path(region).read_text()))
@@ -111,7 +123,6 @@ class Config:
         else:
             self.region = Region.from_bbox(BBox(-180, -90, 180, 90))
         self.seeds = [s.strip() for s in e("GEOFED_SEEDS", "").split(",") if s.strip()]
-        self.data_dir = e("GEOFED_DATA_DIR")
         # aggregator nodes: the ids of the regions directly below this one
         self.children = [c.strip() for c in e("GEOFED_CHILDREN", "").split(",") if c.strip()]
         # "gemeente" holds an index; "aggregator" holds none and asks its children. Fixed at
@@ -127,8 +138,9 @@ class Config:
         self.timeout = float(e("GEOFED_TIMEOUT", "2.0"))
         self.sites_file = None if self.role == "aggregator" else e("GEOFED_SITES_FILE") or (
             os.path.join(self.data_dir, "sites.json") if self.data_dir else None)
-        # one domain for the whole federation (nested names, see domain.py); makes logins required
-        self.domain = e("GEOFED_DOMAIN")
+        # the aggregator this node asked to join (membership.py)
+        self.parent_file = e("GEOFED_PARENT_FILE") or (
+            os.path.join(self.data_dir, "parent.json") if self.data_dir else None)
         self.admin_file = e("GEOFED_ADMIN_FILE") or (
             os.path.join(self.data_dir, "admin.json") if self.data_dir else None)
         # the owner's contact details and the crawler's User-Agent
@@ -137,6 +149,19 @@ class Config:
         # an outline or name set on the settings page; GEOFED_REGION stays the original
         self.region_override_file = e("GEOFED_REGION_OVERRIDE") or (
             os.path.join(self.data_dir, "region.geojson") if self.data_dir else None)
+
+
+    def _lasting_id(self) -> str:
+        """No id given: make one up once and keep it in the data dir, so it survives restarts."""
+        new = "node-" + uuid.uuid4().hex[:6]
+        if not self.data_dir:
+            return new
+        f = Path(self.data_dir) / "node_id"
+        if f.exists() and f.read_text().strip():
+            return f.read_text().strip()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(new)
+        return new
 
 
 # ---------------------------------------------------------------- query expansion
@@ -187,6 +212,7 @@ class Node:
         self.settings = NodeSettings(cfg.settings_file, cfg.url, crawl_settings()["user_agent"])
         self.geocoder = ReverseGeocoder(self, os.path.join(cfg.data_dir, "geocache.json") if cfg.data_dir else None,
                                         os.environ.get("GEOFED_NOMINATIM", "https://nominatim.openstreetmap.org/reverse"))
+        self.membership = Membership(self, cfg.parent_file)
         self.sites = SiteManager(self, cfg.sites_file)
         self.sites.sync()  # the config's seeds into the list (once), and an entry for unclaimed documents
 
@@ -197,6 +223,11 @@ class Node:
     @property
     def is_leaf(self) -> bool:
         return self.cfg.role == "gemeente"
+
+    @property
+    def ready(self) -> bool:
+        """Set up enough to join the federation: it has a region of its own."""
+        return self.area.configured
 
     # ---- gossip -------------------------------------------------------
     def _refresh_self(self) -> None:
@@ -211,11 +242,18 @@ class Node:
         while True:
             try:
                 self.registry.tick()
-                self._refresh_self()
-                targets = [p.url for p in self.registry.gossip_targets()]
-                if len(self.registry.peers) == 1:
-                    targets = self.cfg.seeds  # bootstrap / rejoin via seeds
-                await asyncio.gather(*(self._gossip_with(u) for u in targets if u != self.cfg.url))
+                self.registry.hidden = not self.ready  # not set up: don't show up anywhere yet
+                if self.ready:
+                    self._refresh_self()
+                    targets = [p.url for p in self.registry.gossip_targets()]
+                    parent = self.membership.parent_url
+                    if len(self.registry.peers) == 1:
+                        targets = list(self.cfg.seeds)  # bootstrap / rejoin via seeds
+                    if parent and parent not in targets:
+                        targets.append(parent)  # keep the parent informed, so it sees the request
+                    await asyncio.gather(*(self._gossip_with(u) for u in targets if u != self.cfg.url))
+                    if not self.is_leaf:
+                        self.children.admit_by_name()
             except Exception:  # never let the loop die
                 log.exception("gossip round failed")
             await asyncio.sleep(self.cfg.gossip_interval)
@@ -236,6 +274,8 @@ class Node:
         """None if this node stores the document, else the reason it does not."""
         if not self.is_leaf:
             return "aggregator"
+        if not self.ready:
+            return "not set up: choose this node's region on its settings page first"
         if self.sites.is_excluded(doc.get("url")):
             return "excluded"  # removed from this gemeente's sites
         loc = doc.get("location")
@@ -514,12 +554,15 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     # -- the owner of this node, and how its crawler introduces itself
     @app.get("/settings")
     def get_settings():
-        return {**node.settings.public(), "crawls": node.is_leaf}
+        return {**node.settings.public(), "crawls": node.is_leaf, "node": node_info()}
+
+    def node_info() -> dict:
+        return {"id": node.id, "role": node.cfg.role, "ready": node.ready, "url": node.cfg.url}
 
     @app.put("/settings", dependencies=ADMIN)
     def put_settings(body: SettingsIn):
         try:
-            return {**node.settings.update(body), "crawls": node.is_leaf}
+            return {**node.settings.update(body), "crawls": node.is_leaf, "node": node_info()}
         except SettingsError as exc:
             raise HTTPException(400, str(exc))
 
@@ -575,6 +618,31 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         node.registry.merge(g.peers)
         return {"peers": node.registry.snapshot()}
 
+    # -- joining: the aggregator this node hangs under (membership.py)
+    def parent_info() -> dict:
+        info = node.membership.info()
+        return {**info, "state": "setup" if not node.ready and info["url"] else info["state"], "node": node_info()}
+
+    @app.get("/federation/parent")
+    def get_parent():
+        return parent_info()
+
+    @app.put("/federation/parent", dependencies=ADMIN)
+    async def put_parent(body: ParentIn):
+        try:
+            await node.membership.set_parent(body.url)
+        except MembershipError as exc:
+            raise HTTPException(400, str(exc))
+        return parent_info()
+
+    @app.delete("/federation/parent", dependencies=ADMIN)
+    def delete_parent():
+        try:
+            node.membership.clear()
+        except MembershipError as exc:
+            raise HTTPException(400, str(exc))
+        return parent_info()
+
     @app.get("/federation/route")
     def route(lat: float, lon: float):
         p = node.registry.owner_for_point(lat, lon)  # the gemeente that stores documents here
@@ -598,7 +666,17 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             {**e, "display_name": node.children.name_of(e["id"]),
              "role": reg.peers[e["id"]].role if e["id"] in reg.peers else None,
              "alive": reg.is_alive(reg.peers[e["id"]]) if e["id"] in reg.peers else False}
-            for e in node.children.entries.values()]}
+            for e in node.children.entries.values()],
+            "requests": [{"id": p.id, "name": p.name, "url": p.url, "role": p.role}
+                         for p in node.children.requests()],
+            "declined": sorted(node.children.declined)}
+
+    @app.post("/children/{cid}/decline", dependencies=ADMIN)
+    def decline_child(cid: str):
+        """Turn down a node that asked to join; it is no longer listed as a request."""
+        aggregator_only()
+        node.children.decline(cid)
+        return {"declined": cid}
 
     @app.post("/children", dependencies=ADMIN)
     def add_child(body: ChildIn):

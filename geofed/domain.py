@@ -53,6 +53,19 @@ class Domain:
         port = f":{self.port}" if self.port else ""
         return f"{self.scheme}://{child_id}.{self.host}{port}"
 
+    def parent_url(self) -> str | None:
+        """Where this node's parent lives: its own name minus the first label (none for the root)."""
+        if not self.enabled or self.host == self.base:
+            return None
+        port = f":{self.port}" if self.port else ""
+        return f"{self.scheme}://{self.host.split('.', 1)[1]}{port}"
+
+    def is_child_url(self, url: str, child_id: str) -> bool:
+        """Is this address exactly one name below this node, with the child's id as that name?"""
+        p = urlsplit(url or "")
+        return (p.scheme == self.scheme and (p.hostname or "").lower() == f"{child_id}.{self.host}"
+                and p.port == self.port)
+
     def accepts(self, entry: dict) -> bool:
         """Gossip about a node is believed only if its address fits the domain."""
         if not self.enabled:

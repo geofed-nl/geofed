@@ -159,6 +159,8 @@ The boundary, OSM and Wikidata data are © OpenStreetMap contributors (ODbL) and
 | `GET /geo/reverse?lat=&lon=` | the street address at a spot, for showing where a site is. Looked up once at OpenStreetMap's Nominatim with the node's User-Agent, at most one request per second, and cached in `geocache.json` in the data dir |
 | `GET /geo/search?q=` | an address typed on the Sites page → matching spots inside this node's region (Nominatim, same rules and cache) |
 | `DELETE /regions/{region}/sites/excluded?url=` | forget a removed site: it is no longer listed nor blocked (`POST …/sites/include {url}` puts it back in the list instead) |
+| `GET /federation/parent` | the aggregator this node hangs under, and the state: `none`, `setup` (region not set yet), `waiting`, `requested` or `member`. `PUT {url}` asks to join (only an aggregator is accepted), `DELETE` leaves. Under a domain the parent follows from the name |
+| `GET /children` → `requests` | nodes that asked to join this aggregator; `POST /children {id}` admits one, `POST /children/{id}/decline` turns it down |
 | `GET /admin/session` | `{required, has_password, logged_in, domain, child_suffix}`: whether changes need a login here |
 | `POST /admin/login` `{password}` / `POST /admin/logout` | start or end a browser session (cookie `geofed_admin`, 12 h). Scripts send `Authorization: Bearer <password>` instead |
 | `GET /` | map UI (MapLibre + OpenFreeMap tiles): search with **All / News / Events** tabs (newest news first, upcoming events by date), regions, node status, and a **Sites** tab for hand-picked sites |
@@ -174,13 +176,16 @@ curl 'localhost:8004/search?kind=event&upcoming=true&sort=soonest'  # Vught only
 
 Put the federation under one domain, with names following the tree: `geofed.nl` → `noord-brabant.geofed.nl` → `vught.noord-brabant.geofed.nl`. You keep the DNS. To hand a name to an operator you trust, you add one record. They run the node on their own server with HTTPS and their own admin password. Step by step: [docs/DEPLOY.md](docs/DEPLOY.md).
 
+Each node type has a ready-made repository with Docker Compose and automatic HTTPS: [geofed/crawl-node](https://github.com/geofed/crawl-node) for crawl nodes (gemeenten, the lowest level) and [geofed/aggregate-node](https://github.com/geofed/aggregate-node) for aggregate nodes (provinces, the country; they can hang under each other). A new node needs no region file. Its operator logs in, sets the outline and contact details, and names its parent. The parent's operator then adds it, or under a domain it joins by itself.
+
 ## Configuration
 
 | Env var | Default | |
 |---|---|---|
-| `GEOFED_NODE_ID` | random | unique node name |
+| `GEOFED_NODE_ID` | from the name under `GEOFED_DOMAIN`, else made up once and kept in `<data dir>/node_id` | unique node name |
 | `GEOFED_URL` | `http://127.0.0.1:8000` | URL other nodes use to reach this one |
-| `GEOFED_REGION` | whole world | path to a GeoJSON file, or `minLon,minLat,maxLon,maxLat` |
+| `GEOFED_REGION` | none | path to a GeoJSON file, or `minLon,minLat,maxLon,maxLat`. Optional: without it the node starts unset, stays out of the federation and refuses documents until its outline is set on the settings page |
+| `GEOFED_PARENT_FILE` | `<data dir>/parent.json` | the aggregator this node asked to join (under a domain it follows from the name) |
 | `GEOFED_SEEDS` | – | comma-separated node URLs to join through |
 | `GEOFED_CHILDREN` | – | comma-separated ids of the regions directly below; makes this node an aggregator without an index. Seeds the list once; after that the aggregator keeps it in `children.json` in its data dir (or `GEOFED_CHILDREN_FILE`), edited on its status page |
 | `GEOFED_ROLE` | from `GEOFED_CHILDREN` | `gemeente` or `aggregator`; set `aggregator` to start one without children |

@@ -339,7 +339,7 @@ class SiteManager:
         s = self._new_site(url, body.name.strip(), body.local, body.lat, body.lon,
                            _scope(body.scope), body.max_pages)
         self._save()
-        if body.crawl:
+        if body.crawl and self.node.ready:  # not set up yet: the list waits for the region
             self.start(s["id"])
         return self.public(s)
 
@@ -436,10 +436,15 @@ class SiteManager:
         return {"forgotten": url}
 
     # ---- crawling -----------------------------------------------------
+    def _ready(self) -> None:
+        if not self.node.ready:
+            raise SiteError("deze node is nog niet ingesteld: kies eerst zijn gebied bij Instellingen")
+
     def start(self, site_id: str, force: bool = True) -> dict:
         """force: check every known page now. Still incremental: unchanged pages answer
         304 or hash the same and are not re-indexed; gone pages are removed."""
         self._gemeente_only()
+        self._ready()
         s = self.get(site_id)
         if site_id in self.tasks and not self.tasks[site_id].done():
             return self.public(s)
@@ -451,6 +456,7 @@ class SiteManager:
     def start_all(self) -> dict:
         """Crawl every entry of the list (a few at a time); entries already running are left alone."""
         self._gemeente_only()
+        self._ready()
         started = [sid for sid in list(self.sites)
                    if not (sid in self.tasks and not self.tasks[sid].done()) and self.start(sid, force=False)]
         return {"started": len(started)}

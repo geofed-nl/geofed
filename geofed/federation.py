@@ -32,6 +32,7 @@ class Peer:
     doc_count: int = 0
     children: list[str] = field(default_factory=list)  # aggregators: ids of the regions below
     role: str = ""  # "gemeente" (holds an index) or "aggregator"; "" = infer from children
+    parent: str = ""  # the address of the aggregator this node asked to join ("" = none)
 
     def __post_init__(self) -> None:
         self.role = self.role or ("aggregator" if self.children else "gemeente")
@@ -52,7 +53,7 @@ class Peer:
         return {"id": self.id, "url": self.url, "region": self.region.geojson,
                 "heartbeat": self.heartbeat, "doc_count": self.doc_count,
                 "extent": self.extent.to_list() if self.extent else None,
-                "children": self.children, "role": self.role}
+                "children": self.children, "role": self.role, "parent": self.parent}
 
     def covers(self, b: BBox) -> bool:
         """Could this peer (or the regions below it) hold documents inside b?"""
@@ -66,6 +67,7 @@ class Registry:
         self.peers: dict[str, Peer] = {me.id: me}
         self.fail_after = fail_after
         self.accept = lambda entry: True  # which gossip to believe (see domain.py)
+        self.hidden = False  # a node that is not set up yet keeps itself out of gossip
 
     # ---- membership ---------------------------------------------------
     def tick(self) -> None:
@@ -91,6 +93,7 @@ class Registry:
             p.doc_count = e.get("doc_count", 0)
             p.children = list(e.get("children") or [])
             p.role = e.get("role") or ("aggregator" if p.children else "gemeente")
+            p.parent = e.get("parent") or ""
 
     def is_alive(self, p: Peer) -> bool:
         return p.id == self.me.id or time.monotonic() - p.updated_at < self.fail_after
@@ -99,7 +102,7 @@ class Registry:
         return [p for p in self.peers.values() if self.is_alive(p)]
 
     def snapshot(self) -> list[dict]:
-        return [p.to_dict() for p in self.peers.values()]
+        return [p.to_dict() for p in self.peers.values() if not (self.hidden and p is self.me)]
 
     def gossip_targets(self, fanout: int = 3) -> list[Peer]:
         others = [p for p in self.peers.values() if p.id != self.me.id]

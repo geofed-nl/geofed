@@ -130,7 +130,7 @@ def test_status_page_and_managing_children(monkeypatch, tmp_path):
 
             # the list is saved, refuses loops and bad ids, and only aggregators have one
             saved = json.loads((tmp_path / "noord-brabant" / "children.json").read_text())
-            assert [c["id"] for c in saved] == ["vught", "s-hertogenbosch", "tilburg", "breda"]
+            assert [c["id"] for c in saved["children"]] == ["vught", "s-hertogenbosch", "tilburg", "breda"]
             assert (await nb.post("/children", json={"id": "nederland"})).status_code == 400
             assert (await nb.post("/children", json={"id": "Den Bosch!"})).status_code == 400
             assert (await v.get("/children")).status_code == 400

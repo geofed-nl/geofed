@@ -105,6 +105,13 @@ class AreaStore:
             except (ValueError, KeyError) as exc:
                 raise RuntimeError(f"{self.path}: not a usable region ({exc}); fix or delete it") from exc
 
+    @property
+    def configured(self) -> bool:
+        """Has this node got a real region? Started without GEOFED_REGION it covers the
+        whole world until its operator sets the outline on the settings page."""
+        b = self.node.cfg.region.bbox
+        return not (b.min_lon <= -179.99 and b.max_lon >= 179.99 and b.min_lat <= -89.99 and b.max_lat >= 89.99)
+
     def _apply(self, region: Region) -> None:
         self.node.cfg.region = region
         self.node.registry.me.region = region  # gossip passes it on
@@ -112,6 +119,7 @@ class AreaStore:
     def info(self) -> dict:
         r = self.node.cfg.region
         return {"name": name_of(r.geojson) or self.node.id, "original_name": name_of(self.original.geojson),
+                "configured": self.configured,
                 "custom": self.custom, "vertices": vertices(r), "polygons": len(r.polygons),
                 "geojson": r.geojson}
 

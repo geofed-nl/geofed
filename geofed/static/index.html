@@ -124,7 +124,11 @@
   .s-layout { display:grid; grid-template-columns:330px minmax(0, 1fr); gap:36px; align-items:start; margin-top:6px }
   .s-layout:has(#s-form[hidden]) { grid-template-columns:minmax(0, 1fr) }
   body.locked .admin { display:none!important } body.locked .s-layout { grid-template-columns:minmax(0, 1fr) }
-  .lock-note { margin:4px 0 14px } body:not(.locked) .lock-note { display:none }
+  .lock-note { margin:4px 0 14px }
+  .setup { margin:0; padding:10px 28px; background:#2a2414; border-bottom:1px solid #5a4a1c; color:#f2d48a }
+  .setup a { color:#ffe2a0; text-decoration:underline }
+  .fed-state { margin:6px 0 } .fed-state b { color:var(--ink) }
+  .req { display:flex; gap:10px; align-items:center; padding:8px 0; border-top:1px solid var(--line) } .req .sbody { flex:1 } body:not(.locked) .lock-note { display:none }
   #login-modal { border:1px solid var(--line); border-radius:10px; background:var(--bg); color:inherit; padding:22px; width:min(380px, 92vw) }
   #login-modal::backdrop { background:rgba(0,0,0,.55) } #login-modal h3 { margin:0 0 6px } #login-modal input { width:100%; margin:10px 0 }
   .s-side { position:sticky; top:14px } #s-form h3 { font-size:15px; margin:0 0 2px }
@@ -228,6 +232,7 @@
   <div class="quick"><a href="/?type=news" data-type="news">Laatste nieuws</a> · <a href="/?type=event" data-type="event">Komende evenementen</a></div>
   <nav class="nav"><a href="/" id="nav-search" class="on">Home</a><a href="/?view=status" id="nav-status" hidden>Status</a><a href="/?view=sites" id="nav-sites">Index</a><a href="/?view=settings" id="nav-settings">Instellingen</a><a href="/contact" id="nav-contact">Contact</a><a href="#" id="nav-login" hidden>Inloggen</a></nav>
 </header>
+<p class="setup" id="setup" hidden>Deze node is nog niet ingesteld. Kies bij <a href="/?view=settings" id="setup-go">Instellingen</a> zijn gebied; daarna kan hij meedoen in de federatie.</p>
 
 <main>
   <div>
@@ -243,6 +248,11 @@
       <p class="lead">Alle regio’s onder deze node, nu live gecontroleerd. Elke zoekopdracht hier vraagt de gemeenten die online zijn.</p>
       <div class="st-sum" id="st-sum"></div>
       <div id="st-tree"></div>
+      <div id="st-req" hidden>
+        <h3>Aanmeldingen</h3>
+        <div class="hint">Nodes die deze node als bovenliggende node hebben gekozen. Na <b>Toevoegen</b> worden ze bij elke zoekopdracht gevraagd.</div>
+        <div id="st-req-list"></div>
+      </div>
       <form id="c-form" class="admin">
         <h3 id="c-title">Regio toevoegen</h3>
         <div class="hint">Een gemeente of een lager gelegen regio. De node zelf start je apart: zodra hij via gossip meedoet, of op het opgegeven adres antwoordt, wordt hij bij elke zoekopdracht gevraagd.</div>
@@ -315,6 +325,18 @@
         <div class="admin"><button class="btn" id="set-save">Opslaan</button></div>
       </form>
       <div class="meta" id="set-msg" style="margin-top:12px"></div>
+      <div id="fed">
+        <h3>Federatie</h3>
+        <div class="hint" id="fed-role"></div>
+        <div class="fed-state" id="fed-state"></div>
+        <form id="fed-form" class="admin">
+          <div class="addr"><input type="url" id="fed-url" placeholder="adres van de bovenliggende node, bijv. https://noord-brabant.example.nl" autocomplete="off">
+            <button class="btn" id="fed-go">Aanmelden</button>
+            <button type="button" class="sec danger" id="fed-leave" hidden>Loskoppelen</button></div>
+          <div class="hint">De bovenliggende node moet een aggregatie-node zijn. Zijn beheerder ziet de aanmelding op zijn statuspagina en voegt deze node toe.</div>
+        </form>
+        <div class="meta" id="fed-msg"></div>
+      </div>
     </section>
 
     <section id="v-sites" class="sites" hidden>
@@ -661,6 +683,7 @@ async function loadPeers() {
     // a gemeente node shows only its own gemeente; an aggregator shows the regions around and below it
     const shown = isGemeente(r.self) ? r.peers.filter(p => p.id === r.self) : r.peers;
     for (const p of shown) {
+      if (p.id === r.self && !nodeReady) continue;  // not set up: its "region" is the whole world
       for (const f of featuresOf(p.region))
         features.push({ type: "Feature", geometry: f.geometry,
           properties: { id: p.id, alive: p.alive, doc_count: p.doc_count, color: color(p.id), self: p.id === r.self } });
@@ -1046,6 +1069,8 @@ async function loadStatus() {
   try {
     statusTree = await (await fetch("/federation/status")).json();
     renderStatus(statusTree);
+    if (statusTree.role === "aggregator") renderRequests((await (await fetch("/children")).json()).requests || []);
+    else $("st-req").hidden = true;
   } catch { $("st-tree").innerHTML = `<div class="f err">node niet bereikbaar</div>`; }
   statusTimer = setTimeout(loadStatus, 5000);
 }
@@ -1094,6 +1119,25 @@ function renderStatus(t) {
   $("st-tree").querySelectorAll("[data-del]").forEach(b => b.onclick = () => removeChild(b.dataset.del));
 }
 
+function renderRequests(reqs) {
+  $("st-req").hidden = !reqs.length;
+  $("st-req-list").innerHTML = reqs.map(r => `<div class="req"><div class="sbody">
+      <div class="t">${esc(r.name)} <span class="kind">${r.role === "aggregator" ? "regio" : "gemeente"}</span></div>
+      <div class="f">${esc(r.id)} · <a href="${esc(r.url)}/" target="_blank" rel="noopener">${esc(r.url)}</a></div></div>
+      <button class="btn admin" data-admit="${esc(r.id)}">Toevoegen</button>
+      <button class="sec danger admin" data-decline="${esc(r.id)}">Weigeren</button></div>`).join("");
+  $("st-req-list").querySelectorAll("[data-admit]").forEach(b => b.onclick = async () => {
+    const res = await fetch("/children", { method: "POST", headers: { "content-type": "application/json" },
+                                           body: JSON.stringify({ id: b.dataset.admit }) });
+    cmsg(res.ok ? `${b.dataset.admit} toegevoegd aan ${selfName}.` : errText(await res.json()), res.ok ? "ok" : "err");
+    loadStatus();
+  });
+  $("st-req-list").querySelectorAll("[data-decline]").forEach(b => b.onclick = async () => {
+    if (!confirm(`De aanmelding van ${b.dataset.decline} weigeren? Hij kan later nog via Regio toevoegen worden opgenomen.`)) return;
+    await fetch(`/children/${encodeURIComponent(b.dataset.decline)}/decline`, { method: "POST" });
+    loadStatus();
+  });
+}
 const cmsg = (text, cls = "") => { $("c-msg").textContent = text; $("c-msg").className = "meta " + cls; };
 async function editChild(id) {
   const r = await (await fetch("/children")).json();
@@ -1384,7 +1428,7 @@ function showSettings(s) {
 }
 async function loadSettings() {
   $("set-title").textContent = `Instellingen${selfName ? " · " + selfName : ""}`;
-  loadRegion();
+  loadRegion(); loadParent();
   try {
     const s = await (await fetch("/settings")).json();
     SET_FIELDS.forEach(k => $("set-" + k).value = s[k] || "");
@@ -1417,8 +1461,14 @@ $("set-form").addEventListener("submit", async ev => {
 // ---------------------------------------------------------------- region: outline and name, edited on the map
 let regionInfo = null, edit = null, dragging = null, drawQueued = false;
 const rmsg = (text, cls) => { $("rg-msg").textContent = text; $("rg-msg").className = "meta " + (cls || ""); };
+let nodeReady = true;
 function showRegion(r) {
   regionInfo = r;
+  const was = nodeReady;
+  nodeReady = r.configured !== false;
+  $("setup").hidden = nodeReady;
+  $("rg-edit").textContent = nodeReady ? "Contour bewerken op de kaart" : "Contour tekenen op de kaart";
+  if (was !== nodeReady) { loadPeers(); if (view === "settings") loadParent(); }
   $("set-nodename").value = r.name;
   $("set-nodename-reset").hidden = !r.custom || !r.original_name || r.original_name === r.name;
   $("rg-info").textContent = `${r.vertices} hoekpunten · ${r.polygons} ${r.polygons === 1 ? "vlak" : "vlakken"} · ` +
@@ -1501,7 +1551,15 @@ function stopEdit() {
     map.dragPan.enable(); map.dragRotate.enable(); map.doubleClickZoom.enable(); map.touchZoomRotate.enableRotation();
   });
 }
-$("rg-edit").onclick = () => regionInfo && startEdit(regionInfo.geojson, "Contour bewerken");
+$("rg-edit").onclick = () => {
+  if (!regionInfo) return;
+  if (nodeReady || !HAS_MAP) return startEdit(regionInfo.geojson, "Contour bewerken");
+  // not set up yet: start from a rectangle in the middle of the map view, to be dragged into shape
+  const b = map.getBounds(), w = b.getWest(), e = b.getEast(), s = b.getSouth(), n = b.getNorth();
+  const x = (e - w) / 4, y = (n - s) / 4;
+  startEdit({ type: "Polygon", coordinates: [[[w + x, s + y], [e - x, s + y], [e - x, n - y], [w + x, n - y], [w + x, s + y]]] },
+            "Contour tekenen: zoom in op het gebied en sleep de hoekpunten");
+};
 $("rg-upload").onclick = () => $("rg-file").click();
 $("rg-file").onchange = async () => {
   const file = $("rg-file").files[0];
@@ -1556,6 +1614,53 @@ $("rg-reset").onclick = async () => {
 };
 $("set-nodename-reset").onclick = () => { if (regionInfo) $("set-nodename").value = regionInfo.original_name; };
 
+// ---------------------------------------------------------------- federation: the parent this node hangs under
+const fmsg = (text, cls = "") => { $("fed-msg").textContent = text; $("fed-msg").className = "meta " + cls; };
+const FED_STATE = {
+  none: "Deze node hangt nog nergens onder: hij is alleen hier te doorzoeken.",
+  setup: "Aangemeld bij <b>{url}</b>. Zodra het gebied is ingesteld, meldt deze node zich daar.",
+  waiting: "Aangemeld bij <b>{url}</b>, maar die node is nog niet bereikt.",
+  requested: "Aangemeld bij <b>{name}</b>; wacht tot zijn beheerder deze node toevoegt.",
+  member: "Opgenomen in <b>{name}</b>: zoekopdrachten daar vragen ook deze node.",
+};
+function showParent(p) {
+  const role = p.node.role === "aggregator"
+    ? "Dit is een <b>aggregatie-node</b>: hij heeft zelf geen index, maar vraagt bij elke zoekopdracht de nodes onder zich. Daaronder kunnen crawl-nodes en andere aggregatie-nodes hangen."
+    : "Dit is een <b>crawl-node</b>: hij indexeert de websites van zijn gebied. Het is het laagste niveau: er kunnen geen nodes onder hangen.";
+  $("fed-role").innerHTML = role + ` Id: <code>${esc(p.node.id)}</code>.`;
+  const name = p.parent ? esc(p.parent.name) : esc(p.url || "");
+  $("fed-state").innerHTML = (FED_STATE[p.state] || "").replace("{url}", esc(p.url || "")).replace("{name}", name);
+  $("fed-form").hidden = p.derived;
+  if (p.derived) $("fed-state").innerHTML += p.url
+    ? ` <span class="f">De bovenliggende node volgt uit de naam van deze node.</span>`
+    : ` <span class="f">Dit is de bovenste node van de federatie.</span>`;
+  $("fed-url").value = p.url || "";
+  $("fed-leave").hidden = !p.url;
+  $("fed-go").textContent = p.url ? "Wijzigen" : "Aanmelden";
+}
+async function loadParent() {
+  try { showParent(await (await fetch("/federation/parent")).json()); } catch { fmsg("node niet bereikbaar", "err"); }
+}
+$("fed-form").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  $("fed-go").disabled = true; fmsg("Verbinden…");
+  try {
+    const res = await fetch("/federation/parent", { method: "PUT", headers: { "content-type": "application/json" },
+                                                    body: JSON.stringify({ url: $("fed-url").value.trim() }) });
+    const r = await res.json();
+    if (!res.ok) { fmsg(errText(r), "err"); return; }
+    showParent(r); fmsg("Aangemeld.", "ok");
+  } catch { fmsg("node niet bereikbaar", "err"); }
+  finally { $("fed-go").disabled = false; }
+});
+$("fed-leave").onclick = async () => {
+  if (!confirm("Deze node loskoppelen van zijn bovenliggende node? Daar wordt hij dan niet meer als aanmelding getoond.")) return;
+  const res = await fetch("/federation/parent", { method: "DELETE" });
+  const r = await res.json();
+  if (res.ok) { showParent(r); fmsg("Losgekoppeld.", "ok"); } else fmsg(errText(r), "err");
+};
+setInterval(() => { if (view === "settings" && !$("fed-url").matches(":focus")) loadParent(); }, 5000);
+
 // ---------------------------------------------------------------- admin login
 // Searching and reading are public; changing this node needs its operator's password
 // (a session cookie set by /admin/login). Without a password on a test setup it stays open.
@@ -1566,6 +1671,7 @@ function applyAdmin() {
   $("nav-login").hidden = !admin.required;
   $("nav-login").textContent = admin.logged_in ? "Uitloggen" : "Inloggen";
   $("set-form").querySelectorAll("input").forEach(i => i.disabled = locked);
+  $("fed-url").disabled = locked;
   // in a federation with a domain a child's address follows from its id: no address field
   $("c-url").hidden = !!admin.domain; derivedHint();
 }
@@ -1624,6 +1730,7 @@ window.fetch = async (url, opts = {}) => {
 
 loadPeers(); setInterval(loadPeers, 3000);
 loadAdmin().then(fromUrl);
+fetch("/region").then(r => r.json()).then(r => { if (view !== "settings") showRegion(r); }).catch(() => {});
 </script>
 </body>
 </html>

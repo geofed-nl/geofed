@@ -5,6 +5,11 @@ The list is saved in the aggregator's data dir (children.json); GEOFED_CHILDREN 
 seeds it the first time. A child's address normally comes from gossip; an entry can
 also carry a URL, so a child that has not joined the gossip yet can still be asked.
 Removing a child only takes it out of this list: the child node and its data stay.
+
+Nodes can also ask to join (membership.py): a node that names this one as its parent
+shows up in requests() until it is added or declined. Under a domain, a node that lives
+one name below this one is added by itself (its DNS record is the permission). A removed
+or declined node is remembered, so it does not come back by itself.
 """
 from __future__ import annotations
 
@@ -39,9 +44,14 @@ class ChildManager:
         self.node = node
         self.path = Path(path) if path else None
         self.entries: dict[str, dict] = {}
+        self.declined: set[str] = set()
         if self.path and self.path.exists():
-            for e in json.loads(self.path.read_text(encoding="utf-8")):
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, list):  # the old format: only the children
+                data = {"children": data}
+            for e in data.get("children") or []:
                 self.entries[e["id"]] = e
+            self.declined = set(data.get("declined") or [])
         else:
             for cid in initial:
                 self.entries[cid] = {"id": cid, "name": "", "url": None, "added": time.time()}
@@ -61,7 +71,8 @@ class ChildManager:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(list(self.entries.values()), ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.write_text(json.dumps({"children": list(self.entries.values()), "declined": sorted(self.declined)},
+                                  ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(self.path)
 
     def url_of(self, cid: str) -> str | None:
@@ -93,6 +104,7 @@ class ChildManager:
         if url and not re.match(r"^https?://", url):
             raise ChildError("url must start with http:// or https://")
         old = self.entries.get(cid, {})
+        self.declined.discard(cid)
         self.entries[cid] = {"id": cid, "name": body.name.strip(), "url": url,
                              "added": old.get("added", time.time())}
         self.save()
@@ -101,9 +113,38 @@ class ChildManager:
 
     def remove(self, cid: str) -> dict:
         e = self.entries.pop(cid)  # KeyError → 404
+        self.declined.add(cid)  # don't let it join again by itself
         self.save()
         self._publish()
         return e
+
+
+    def requests(self) -> list:
+        """Nodes that named this one as their parent and are not in the list yet."""
+        from .membership import same_node
+        reg, me = self.node.registry, self.node.registry.me
+        return sorted((p for p in reg.peers.values()
+                       if p is not me and p.id not in self.entries and p.id not in self.declined
+                       and reg.is_alive(p) and same_node(p.parent, self.node.cfg.url)),
+                      key=lambda p: p.id)
+
+    def decline(self, cid: str) -> None:
+        self.declined.add(cid)
+        self.save()
+
+    def admit_by_name(self) -> list[str]:
+        """Under a domain: add every node that asked and lives one name below this one."""
+        if not self.node.domain.enabled:
+            return []
+        added = []
+        for p in self.requests():
+            if self.node.domain.is_child_url(p.url, p.id):
+                try:
+                    self.upsert(ChildIn(id=p.id))
+                    added.append(p.id)
+                except ChildError:
+                    self.decline(p.id)  # e.g. it would make a loop
+        return added
 
 
 def _all_below(reg, cid: str, seen: set[str] | None = None) -> list[str]:
