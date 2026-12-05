@@ -282,7 +282,7 @@ class LocalIndex:
                k: int = 10, groups: list[list[tuple[str, float]]] | None = None,
                kind: str | None = None, date_from: str | None = None, sort: str = "relevance",
                today: dt.date | None = None, past_events: bool = False,
-               area_in: bool = False) -> list[dict]:
+               area_in: bool = False, explain: bool = False) -> list[dict]:
         """Return top-k hits. circle = (lat, lon, radius_km); near = (lat, lon) boost.
 
         groups expands each query term into weighted alternatives, e.g.
@@ -296,6 +296,9 @@ class LocalIndex:
         past_events: also return events that ended before today (hidden by default).
         area_in: documents without a position are about the owner's whole area; they pass
         a bbox or circle filter when that area meets it (the caller knows the area).
+        explain: every hit also gets "_m", what its score is made of, so it can be scored
+        again with other statistics (rescore()): the document's length, the factor for
+        freshness and distance, and per group the matched terms with weight and frequency.
         """
         today = today or dt.date.today()
         today_s = today.isoformat()
@@ -358,14 +361,14 @@ class LocalIndex:
                             if f:
                                 best = max(best, w * idf[t] * f * (K1 + 1) / (f + norm))
                         text += best
-                    score = text if terms else 1.0
+                    mult = 1.0
                     if d.data.get("kind") in ("news", "event"):
-                        score *= freshness(d.data, today)
+                        mult *= freshness(d.data, today)
                     if near:
                         # distance decay with a half-life; docs without location get the floor
                         decay = 0.5 ** (dist / half_life_km) if dist is not None else 0.0
-                        score *= 0.3 + 0.7 * decay
-                    yield score, dist, d
+                        mult *= 0.3 + 0.7 * decay
+                    yield (text if terms else 1.0) * mult, dist, d, mult
 
             if sort == "newest":
                 top = heapq.nlargest(k, scored(), key=lambda x: (x[2].data["date"], x[0]))
@@ -373,6 +376,35 @@ class LocalIndex:
                 top = heapq.nsmallest(k, scored(), key=lambda x: (x[2].data["date"], -x[0]))
             else:
                 top = heapq.nlargest(k, scored(), key=lambda x: x[0])
-            return [{**d.data, "score": round(s, 6), "owner": d.owner,
+            out = []
+            for sc, dist, d, mult in top:
+                h = {**d.data, "score": round(sc, 6), "owner": d.owner,
                      "distance_km": None if dist is None else round(dist, 1)}
-                    for s, dist, d in top]
+                if explain:
+                    h["_m"] = {"len": d.length, "mult": mult,
+                               "g": [[[t, w, d.tf[t]] for t, w in g if d.tf.get(t)] for g in groups]}
+                out.append(h)
+            return out
+
+
+def rescore(hit: dict, stats: Stats, skip: list[set[str]] | None = None,
+            allow: list[set[str]] | None = None) -> float:
+    """A hit's score again, with other statistics (those of a larger part of the federation),
+    from what search(explain=True) put in hit["_m"]. skip: per group, terms not to count
+    (spelling variants of a word that does occur somewhere after all); allow: per group, the
+    only terms to count (the variants the whole federation settled on)."""
+    m = hit["_m"]
+    if not m["g"]:
+        return m["mult"]  # no words in the query: only freshness and distance
+    norm = K1 * (1 - B + B * m["len"] / stats.avgdl)
+    text = 0.0
+    for i, g in enumerate(m["g"]):
+        best = 0.0
+        for t, w, f in g:
+            if (skip and t in skip[i]) or (allow and t not in allow[i]):
+                continue
+            df = stats.df.get(t, 0)
+            idf = math.log(1 + (stats.n_docs - df + 0.5) / (df + 0.5))
+            best = max(best, w * idf * f * (K1 + 1) / (f + norm))
+        text += best
+    return text * m["mult"]

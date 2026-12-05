@@ -217,3 +217,82 @@ def test_a_redrawn_and_renamed_region_reaches_every_node(monkeypatch, tmp_path):
         assert p.region.geojson == vught.cfg.region.geojson and p.name == "Gemeente Vught (nieuw)", nid
         assert not p.outdated
     assert sent and all("region" not in e for m in sent for e in m["peers"])
+
+
+VUGHT, BOSCH = {"lat": 51.655, "lon": 5.29}, {"lat": 51.688, "lon": 5.304}
+
+
+def _fill(nodes):
+    """Vught: 'zwemmen' is common there (low idf locally), Den Bosch: rare. Only the whole
+    tree's statistics rank them fairly against each other."""
+    for i in range(6):
+        nodes["vught"].index.put({"id": f"v{i}", "title": f"Bericht {i}", "body": "zwemmen in het bad" +
+                                  (" concert" if i == 0 else ""), "location": VUGHT}, "vught")
+    nodes["vught"].index.put({"id": "v-leming", "title": "Leming", "body": "een leming", "location": VUGHT}, "vught")
+    nodes["s-hertogenbosch"].index.put({"id": "b0", "title": "Zwemmen", "body": "zwemmen en een concert",
+                                        "location": BOSCH}, "s-hertogenbosch")
+    for i in range(1, 4):
+        nodes["s-hertogenbosch"].index.put({"id": f"b{i}", "title": "Lezing", "body": "een lezing",
+                                            "location": BOSCH}, "s-hertogenbosch")
+
+
+def test_a_search_is_one_round_trip(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    _fill(nodes)
+    asked = []
+    real = router.handle_async_request
+
+    async def spy(request):
+        asked.append((request.url.host, request.url.path))
+        return await real(request)
+    router.handle_async_request = spy
+
+    async def go():
+        async with client("nederland") as c:
+            return (await c.get("/search", params={"q": "zwemmen concert"})).json()
+    res = asyncio.run(go())
+    internal = sorted(a for a in asked if a[1].startswith("/internal/"))
+    assert internal == [("noord-brabant", "/internal/search"), ("s-hertogenbosch", "/internal/search"),
+                        ("vught", "/internal/search")]   # no /internal/stats round first
+    assert res["hits"] and all("_m" not in h for h in res["hits"])
+
+
+def test_one_round_ranks_like_the_whole_trees_statistics(monkeypatch, tmp_path):
+    """The same hits and scores as the two-phase search (statistics first, then the query)."""
+    from geofed.index import Stats, tokenize
+    from geofed.node import InternalQuery, expand_query
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    _fill(nodes)
+    nl = nodes["nederland"]
+
+    async def go():
+        terms = tokenize("zwemmen concert")
+        q = InternalQuery(terms=terms, k=10, today="2026-12-05")
+        st = await nl.tree_stats(q.model_copy(update={"expand": True}))
+        stats = Stats.from_dict(st)
+        groups, _, _ = expand_query(terms, st["variants"], stats)
+        old = await nl.tree_search(q.model_copy(update={"stats": stats.to_dict(), "groups": groups}))
+        async with client("nederland") as c:
+            new = (await c.get("/search", params={"q": "zwemmen concert"})).json()
+        return old["hits"], new["hits"]
+
+    old, new = asyncio.run(go())
+    assert [h["id"] for h in new] == [h["id"] for h in old]
+    assert all(abs(a["score"] - b["score"]) < 1e-5 for a, b in zip(new, old))
+    assert new[0]["id"] == "b0"  # rare in Den Bosch, common in Vught: the whole tree decides
+
+
+def test_spelling_variants_only_for_a_word_that_occurs_nowhere(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    _fill(nodes)
+
+    async def search(q):
+        async with client("nederland") as c:
+            return (await c.get("/search", params={"q": q})).json()
+
+    # "lezing" is in Den Bosch: Vught (without it) tried "leming", but that is not what was meant
+    res = asyncio.run(search("lezing"))
+    assert {h["id"] for h in res["hits"]} == {"b1", "b2", "b3"} and res["spelling"] == {}
+    # "concrt" is nowhere: its variant "concert" is used, and said
+    res = asyncio.run(search("concrt"))
+    assert {h["id"] for h in res["hits"]} == {"v0", "b0"} and res["spelling"] == {"concrt": ["concert"]}

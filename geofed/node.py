@@ -37,7 +37,7 @@ from .domain import Domain
 from .federation import Peer, Registry
 from .geocode import ReverseGeocoder
 from .geo import BBox, Region
-from .index import LocalIndex, Stats, tokenize
+from .index import LocalIndex, Stats, rescore, tokenize
 from .membership import Membership, MembershipError
 from .places import PlaceList, PlacesError
 from .settings import NodeSettings, SettingsError, SettingsIn
@@ -182,6 +182,7 @@ class Config:
 
 # ---------------------------------------------------------------- query expansion
 FUZZY_WEIGHT, COMPOUND_WEIGHT = 0.8, 0.5
+OVERSAMPLE = 3  # every level passes on its best 3·k: hits whose rank changes with the larger statistics
 
 
 def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: Stats,
@@ -454,30 +455,56 @@ class Node:
         return box is not None and self.cfg.region.intersects_bbox(box)
 
     async def tree_search(self, q: InternalQuery) -> dict:
-        """Phase 2: the best k hits of this node's tree."""
+        """The best hits of this node's tree, in one round trip.
+
+        A gemeente expands the query with its own words, scores with its own statistics and
+        returns its best OVERSAMPLE·k hits, each with what its score is made of, plus those
+        statistics. An aggregator adds up its children's statistics, scores every hit again
+        with them and passes on its best OVERSAMPLE·k; at the top that is the whole tree's
+        statistics, so scores compare across gemeenten. (With stats and groups given, the
+        older two-phase way: the coordinator already summed the statistics.)"""
+        two_phase = q.stats is not None or q.groups is not None
         if self.is_leaf:
             t0 = time.perf_counter()
+            mine = {self.id}
+            stats, groups, expanded, fuzzy = (Stats.from_dict(q.stats) if q.stats else None), q.groups, {}, {}
+            if not two_phase:
+                variants = self.index.variants(q.terms, mine) if q.terms else {}
+                stats = self.index.stats(list(q.terms) + [v for vs in variants.values() for v in vs], mine)
+                groups, expanded, fuzzy = expand_query(q.terms, variants, stats)
             hits = self.index.search(
-                q.terms, Stats.from_dict(q.stats) if q.stats else None, owners={self.id},
+                q.terms, stats, owners=mine,
                 bbox=BBox(*q.bbox) if q.bbox else None,
                 circle=tuple(q.circle) if q.circle else None,
                 near=tuple(q.near) if q.near else None,
-                half_life_km=q.half_life_km, k=q.k * 2,  # room for the duplicates merge_hits drops
-                groups=[[(t, w) for t, w in g] for g in q.groups] if q.groups else None,
+                half_life_km=q.half_life_km, k=q.k * OVERSAMPLE,
+                groups=[[(t, w) for t, w in g] for g in groups] if groups else None,
                 kind=q.kind, date_from=q.date_from, sort=q.sort,
                 today=dt.date.fromisoformat(q.today) if q.today else None, past_events=q.past_events,
-                area_in=self._area_meets(q))
+                area_in=self._area_meets(q), explain=not two_phase)
             for h in hits:
                 h["served_by"] = self.id
                 h["site_types"] = self.sites.types_of_doc(h.get("id", ""))  # overheid, nieuws, …
                 if not h.get("location"):
                     h["area"] = self.id  # about the whole gemeente
-            hits = merge_hits(hits, q.sort, q.k)  # one event found on several websites: once
-            return {"hits": hits, "nodes": {self.id: {
-                "status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1), "hits": len(hits)}}}
+            out = {"hits": merge_hits(hits, q.sort, q.k if two_phase else q.k * OVERSAMPLE),
+                   "nodes": {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1),
+                                       "hits": len(hits)}}}
+            if not two_phase:
+                out.update(stats=stats.to_dict(), expanded=expanded, fuzzy=fuzzy)
+            return out
         parts, nodes = await self._fan_out(q, "/internal/search")
-        return {"hits": merge_hits([h for part in parts for h in part["hits"]], q.sort, q.k),
-                "nodes": nodes}
+        if two_phase:
+            return {"hits": merge_hits([h for part in parts for h in part["hits"]], q.sort, q.k), "nodes": nodes}
+        stats, expanded, fuzzy = Stats(), {}, {}
+        for part in parts:
+            stats.merge(Stats.from_dict(part.get("stats") or {"n_docs": 0, "total_len": 0, "df": {}}))
+            for key, into in (("expanded", expanded), ("fuzzy", fuzzy)):
+                for t, ws in (part.get(key) or {}).items():
+                    into[t] = list(dict.fromkeys(into.get(t, []) + ws))
+        hits = rescored([h for part in parts for h in part["hits"]], q.terms, stats, fuzzy)
+        return {"hits": merge_hits(hits, q.sort, q.k * OVERSAMPLE), "nodes": nodes,
+                "stats": stats.to_dict(), "expanded": expanded, "fuzzy": fuzzy}
 
     async def search(self, q: str, bbox: BBox | None, circle, near, half_life_km: float,
                      k: int, timeout: float, kind: str | None = None, sort: str = "relevance",
@@ -494,16 +521,15 @@ class Node:
             kind=kind, sort=sort, today=today, date_from=today if upcoming else None,
             past_events=past_events)
 
-        # phase 1: statistics of the whole tree, then expand the query once for everyone
-        stats, groups, expanded, spelling = None, None, {}, {}
-        if terms:
-            st = await self.tree_stats(base.model_copy(update={"expand": True}))
-            stats = Stats.from_dict(st)
-            groups, expanded, spelling = expand_query(terms, st.get("variants", {}), stats)
-        # phase 2: the query
-        res = await self.tree_search(base.model_copy(update={
-            "stats": stats.to_dict() if stats else None, "groups": groups}))
-        nodes = res["nodes"]
+        # one round: every gemeente expands and scores itself, every level scores again with the
+        # statistics of its subtree, so here they are the whole tree's (see tree_search)
+        res = await self.tree_search(base)
+        nodes, stats = res["nodes"], Stats.from_dict(res["stats"])
+        expanded, spelling = summarize_expansion(terms, res.get("expanded", {}), res.get("fuzzy", {}), stats)
+        # the last scoring: only the variants the whole tree settled on (its most common ones)
+        hits = merge_hits(rescored(res["hits"], terms, stats, res.get("fuzzy", {}), allow=expanded), sort, k)
+        for h in hits:
+            h.pop("_m", None)
         return {
             "query": q, "terms": terms, "expanded": expanded, "spelling": spelling,
             "coordinator": self.id,
@@ -511,8 +537,43 @@ class Node:
             # the gemeenten that were asked, and whether any of them did not answer
             "nodes": nodes,
             "partial": any(v["status"] != "ok" for v in nodes.values()),
-            "hits": res["hits"],
+            "hits": hits,
         }
+
+
+def rescored(hits: list[dict], terms: list[str], stats: Stats, fuzzy: dict[str, list[str]],
+             allow: dict[str, list[str]] | None = None) -> list[dict]:
+    """The hits scored again with these statistics. A spelling variant only counts for a word
+    that occurs nowhere in them: a gemeente without the word looked for its variants, but
+    where the word itself exists elsewhere, that is what the query meant. allow (at the top):
+    per word only the variants the whole tree settled on, as one expansion for all would."""
+    skip = [set(fuzzy.get(t, [])) if stats.df.get(t, 0) else set() for t in terms]
+    only = [{t, *allow.get(t, [])} for t in terms] if allow is not None else None
+    out = []
+    for h in hits:
+        if "_m" not in h:
+            out.append(h)
+            continue
+        h["score"] = round(rescore(h, stats, skip, only), 6)
+        if h["score"] > 0 or not terms:
+            out.append(h)
+    return out
+
+
+def summarize_expansion(terms: list[str], expanded: dict[str, list[str]], fuzzy: dict[str, list[str]],
+                        stats: Stats, max_fuzzy: int = 3, max_compound: int = 5):
+    """What the search says it also looked for, from what the gemeenten used: spelling variants
+    only for a word that occurs nowhere, the most common first (as expand_query does)."""
+    df = lambda w: stats.df.get(w, 0)
+    out, spelling = {}, {}
+    for t in dict.fromkeys(terms):
+        fz = sorted((w for w in fuzzy.get(t, []) if df(w)), key=lambda w: (-df(w), w))[:max_fuzzy] if not df(t) else []
+        comp = sorted((w for w in expanded.get(t, []) if w not in set(fuzzy.get(t, []))), key=lambda w: (-df(w), w))[:max_compound]
+        if fz or comp:
+            out[t] = fz + comp
+        if fz:
+            spelling[t] = fz
+    return out, spelling
 
 
 def _same(h: dict) -> str:
