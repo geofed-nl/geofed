@@ -130,19 +130,44 @@ class Stream:
 GRID_DEG = 0.01  # spatial grid cell size in degrees: about 1.1 x 0.7 km here
 
 
+# ---- spelling variants: which words are close, and how close ------------
+# A word is a spelling variant of a query word when it starts with the same letter and is
+# within maxd edits of it (optimal string alignment: a letter put in, left out or changed,
+# or two neighbouring letters swapped, "advnet" → "advent"), or sounds the same in Dutch
+# (sound_key: "wijk"/"weik", "kerstmarkd"/"kerstmarkt", "Vugt"/"Vught"). Which of the
+# variants are the likely ones is edit_cost's: Dutch confusions and neighbouring keys cost less.
+
 def _within_edits(a: str, b: str, maxd: int) -> bool:
-    """Levenshtein distance between a and b is at most maxd (with early exit)."""
+    """The optimal string alignment distance between a and b (Levenshtein, plus a swap of two
+    neighbouring letters as one edit) is at most maxd (with early exit)."""
     if abs(len(a) - len(b)) > maxd:
         return False
-    prev = list(range(len(b) + 1))
+    before, prev = None, list(range(len(b) + 1))
     for i, ca in enumerate(a, 1):
         cur = [i]
         for j, cb in enumerate(b, 1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
-        if min(cur) > maxd:
+            d = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
+            if i > 1 and j > 1 and ca != cb and ca == b[j - 2] and a[i - 2] == cb:
+                d = min(d, before[j - 2] + 1)
+            cur.append(d)
+        if min(cur) > maxd:  # a later row is at least this, or the row before it plus one
             return False
-        prev = cur
+        before, prev = prev, cur
     return prev[-1] <= maxd
+
+
+_SOUNDS = [("sch", "s"), ("ch", "g"), ("ij", "ei"), ("y", "ei"), ("ou", "au"), ("z", "s"), ("v", "f")]
+SOUND = "~"  # sound keys are filed with this in front: no indexed word starts with it
+
+
+def sound_key(w: str) -> str:
+    """How a Dutch word sounds, roughly: words that are spelled differently but sound the same
+    get the same key (ij/ei/y, au/ou, g/ch, sch/s, s/z, f/v, d/t/dt at the end, aa/a and
+    other doubled letters)."""
+    for a, b in _SOUNDS:
+        w = w.replace(a, b)
+    w = re.sub(r"(dt|d)$", "t", w)
+    return re.sub(r"(.)\1+", r"\1", w)
 
 
 def _deletes(w: str) -> list[str]:
@@ -150,10 +175,62 @@ def _deletes(w: str) -> list[str]:
     return [w[:i] + w[i + 1:] for i in range(1, len(w))]
 
 
+def filing_keys(w: str) -> list[str]:
+    """The keys a word is filed under for spelling variants: its deletions and its sound."""
+    return _deletes(w) + [SOUND + sound_key(w)]
+
+
+CHEAP = 0.5      # a Dutch confusion, or a doubled letter put in or left out
+NEIGHBOUR = 0.75  # a letter changed into one next to it on the keyboard
+_CONFUSE = [("ij", "ei"), ("ij", "y"), ("ei", "y"), ("au", "ou"), ("ch", "g"), ("sch", "s"), ("s", "z"), ("f", "v")]
+_CONFUSE += [(b, a) for a, b in _CONFUSE]
+_AT_END = [("dt", "t"), ("dt", "d"), ("d", "t")]
+_AT_END += [(b, a) for a, b in _AT_END]
+_ROWS = ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+_NEAR = {(a, b) for r in _ROWS for a, b in zip(r, r[1:])}
+_NEAR |= {(u[i], d[i]) for u, d in zip(_ROWS, _ROWS[1:]) for i in range(len(d))}
+_NEAR |= {(b, a) for a, b in _NEAR}
+
+
+def edit_cost(a: str, b: str) -> float:
+    """How far apart two words are as typing or spelling mistakes go: optimal string alignment
+    where a Dutch confusion (ij/ei/y, au/ou, g/ch, sch/s, s/z, f/v, d/t/dt at the end) or a
+    doubled letter costs CHEAP, a key next to the right one NEIGHBOUR, anything else 1."""
+    la, lb = len(a), len(b)
+    D = [[0.0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(1, la + 1):
+        D[i][0] = D[i - 1][0] + (CHEAP if i > 1 and a[i - 1] == a[i - 2] else 1)
+    for j in range(1, lb + 1):
+        D[0][j] = D[0][j - 1] + (CHEAP if j > 1 and b[j - 1] == b[j - 2] else 1)
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            ca, cb = a[i - 1], b[j - 1]
+            twin_a = (i > 1 and a[i - 2] == ca) or (i < la and a[i] == ca)
+            twin_b = (j > 1 and b[j - 2] == cb) or (j < lb and b[j] == cb)
+            d = min(D[i - 1][j] + (CHEAP if twin_a else 1), D[i][j - 1] + (CHEAP if twin_b else 1),
+                    D[i - 1][j - 1] + (0 if ca == cb else NEIGHBOUR if (ca, cb) in _NEAR else 1))
+            if i > 1 and j > 1 and ca != cb and ca == b[j - 2] and a[i - 2] == cb:
+                d = min(d, D[i - 2][j - 2] + 1)
+            for x, y in _CONFUSE + (_AT_END if i == la and j == lb else []):
+                if a.endswith(x, 0, i) and b.endswith(y, 0, j):
+                    d = min(d, D[i - len(x)][j - len(y)] + CHEAP)
+            D[i][j] = d
+    return D[la][lb]
+
+
+SPELL_COST = 2.0  # one edit more weighs as much as a variant e² ≈ 7 times more common
+
+
+def spelling_score(word: str, variant: str, df: int, bonus: float = 0.0) -> float:
+    """How likely variant is what was meant by word (noisy channel): how common it is, times
+    how likely this mistake is (the cost of the edit), on a log scale; bonus: a known name."""
+    return math.log1p(df) - SPELL_COST * edit_cost(word, variant) + bonus
+
+
 def near_keys(t: str, maxd: int, alphabet: Iterable[str]) -> set[str]:
     """The keys to look up for words within maxd (1 or 2) edits of t: a word is a candidate if
     it is one of these keys or filed under one (see _Vocabulary). For one edit: t and its
-    deletions; for two, the query side first makes one edit of its own."""
+    deletions; for two, the query side first makes one edit of its own. And its sound key."""
     starts = {t}
     if maxd >= 2:
         for i in range(1, len(t) + 1):
@@ -164,15 +241,19 @@ def near_keys(t: str, maxd: int, alphabet: Iterable[str]) -> set[str]:
                     starts.add(head + c + tail[1:])        # a letter changed
             if tail:
                 starts.add(head + tail[1:])                # a letter left out
+            if len(tail) > 1 and tail[0] != tail[1]:
+                starts.add(head + tail[1] + tail[0] + tail[2:])  # two letters swapped
     keys = set(starts)
     for s in starts:
         keys.update(_deletes(s))
+    keys.add(SOUND + sound_key(t))
     return keys
 
 
 def close_to(t: str, cands: Iterable[str], maxd: int) -> set[str]:
-    """The candidates really within maxd edits of t, with its first letter."""
-    return {w for w in cands if w != t and w and w[0] == t[0] and _within_edits(t, w, maxd)}
+    """The candidates really within maxd edits of t or sounding the same, with its first letter."""
+    key = sound_key(t)
+    return {w for w in cands if w != t and w and w[0] == t[0] and (_within_edits(t, w, maxd) or sound_key(w) == key)}
 
 
 def compound_range(prefix: str) -> tuple[str, str]:
@@ -185,7 +266,7 @@ class _Vocabulary:
 
     * fuzzy: every word is filed under each of its one-letter deletions (SymSpell). Two
       words one edit apart share a key, so distance 1 is a few lookups; for distance 2
-      the query side first makes one edit of its own.
+      the query side first makes one edit of its own. And under its sound key (sound_key).
     * compound: a sorted list of the words and one of the words reversed, for prefix and
       suffix ranges with bisect. Words added since the last sort wait in a small set and
       are merged in by settle(), on the write path; words gone are skipped until then.
@@ -203,7 +284,7 @@ class _Vocabulary:
     def add(self, w: str) -> None:
         self.words.add(w)
         self.alphabet.update(w)
-        for k in _deletes(w):
+        for k in filing_keys(w):
             v = self.by_delete.get(k)
             if v is None:
                 self.by_delete[k] = w
@@ -216,7 +297,7 @@ class _Vocabulary:
 
     def remove(self, w: str) -> None:
         self.words.discard(w)
-        for k in _deletes(w):
+        for k in filing_keys(w):
             v = self.by_delete.get(k)
             if v == w:
                 del self.by_delete[k]
@@ -326,9 +407,11 @@ def pick_variants(terms: Iterable[str], longer, near, df, per_kind: int) -> dict
         compound = longer(t)
         fuzzy = near(t, maxd) - compound
         found = {}
-        for kind, words in (("fuzzy", fuzzy), ("compound", compound)):
-            ranked = sorted(((df(w), w) for w in words), reverse=True)
-            found.update({w: kind for n, w in ranked[:per_kind] if n})
+        # spelling variants: the likely ones first (spelling_score); compounds: the common ones
+        ranked = sorted(((spelling_score(t, w, df(w)), df(w), w) for w in fuzzy), reverse=True)
+        found.update({w: "fuzzy" for _, n, w in ranked[:per_kind] if n})
+        ranked = sorted(((df(w), w) for w in compound), reverse=True)
+        found.update({w: "compound" for n, w in ranked[:per_kind] if n})
         if found:
             out[t] = found
     return out

@@ -22,7 +22,10 @@ not inside other words: "Vughterstraat" (in Den Bosch) is not Vught.
 
 The list is fetched from PDOK by gemeentecode (CBS wijken en buurten, BAG woonplaatsen),
 checked against the whole country for names that occur more than once, and saved as
-places.json in the data dir, where the settings page edits it.
+places.json in the data dir, where the settings page edits it. With it the street names
+(BAG openbare ruimtes, from the Locatieserver). The words of all these names, and of the
+names of the sites in the crawl list, are preferred corrections for a misspelt query word
+("Helvort" → Helvoirt, see known_words).
 """
 from __future__ import annotations
 
@@ -37,6 +40,8 @@ CBS = "https://service.pdok.nl/cbs/wijkenbuurten/2024/wfs/v1_0"
 BAG = "https://service.pdok.nl/lv/bag/wfs/v2_0"
 STRONG_MENTIONS = 4
 LEAD_CHARS = 600
+LOCATIESERVER = "https://api.pdok.nl/bzk/locatieserver/search/v3_1"
+KNOWN_TTL = 60.0  # seconds: the words of the names are worked out again at most this often
 ENDINGS = r"(?:se|s|enaar|enaren|naar|naren)?"
 GENERIC = {  # buurt names that say nothing about where
     "centrum", "binnenstad", "noord", "zuid", "oost", "west", "midden", "dorp", "kern", "stad",
@@ -115,9 +120,11 @@ class PlaceList:
     def __init__(self, node, path: str | None):
         self.node = node
         self.path = Path(path) if path else None
-        self.data: dict = {"code": None, "gemeente": None, "names": [], "postcodes": [], "fetched": None}
+        self.data: dict = {"code": None, "gemeente": None, "names": [], "postcodes": [], "streets": [],
+                           "fetched": None}
         if self.path and self.path.exists():
             self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
+        self._known: tuple[float, frozenset[str]] = (0.0, frozenset())
 
     # ---- what is known
     def default_name(self) -> str:
@@ -128,6 +135,21 @@ class PlaceList:
 
     def names(self) -> list[dict]:
         return self.data["names"] or [{"name": self.default_name(), "strength": "strong", "source": "gemeente"}]
+
+    def known_words(self) -> frozenset[str]:
+        """The words of the region's names: its places (not those turned off), its streets and
+        the sites in its crawl list. A spelling variant that is one of them is preferred."""
+        at, words = self._known
+        if time.monotonic() - at < KNOWN_TTL:
+            return words
+        from .index import tokenize
+        names = [n["name"] for n in self.names() if n.get("strength") != "off"]
+        names += self.data.get("streets") or []
+        sites = getattr(self.node, "sites", None)
+        names += [x.get("name") or "" for x in (sites.sites.values() if sites else ())]
+        words = frozenset(w for n in names for w in tokenize(n) if len(w) >= 4)
+        self._known = (time.monotonic(), words)
+        return words
 
     def matcher(self) -> Matcher:
         return Matcher(self.names(), self.data.get("postcodes") or [])
@@ -157,6 +179,7 @@ class PlaceList:
         if not any(n["strength"] == "strong" for n in out):
             raise PlacesError("geef minstens één sterke naam, bijvoorbeeld de naam van de gemeente of plaats")
         self.data["names"] = out
+        self._known = (0.0, frozenset())
         if postcodes is not None:
             pcs = sorted({p.strip()[:4] for p in postcodes if p.strip()[:4].isdigit()})
             self.data["postcodes"] = pcs
@@ -219,10 +242,32 @@ class PlaceList:
                 names[k] = n
             elif k in names:
                 names[k]["strength"] = n["strength"]
-        self.data.update(code=code, gemeente=gemeente, names=list(names.values()),
-                         postcodes=postcodes, fetched=time.time())
+        streets = await self._streets(code)
+        self.data.update(code=code, gemeente=gemeente, names=list(names.values()), postcodes=postcodes,
+                         streets=self.data.get("streets") or [] if streets is None else streets, fetched=time.time())
+        self._known = (0.0, frozenset())
         self._save()
         return self.public()
+
+    async def _streets(self, code: str) -> list[str] | None:
+        """The municipality's street names (BAG openbare ruimtes) from the Locatieserver; None if it
+        could not be asked (the place names are fetched without them then)."""
+        base = getattr(getattr(self.node, "geocoder", None), "pdok", None) or LOCATIESERVER
+        out: set[str] = set()
+        try:
+            start, total = 0, 1
+            while start < total and start < 5000:
+                r = await self.node.http.get(f"{base}/free", timeout=30, params={
+                    "q": "*:*", "fq": ["type:weg", f"gemeentecode:{code[2:]}"], "fl": "straatnaam",
+                    "rows": 100, "start": start})
+                r.raise_for_status()
+                resp = r.json()["response"]
+                total = int(resp.get("numFound") or 0)
+                out.update(d["straatnaam"] for d in resp.get("docs") or [] if d.get("straatnaam"))
+                start += 100
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return None
+        return sorted(out)
 
     async def _woonplaatsen(self) -> list[str]:
         """BAG woonplaatsen whose middle lies in this node's region."""

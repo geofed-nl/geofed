@@ -14,7 +14,7 @@ Tables (words, buckets and documents are referred to by integer ids, so a postin
             The key orders a word's postings by freshness bucket and impact() key, for top-k
             pruning (pruned_rank); a search that scores every candidate reads the word's range
   terms     every indexed word with its document frequency and the word reversed (suffixes)
-  deletes   every word filed under each of its one-letter deletions (spelling variants)
+  deletes   every word filed under each of its one-letter deletions and its sound key (spelling variants)
   owners    per owner the number of documents and their total length
   buckets   per freshness bucket (see bucket_of) the number of documents
   meta      ref_len: the average length the impact keys were computed with
@@ -38,7 +38,7 @@ from collections import Counter
 from typing import Iterable, Iterator
 
 from .geo import BBox
-from .index import (COMPOUND_EXTRA, PRUNE_MIN, Doc, RWLock, Stats, Stream, _cell, _deletes, as_hit,
+from .index import (COMPOUND_EXTRA, PRUNE_MIN, SOUND, Doc, RWLock, Stats, Stream, _cell, as_hit, filing_keys, sound_key,
                     bucket_of, close_to, compound_range, date_low, dated_rank, doc_tokens, impact,
                     near_keys, pick_variants, pruned_rank, query_groups, rank)
 
@@ -232,6 +232,7 @@ class SqliteIndex:
         db.executescript(SCHEMA)
         db.execute(f"PRAGMA user_version = {VERSION}")
         self._ref = self._stored_ref(db)
+        self._file_sounds(db)
         row = db.execute("SELECT value FROM meta WHERE key = 'zdict'").fetchone()
         self._zdict: bytes | None = row[0] if row else None
         if old:
@@ -267,6 +268,17 @@ class SqliteIndex:
         zdict = b"".join(json.dumps(self._data(r[0])).encode() for r in rows)[-32768:]
         db.execute("INSERT INTO meta VALUES ('zdict', ?)", (zdict,))
         self._zdict = zdict
+
+    @staticmethod
+    def _file_sounds(db: sqlite3.Connection) -> None:
+        """An index made before sound keys (see index.sound_key): its words filed under them, once."""
+        if db.execute("SELECT 1 FROM meta WHERE key = 'sounds'").fetchone():
+            return
+        db.execute("BEGIN IMMEDIATE")
+        db.executemany("INSERT OR IGNORE INTO deletes VALUES (?,?)",
+                       ((SOUND + sound_key(t), i) for i, t in db.execute("SELECT id, term FROM terms").fetchall()))
+        db.execute("INSERT INTO meta VALUES ('sounds', 1)")
+        db.execute("COMMIT")
 
     @staticmethod
     def _stored_ref(db: sqlite3.Connection) -> float | None:
@@ -401,7 +413,7 @@ class SqliteIndex:
         for t in new:
             ids[t] = db.execute("INSERT INTO terms (term, df, rev) VALUES (?, 1, ?)", (t, t[::-1])).lastrowid
         if new:
-            db.executemany("INSERT OR IGNORE INTO deletes VALUES (?,?)", [(k, ids[t]) for t in new for k in _deletes(t)])
+            db.executemany("INSERT OR IGNORE INTO deletes VALUES (?,?)", [(k, ids[t]) for t in new for k in filing_keys(t)])
             db.executemany("INSERT OR IGNORE INTO alphabet VALUES (?)", [(c,) for c in set("".join(new))])
         return ids
 
@@ -453,7 +465,7 @@ class SqliteIndex:
         for part in _chunks(term_ids):
             gone += db.execute(f"SELECT id, term FROM terms WHERE df <= 0 AND id IN ({_marks(len(part))})", part).fetchall()
         if gone:
-            db.executemany("DELETE FROM deletes WHERE key = ? AND term = ?", [(k, i) for i, t in gone for k in _deletes(t)])
+            db.executemany("DELETE FROM deletes WHERE key = ? AND term = ?", [(k, i) for i, t in gone for k in filing_keys(t)])
             db.executemany("DELETE FROM terms WHERE id = ?", [(i,) for i, _ in gone])
         db.execute("UPDATE owners SET n = n - 1, total_len = total_len - ? WHERE owner = ?", (length, owner))
         db.execute("DELETE FROM owners WHERE owner = ? AND n <= 0", (owner,))
