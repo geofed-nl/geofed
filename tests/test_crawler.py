@@ -141,7 +141,7 @@ def test_merge_seeds_prefers_coordinates():
     assert len(m) == 1 and m[0].point == (51.65, 5.29) and m[0].categories == ["shop=bakery"]
 
 
-def test_writes_go_to_gemeente_nodes_only():
+def test_writes_go_to_crawl_nodes_only():
     nb = Peer("noord-brabant", "http://nb", Region(json.loads((ROOT / "regions" / "noord-brabant.geojson").read_text())),
               children=["vught", "s-hertogenbosch"])
     reg = Registry(nb, fail_after=0.3)
@@ -149,10 +149,10 @@ def test_writes_go_to_gemeente_nodes_only():
                Peer("s-hertogenbosch", "http://b", BOSCH, heartbeat=1).to_dict()])
     assert reg.owner_for_point(51.65, 5.29).id == "vught"
     assert reg.owner_for_point(51.70, 5.31).id == "s-hertogenbosch"
-    assert reg.owner_for_point(51.44, 5.47) is None              # Eindhoven: no gemeente node, the province never stores
+    assert reg.owner_for_point(51.44, 5.47) is None              # Eindhoven: no crawl node, the province never stores
     assert reg.leaves_under(nb) == ["vught", "s-hertogenbosch"]
     time.sleep(0.35)
-    assert reg.owner_for_point(51.65, 5.29).id == "vught"       # a gemeente that is down still owns its area
+    assert reg.owner_for_point(51.65, 5.29).id == "vught"       # a crawl node that is down still owns its area
 
 def test_the_kept_junk_verdicts_match_working_them_out_afresh():
     """is_junk and _in_junk are worked out once per element; they must say what the plain

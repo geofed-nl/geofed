@@ -94,9 +94,9 @@ class PinnedPlacer:
 
 
 class PlaceListPlacer:
-    """For a general website (nos.nl): a page counts only if it is about the gemeente by
-    the place list (places.py). It is placed at gemeente level, about the whole area;
-    events keep their own venue (point_ok) if it lies in the gemeente."""
+    """For a general website (nos.nl): a page counts only if it is about the node's region by
+    the place list (places.py). It is placed at region level, about the whole area;
+    events keep their own venue (point_ok) if it lies in the region."""
 
     def __init__(self, matcher, owns):
         self.matcher = matcher

@@ -170,7 +170,7 @@ def test_a_small_box_only_touches_documents_near_it():
     ix = open_index()
     words = ["kermis", "markt", "koor", "fiets", "molen"]
     docs = []
-    for i in range(20_000):  # spread over a gemeente of about 15 x 10 km; some without a position
+    for i in range(20_000):  # spread over a region of about 15 x 10 km; some without a position
         doc = {"id": str(i), "title": rnd.choice(words), "body": rnd.choice(words)}
         if i % 10:
             doc["location"] = {"lat": rnd.uniform(51.60, 51.70), "lon": rnd.uniform(5.20, 5.40)}

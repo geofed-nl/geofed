@@ -2,10 +2,13 @@
 
 Two kinds of node:
 
-* **Gemeente nodes** (leaves) hold an index: the documents located in their region.
+* **Crawl nodes** (leaves) hold an index: the documents located in their region.
 * **Aggregator nodes** (a province, a country) hold no documents. They list their
   child regions, and a search on them asks every child for results, live, each time.
   A child can itself be an aggregator, so Nederland → Noord-Brabant → Vught works.
+
+The role is "crawl" or "aggregator". "gemeente", the crawl node's role before, is still
+accepted (from GEOFED_ROLE and from peers that run an older version) and read as "crawl".
 
 Membership uses a small gossip protocol: every node keeps a heartbeat counter
 that it bumps each round, and pushes its view of all peers to a few random
@@ -27,6 +30,18 @@ from dataclasses import dataclass, field
 
 from .geo import BBox, Region
 
+CRAWL, AGGREGATOR = "crawl", "aggregator"
+ROLES = (CRAWL, AGGREGATOR)
+OLD_ROLES = {"gemeente": CRAWL}  # names of before, still accepted
+
+
+def role_of(role: str | None, has_children: bool = False) -> str:
+    """A role as given (by GEOFED_ROLE or a peer) → "crawl" or "aggregator". Empty: an
+    aggregator if it has children, else a crawl node. An unknown role is kept as it is."""
+    if not role:
+        return AGGREGATOR if has_children else CRAWL
+    return OLD_ROLES.get(role, role)
+
 
 @dataclass
 class Peer:
@@ -38,14 +53,14 @@ class Peer:
     extent: BBox | None = None  # bbox of the data the peer actually holds
     doc_count: int = 0
     children: list[str] = field(default_factory=list)  # aggregators: ids of the regions below
-    role: str = ""  # "gemeente" (holds an index) or "aggregator"; "" = infer from children
+    role: str = ""  # "crawl" (holds an index) or "aggregator"; "" = infer from children
     parent: str = ""  # the address of the aggregator this node asked to join ("" = none)
     region_v: str = ""  # the version of the peer's current outline (as gossip says)
     outline_v: str = ""  # the version of the outline held here ("" = only its bounding box so far)
     label: str = ""  # the region's name as gossip says, until the outline is here
     source: str = ""  # a node that told us about this peer: a second place to fetch the outline
     retry_at: float = 0.0  # fetching the outline failed: not again before this (monotonic)
-    # a gemeente's index version: (when it started, in ms; writes since). It only goes up, also
+    # a crawl node's index version: (when it started, in ms; writes since). It only goes up, also
     # over a restart; (0, 0) = not known. Result caches use it (see Node.search)
     index_v: tuple[int, int] = (0, 0)
 
@@ -58,7 +73,7 @@ class Peer:
         return False
 
     def __post_init__(self) -> None:
-        self.role = self.role or ("aggregator" if self.children else "gemeente")
+        self.role = role_of(self.role, bool(self.children))
         if not self.region_v:  # made from a full outline
             self.region_v = self.outline_v = region_version(self.region.geojson)
 
@@ -73,7 +88,7 @@ class Peer:
 
     @property
     def is_leaf(self) -> bool:
-        return self.role == "gemeente"
+        return self.role == CRAWL
 
     @property
     def name(self) -> str:
@@ -156,7 +171,7 @@ class Registry:
             p.extent = BBox(*e["extent"]) if e.get("extent") else None
             p.doc_count = e.get("doc_count", 0)
             p.children = list(e.get("children") or [])
-            p.role = e.get("role") or ("aggregator" if p.children else "gemeente")
+            p.role = role_of(e.get("role"), bool(p.children))
             p.parent = e.get("parent") or ""
             p.newer_index(e.get("index_v"))
 
@@ -186,7 +201,7 @@ class Registry:
         return sorted((p for p in self.peers.values() if p.is_leaf), key=lambda p: p.id)
 
     def leaves_under(self, p: Peer, _seen: set[str] | None = None) -> list[str]:
-        """Ids of the gemeente nodes in p's subtree (p itself if it is one). Unknown children
+        """Ids of the crawl nodes in p's subtree (p itself if it is one). Unknown children
         are skipped; a cycle in the configuration cannot loop forever."""
         seen = _seen if _seen is not None else set()
         if p.id in seen:
@@ -200,9 +215,9 @@ class Registry:
                 out += self.leaves_under(self.peers[c], seen)
         return out
 
-    # ---- which gemeente a location belongs to ---------------------------
+    # ---- which crawl node a location belongs to ------------------------
     def owner_for_point(self, lat: float, lon: float) -> Peer | None:
-        """The gemeente whose region contains the point (the smallest, should outlines
-        overlap), alive or not. None when no gemeente covers it: aggregators never store."""
+        """The crawl node whose region contains the point (the smallest, should outlines
+        overlap), alive or not. None when no crawl node covers it: aggregators never store."""
         inside = [p for p in self.leaves() if p.region.contains(lat, lon)]
         return min(inside, key=lambda p: (p.region.area, p.id)) if inside else None

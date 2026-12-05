@@ -39,8 +39,8 @@ def main() -> None:
     c = sub.add_parser("crawl", help="discover + crawl + index")
     c.add_argument("config")
     c.add_argument("--seeds", help="use a seeds file from `discover` instead of discovering again")
-    c.add_argument("--node", help="URL of the gemeente node this config belongs to (not a province: "
-                                  "a gemeente crawls for itself)")
+    c.add_argument("--node", help="URL of the crawl node this config belongs to (not a province: "
+                                  "each crawl node crawls for itself)")
     c.add_argument("--out", help="write documents to a JSONL file instead")
     c.add_argument("--max-sites", type=int)
     c.add_argument("--max-pages", type=int, help="pages per site")
@@ -132,8 +132,8 @@ def main() -> None:
         print(f"  {s.indexed:4d} pages  {'local ' if s.local else 'mention'}  {s.host}")
 
 
-def check_node(url: str, gemeente: str | None) -> str | None:
-    """A crawl indexes into the node of the gemeente it is for, and only that one.
+def check_node(url: str, node_id: str | None) -> str | None:
+    """A crawl indexes into the crawl node it is for, and only that one.
     Returns what is wrong, or None. A province (aggregator) node never takes documents."""
     try:
         h = httpx.get(f"{url.rstrip('/')}/health", timeout=10).json()
@@ -141,11 +141,11 @@ def check_node(url: str, gemeente: str | None) -> str | None:
         return f"cannot reach the node at {url}: {exc}"
     if h.get("type") == "aggregator":
         return (f"{h['id']!r} at {url} is an aggregator (a province or the country): it holds no "
-                f"documents and does not crawl for its gemeenten. Use the node of gemeente "
-                f"{gemeente or '…'} instead")
-    if gemeente and h.get("id") != gemeente:
-        return (f"this config is for gemeente {gemeente!r}, but the node at {url} is {h.get('id')!r}; "
-                "each gemeente crawls into its own node")
+                f"documents and does not crawl for the crawl nodes below it. Use the crawl node "
+                f"{node_id or '…'} instead")
+    if node_id and h.get("id") != node_id:
+        return (f"this config is for crawl node {node_id!r}, but the node at {url} is {h.get('id')!r}; "
+                "each crawl node crawls into its own index")
     try:
         s = httpx.get(f"{url.rstrip('/')}/admin/session", headers=node_headers(), timeout=10).json()
     except (httpx.HTTPError, ValueError):

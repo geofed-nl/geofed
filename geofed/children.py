@@ -1,6 +1,6 @@
 """The child regions of an aggregator node, editable at runtime.
 
-Each entry is a region directly below this one: a gemeente, or another aggregator.
+Each entry is a region directly below this one: a crawl node, or another aggregator.
 The list is saved in the aggregator's data dir (children.json); GEOFED_CHILDREN only
 seeds it the first time. A child's address normally comes from gossip; an entry can
 also carry a URL, so a child that has not joined the gossip yet can still be asked.
@@ -34,9 +34,9 @@ class ChildError(ValueError):
 
 
 def default_name(cid: str) -> str:
-    """'sint-michielsgestel' → 'Gemeente Sint-Michielsgestel' (until the node tells its own name)."""
+    """'sint-michielsgestel' → 'Sint-Michielsgestel' (until the node tells its own name)."""
     special = {"s-hertogenbosch": "'s-Hertogenbosch"}
-    return "Gemeente " + special.get(cid, "-".join(w.capitalize() for w in cid.split("-")))
+    return special.get(cid, "-".join(w.capitalize() for w in cid.split("-")))
 
 
 class ChildManager:

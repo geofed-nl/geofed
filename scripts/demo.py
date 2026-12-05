@@ -1,9 +1,9 @@
 """Start a small Dutch federation on localhost:
 
     nederland (:8001)            aggregator: asks Noord-Brabant
-    └─ noord-brabant (:8002)     aggregator: asks its gemeenten
-       ├─ s-hertogenbosch (:8003)  gemeente: holds an index
-       └─ vught (:8004)            gemeente: holds an index
+    └─ noord-brabant (:8002)     aggregator: asks its crawl nodes
+       ├─ s-hertogenbosch (:8003)  crawl node: holds an index
+       └─ vught (:8004)            crawl node: holds an index
 
     python scripts/demo.py --keep --data ./data   # keep documents and site lists between runs
     python scripts/demo.py                        # start, show the tree, run a query, stop
@@ -20,8 +20,8 @@ from pathlib import Path
 import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
-# (node id, port, child regions). Only nodes without children (gemeenten) store documents.
-# Noord-Brabant also lists gemeenten that have no node running yet: they show as offline on
+# (node id, port, child regions). Only nodes without children (crawl nodes) store documents.
+# Noord-Brabant also lists crawl nodes that are not running yet: they show as offline on
 # its status page until someone starts them. After the first run the province keeps its own
 # list (data/noord-brabant/children.json), edited on the status page.
 PLANNED = ["boxtel", "sint-michielsgestel", "heusden", "oisterwijk", "tilburg", "eindhoven",

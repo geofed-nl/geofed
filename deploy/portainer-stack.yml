@@ -58,7 +58,7 @@ services:
     environment:
       GEOFED_DOMAIN: geofed.nl
       GEOFED_URL: https://vught.noord-brabant.geofed.nl
-      GEOFED_ROLE: gemeente
+      GEOFED_ROLE: crawl
       GEOFED_REGION: regions/vught.geojson   # the PDOK outline in the copied data wins over this
       GEOFED_ADMIN_PASSWORD: ${VUGHT_PASSWORD}
     volumes: [vught-data:/data]

@@ -1,10 +1,10 @@
-"""The places of a gemeente, and when a page is about them.
+"""The places in a crawl node's region, and when a page is about them.
 
-A gemeente node knows its places by name: the gemeente itself, its woonplaatsen (BAG) and
-its wijken and buurten (CBS), plus names its operator adds (a castle, a lake). They are
-used to pick, from a general website (nos.nl, bd.nl), only the articles about this gemeente.
-Everything stays at gemeente level: a name decides *whether* a page is about the gemeente,
-not where in it the page is placed.
+A crawl node knows its places by name. For a region that is a gemeente: the gemeente
+itself, its woonplaatsen (BAG) and its wijken and buurten (CBS), plus names its operator
+adds (a castle, a lake). They are used to pick, from a general website (nos.nl, bd.nl),
+only the articles about this region. Everything stays at region level: a name decides
+*whether* a page is about the region, not where in it the page is placed.
 
 Each name is
   strong  the gemeente and woonplaatsen with a name of their own: "Vught", "Helvoirt"
@@ -12,10 +12,10 @@ Each name is
           they only count next to a strong name
   off     ignored ("Centrum")
 
-A page is about the gemeente if
+A page is about the region if
   * a strong name is in its title or opening, or
   * strong names are mentioned at least STRONG_MENTIONS times (not a passing mention), or
-  * it gives a postcode of the gemeente, or
+  * it gives a postcode of the region, or
   * a weak name is in its title or opening and a strong name anywhere.
 Names match as whole words, with the endings Dutch adds ("Vughtse", "Vughtenaren"), but
 not inside other words: "Vughterstraat" (in Den Bosch) is not Vught.
@@ -73,7 +73,7 @@ def _slug(name: str) -> str:
 
 
 class Matcher:
-    """Is this page about the gemeente? (see the module docstring)"""
+    """Is this page about the region? (see the module docstring)"""
 
     def __init__(self, names: list[dict], postcodes: list[str]):
         self.strong = [(n["name"], _pattern(n["name"])) for n in names if n.get("strength") == "strong"]
@@ -155,7 +155,7 @@ class PlaceList:
             seen.add(name.lower())
             out.append({"name": name, "strength": strength, "source": n.get("source") or "eigen"})
         if not any(n["strength"] == "strong" for n in out):
-            raise PlacesError("geef minstens één sterke naam, bijvoorbeeld de naam van de gemeente")
+            raise PlacesError("geef minstens één sterke naam, bijvoorbeeld de naam van de gemeente of plaats")
         self.data["names"] = out
         if postcodes is not None:
             pcs = sorted({p.strip()[:4] for p in postcodes if p.strip()[:4].isdigit()})

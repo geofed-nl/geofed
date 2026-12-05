@@ -1,7 +1,7 @@
 """A geofed node: HTTP API, gossip loop, write routing and federated search.
 
 Two kinds of node:
-* a gemeente node holds an index (GEOFED_REGION = the municipality's outline):
+* a crawl node holds an index (GEOFED_REGION = its region's outline, e.g. a municipality):
       GEOFED_NODE_ID=vught GEOFED_REGION=regions/vught.geojson uvicorn geofed.server:app --port 8004
 * an aggregator node holds no documents; it lists the regions below it and asks them,
   live, on every search (GEOFED_REGION is only its outline on the map):
@@ -35,7 +35,7 @@ from .area import AreaError, AreaStore
 from .admin import COOKIE, SESSION_HOURS, Admin
 from .children import ChildError, ChildIn, ChildManager
 from .domain import Domain
-from .federation import Peer, Registry
+from .federation import AGGREGATOR, CRAWL, ROLES, Peer, Registry, role_of
 from .geocode import GEOCODERS, PDOK, ReverseGeocoder
 from .geo import BBox, Region
 from .nodedb import NodeDB
@@ -123,7 +123,7 @@ class Gossip(BaseModel):
 
 
 class Changed(BaseModel):
-    """Index versions pushed up by a child: {gemeente id: [boot ms, writes]}."""
+    """Index versions pushed up by a child: {crawl node id: [boot ms, writes]}."""
     changes: dict[str, list[int]] = Field(default_factory=dict, max_length=10_000)
 
 
@@ -142,7 +142,7 @@ class Config:
         self.geocoder = e("GEOFED_GEOCODER", "pdok")
         if self.geocoder not in GEOCODERS:
             raise ValueError(f"GEOFED_GEOCODER must be one of {', '.join(GEOCODERS)}")
-        self.index_backend = e("GEOFED_INDEX", "memory")  # "memory" or "sqlite" (large gemeenten)
+        self.index_backend = e("GEOFED_INDEX", "memory")  # "memory" or "sqlite" (large crawl nodes)
         if self.index_backend not in BACKENDS:
             raise ValueError(f"GEOFED_INDEX must be one of {', '.join(BACKENDS)}")
         self.node_id = e("GEOFED_NODE_ID") or derived or self._lasting_id()
@@ -156,18 +156,19 @@ class Config:
         self.seeds = [s.strip() for s in e("GEOFED_SEEDS", "").split(",") if s.strip()]
         # aggregator nodes: the ids of the regions directly below this one
         self.children = [c.strip() for c in e("GEOFED_CHILDREN", "").split(",") if c.strip()]
-        # "gemeente" holds an index; "aggregator" holds none and asks its children. Fixed at
+        # "crawl" holds an index; "aggregator" holds none and asks its children. Fixed at
         # startup: an aggregator whose last child is removed is still an aggregator.
-        self.role = e("GEOFED_ROLE") or ("aggregator" if self.children else "gemeente")
-        if self.role not in ("gemeente", "aggregator"):
-            raise ValueError("GEOFED_ROLE must be 'gemeente' or 'aggregator'")
+        # ("gemeente", the crawl node's role before, still works.)
+        self.role = role_of(e("GEOFED_ROLE"), bool(self.children))
+        if self.role not in ROLES:
+            raise ValueError("GEOFED_ROLE must be 'crawl' or 'aggregator'")
         # aggregators keep their editable list of children here (GEOFED_CHILDREN seeds it once)
         self.children_file = e("GEOFED_CHILDREN_FILE") or (
             os.path.join(self.data_dir, "children.json") if self.data_dir else None)
         self.gossip_interval = float(e("GEOFED_GOSSIP_INTERVAL", "1.0"))
         self.fail_after = float(e("GEOFED_FAIL_AFTER", "5.0"))
         self.timeout = float(e("GEOFED_TIMEOUT", "2.0"))
-        # searches answered from memory while no gemeente below changed (0: none)
+        # searches answered from memory while no crawl node below changed (0: none)
         self.result_cache = int(e("GEOFED_RESULT_CACHE", "256"))
         self.sites_file = None if self.role == "aggregator" else e("GEOFED_SITES_FILE") or (
             os.path.join(self.data_dir, "sites.json") if self.data_dir else None)
@@ -233,7 +234,7 @@ def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: S
 class Node:
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        # only gemeente nodes keep documents; an aggregator's index stays empty and in memory
+        # only crawl nodes keep documents; an aggregator's index stays empty and in memory
         # an aggregator stores nothing: always the (empty) in-memory index
         self.index = (LocalIndex(None) if cfg.role == "aggregator"
                       else open_index(cfg.data_dir, cfg.index_backend))
@@ -248,8 +249,8 @@ class Node:
                                      cfg.children if cfg.role == "aggregator" else [])
         self.http: httpx.AsyncClient | None = None
         self.latency = Latency()  # each child's recent answer times, to stop waiting for a slow one
-        # ---- result cache (see search): keyed by the index versions of the gemeenten asked
-        self._boot_ms = time.time_ns() // 1_000_000  # so a restarted gemeente's versions are higher
+        # ---- result cache (see search): keyed by the index versions of the crawl nodes asked
+        self._boot_ms = time.time_ns() // 1_000_000  # so a restarted crawl node's versions are higher
         self._loop: asyncio.AbstractEventLoop | None = None  # where index writes are announced
         self._results: OrderedDict[str, tuple[float, dict]] = OrderedDict()
         self._announced: dict[str, tuple[int, int]] = {}  # index versions still to tell the parents
@@ -263,7 +264,7 @@ class Node:
                                         cfg.geocoder, os.environ.get("GEOFED_PDOK", PDOK),
                                         db=NodeDB.beside(cfg.sites_file) if cfg.sites_file else None)
         self.membership = Membership(self, cfg.parent_file)
-        # the gemeente's place names: which articles of general websites are about it (places.py)
+        # the place names of this node's region: which articles of general websites are about it (places.py)
         self.places = PlaceList(self, os.path.join(cfg.data_dir, "places.json") if cfg.data_dir else None)
         self.sites = SiteManager(self, cfg.sites_file)
         self.sites.sync()  # the config's seeds into the list (once), and an entry for unclaimed documents
@@ -274,7 +275,7 @@ class Node:
 
     @property
     def is_leaf(self) -> bool:
-        return self.cfg.role == "gemeente"
+        return self.cfg.role == CRAWL
 
     @property
     def ready(self) -> bool:
@@ -286,7 +287,7 @@ class Node:
         if self.is_leaf:
             self.registry.me.extent = self.index.extent(self.id)
             self.registry.me.doc_count = self.index.count({self.id})
-        else:  # for the map: the documents held by the gemeenten below
+        else:  # for the map: the documents held by the crawl nodes below
             reg = self.registry
             self.registry.me.doc_count = sum(reg.peers[i].doc_count for i in reg.leaves_under(reg.me))
 
@@ -338,9 +339,10 @@ class Node:
         await asyncio.gather(*(one(p) for p in self.registry.outdated()[:at_once]))
 
     # ---- writes -------------------------------------------------------
-    # A gemeente node indexes only what lies in its own gemeente; it does not pass documents on
-    # to other nodes. Aggregators accept no documents at all. So whoever crawls for a gemeente
-    # has to do it on that gemeente's node: a province cannot crawl on its gemeenten's behalf.
+    # A crawl node indexes only what lies in its own region; it does not pass documents on
+    # to other nodes. Aggregators accept no documents at all. So whoever crawls for a region
+    # has to do it on that region's crawl node: a province cannot crawl on behalf of the
+    # crawl nodes below it.
     def accepts(self, doc: dict) -> str | None:
         """None if this node stores the document, else the reason it does not."""
         if not self.is_leaf:
@@ -348,13 +350,13 @@ class Node:
         if not self.ready:
             return "not set up: choose this node's region on its settings page first"
         if self.sites.is_excluded(doc.get("url")):
-            return "excluded"  # removed from this gemeente's sites
+            return "excluded"  # removed from this node's sites
         loc = doc.get("location")
         if not loc:
-            return None  # no location: it was sent here, so it belongs to this gemeente
+            return None  # no location: it was sent here, so it belongs to this node
         owner = self.registry.owner_for_point(loc["lat"], loc["lon"])
         if owner is None or owner.id != self.id:
-            return f"belongs to {owner.id}" if owner else "outside every gemeente"
+            return f"belongs to {owner.id}" if owner else "outside every crawl node"
         return None
 
     async def ingest(self, docs: list[dict], adopt: bool = True) -> dict:
@@ -380,7 +382,7 @@ class Node:
         return result
 
     async def delete_everywhere(self, doc_id: str) -> dict:
-        """Remove a document from this gemeente's index (the only place it is kept)."""
+        """Remove a document from this crawl node's index (the only place it is kept)."""
         return {self.id: await self.delete_docs([doc_id]) == 1} if self.is_leaf else {}
 
     async def delete_docs(self, ids: list[str]) -> int:
@@ -392,7 +394,7 @@ class Node:
         return removed
 
     # ---- index versions: what the result cache keys on ------------------
-    # A gemeente's index version goes up with every write. It tells its parents at once (they
+    # A crawl node's index version goes up with every write. It tells its parents at once (they
     # tell theirs), so a node never answers from its cache with results from before a write
     # below it; gossip carries the versions too, for a push that did not arrive.
     def _index_changed(self, version: int) -> None:
@@ -444,9 +446,9 @@ class Node:
                 self._announce(node_id, p.index_v)
 
     def _cache_key(self, q: InternalQuery) -> str | None:
-        """What a search's answer depends on: the query, and which gemeenten it reaches with their
+        """What a search's answer depends on: the query, and which crawl nodes it reaches with their
         index versions (and which children could not be asked). None: not known well enough to
-        cache (a child or gemeente not in gossip yet, or one without a version)."""
+        cache (a child or crawl node not in gossip yet, or one without a version)."""
         reg = self.registry
         if self.is_leaf:
             parts = [[self.id, list(reg.me.index_v)]]
@@ -469,9 +471,9 @@ class Node:
 
     # ---- federated search ----------------------------------------------
     # A search runs in two phases over the tree below this node: (1) term statistics, summed
-    # over every gemeente so BM25 scores compare across regions, (2) the query itself, each
-    # gemeente returning its top k and each aggregator passing on the best k of its children.
-    # Nothing is cached: every search asks the gemeenten again.
+    # over every crawl node so BM25 scores compare across regions, (2) the query itself, each
+    # crawl node returning its top k and each aggregator passing on the best k of its children.
+    # Nothing is cached: every search asks the crawl nodes again.
     async def _call(self, url: str, path: str, body: dict | None, timeout: float):
         """POST (or GET without a body). Returns (status, payload, ms)."""
         t0 = time.perf_counter()
@@ -508,11 +510,11 @@ class Node:
     async def _ask(self, cid: str, url: str, endpoint: str, body: dict, timeout: float):
         """Ask one child, like _call, but without waiting much longer than it usually takes:
         after its usual time ask once more (whichever answer comes first counts), after twice
-        that give up and call it "slow" (see Latency). Only for a gemeente: an aggregator
-        child stops waiting for its own slow gemeenten, and so answers in time by itself;
-        giving up on it sooner would lose all its gemeenten for one."""
+        that give up and call it "slow" (see Latency). Only for a crawl node: an aggregator
+        child stops waiting for its own slow crawl nodes, and so answers in time by itself;
+        giving up on it sooner would lose all its crawl nodes for one."""
         p = self.registry.peers.get(cid)
-        if p is None or p.role != "gemeente":
+        if p is None or p.role != CRAWL:
             return await self._call(url, endpoint, body, timeout)
         hedge, give_up = self.latency.deadlines(cid, timeout)
         t0 = time.perf_counter()
@@ -612,13 +614,13 @@ class Node:
         return {**stats.to_dict(), "variants": variants, "nodes": nodes}
 
     def _area_meets(self, q: InternalQuery) -> bool:
-        """Does this gemeente's area meet the query's bbox or circle? (documents without a
-        position are about the whole gemeente)"""
+        """Does this node's region meet the query's bbox or circle? (documents without a
+        position are about the whole region)"""
         box = BBox(*q.bbox) if q.bbox else BBox.around(*q.circle) if q.circle else None
         return box is not None and self.cfg.region.intersects_bbox(box)
 
     def _leaf_search(self, q: InternalQuery) -> dict:
-        """This gemeente's part of a search (see tree_search)."""
+        """This crawl node's part of a search (see tree_search)."""
         two_phase = q.stats is not None or q.groups is not None
         t0 = time.perf_counter()
         mine = {self.id}
@@ -641,7 +643,7 @@ class Node:
             h["served_by"] = self.id
             h["site_types"] = self.sites.types_of_doc(h.get("id", ""))  # overheid, nieuws, …
             if not h.get("location"):
-                h["area"] = self.id  # about the whole gemeente
+                h["area"] = self.id  # about the node's whole region
         out = {"hits": merge_hits(hits, q.sort, q.k if two_phase else q.k * OVERSAMPLE),
                "nodes": {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1),
                                    "hits": len(hits)}}}
@@ -652,11 +654,11 @@ class Node:
     async def tree_search(self, q: InternalQuery) -> dict:
         """The best hits of this node's tree, in one round trip.
 
-        A gemeente expands the query with its own words, scores with its own statistics and
+        A crawl node expands the query with its own words, scores with its own statistics and
         returns its best OVERSAMPLE·k hits, each with what its score is made of, plus those
         statistics. An aggregator adds up its children's statistics, scores every hit again
         with them and passes on its best OVERSAMPLE·k; at the top that is the whole tree's
-        statistics, so scores compare across gemeenten. (With stats and groups given, the
+        statistics, so scores compare across crawl nodes. (With stats and groups given, the
         older two-phase way: the coordinator already summed the statistics.)"""
         two_phase = q.stats is not None or q.groups is not None
         if self.is_leaf:  # scoring is CPU work: in a worker thread, so the loop keeps answering
@@ -679,7 +681,7 @@ class Node:
     async def search(self, q: str, bbox: BBox | None, circle, near, half_life_km: float,
                      k: int, timeout: float, kind: str | None = None, sort: str = "relevance",
                      upcoming: bool = False, past_events: bool = False, if_none_match: str | None = None) -> dict:
-        """The search, answered from the result cache while no gemeente it reaches has changed.
+        """The search, answered from the result cache while no crawl node it reaches has changed.
         "etag" in the answer: its cache key (None: not cacheable); with if_none_match equal to
         it, {"not_modified": True, "etag": …} instead, without searching."""
         self._loop = asyncio.get_running_loop()
@@ -713,7 +715,7 @@ class Node:
         return out
 
     async def _search(self, base: InternalQuery, q: str, terms: list[str], sort: str, k: int, t0: float) -> dict:
-        # one round: every gemeente expands and scores itself, every level scores again with the
+        # one round: every crawl node expands and scores itself, every level scores again with the
         # statistics of its subtree, so here they are the whole tree's (see tree_search)
         res = await self.tree_search(base)
         nodes, stats = res["nodes"], Stats.from_dict(res["stats"])
@@ -726,7 +728,7 @@ class Node:
             "query": q, "terms": terms, "expanded": expanded, "spelling": spelling,
             "coordinator": self.id,
             "took_ms": round((time.perf_counter() - t0) * 1000, 1),
-            # the gemeenten that were asked, and whether any of them did not answer
+            # the crawl nodes that were asked, and whether any of them did not answer
             "nodes": nodes,
             "partial": any(v["status"] != "ok" for v in nodes.values()),
             "hits": hits,
@@ -736,7 +738,7 @@ class Node:
 def rescored(hits: list[dict], terms: list[str], stats: Stats, fuzzy: dict[str, list[str]],
              allow: dict[str, list[str]] | None = None) -> list[dict]:
     """The hits scored again with these statistics. A spelling variant only counts for a word
-    that occurs nowhere in them: a gemeente without the word looked for its variants, but
+    that occurs nowhere in them: a crawl node without the word looked for its variants, but
     where the word itself exists elsewhere, that is what the query meant. allow (at the top):
     per word only the variants the whole tree settled on, as one expansion for all would."""
     skip = [set(fuzzy.get(t, [])) if stats.df.get(t, 0) else set() for t in terms]
@@ -754,7 +756,7 @@ def rescored(hits: list[dict], terms: list[str], stats: Stats, fuzzy: dict[str, 
 
 def summarize_expansion(terms: list[str], expanded: dict[str, list[str]], fuzzy: dict[str, list[str]],
                         stats: Stats, max_fuzzy: int = 3, max_compound: int = 5):
-    """What the search says it also looked for, from what the gemeenten used: spelling variants
+    """What the search says it also looked for, from what the crawl nodes used: spelling variants
     only for a word that occurs nowhere, the most common first (as expand_query does)."""
     df = lambda w: stats.df.get(w, 0)
     out, spelling = {}, {}
@@ -849,7 +851,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     @app.get("/health")
     def health():
-        return {"id": node.id, "type": "gemeente" if node.is_leaf else "aggregator",
+        return {"id": node.id, "type": CRAWL if node.is_leaf else AGGREGATOR,
                 "children": node.children.ids, "docs": node.index.count({node.id}),
                 "peers_alive": len(node.registry.alive())}
 
@@ -932,13 +934,13 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     @app.post("/federation/changed")
     async def changed(c: Changed):
-        """A gemeente below wrote to its index: what this node cached for it is out of date."""
+        """A crawl node below wrote to its index: what this node cached for it is out of date."""
         node._loop = asyncio.get_running_loop()
         node.changed_below(c.changes)
-        await node._parents_heard()  # and on up, before the gemeente's write returns
+        await node._parents_heard()  # and on up, before the crawl node's write returns
         return {"ok": True}
 
-    # -- the gemeente's place names (places.py): which articles of general websites count
+    # -- the place names of the node's region (places.py): which articles of general websites count
     def leaf_only():
         if not node.is_leaf:
             raise HTTPException(400, f"{node.id!r} is an aggregator: it has no place list")
@@ -992,7 +994,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     @app.get("/federation/route")
     def route(lat: float, lon: float):
-        p = node.registry.owner_for_point(lat, lon)  # the gemeente that stores documents here
+        p = node.registry.owner_for_point(lat, lon)  # the crawl node that stores documents here
         return {"owner": p.id if p else None, "url": p.url if p else None}
 
     @app.get("/federation/status")
@@ -1003,7 +1005,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     # -- an aggregator's child regions
     def aggregator_only():
         if node.is_leaf:
-            raise HTTPException(400, f"{node.id!r} is a gemeente node; it has no child regions")
+            raise HTTPException(400, f"{node.id!r} is a crawl node; it has no child regions")
 
     @app.get("/children")
     def list_children():
@@ -1041,30 +1043,30 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         except KeyError:
             raise HTTPException(404, f"{cid!r} is not a child of {node.id!r}")
 
-    # -- documents: only a gemeente node takes them, and only for its own gemeente
-    def gemeente_only(what: str):
+    # -- documents: only a crawl node takes them, and only for its own region
+    def crawl_node_only(what: str):
         if not node.is_leaf:
             raise HTTPException(403, f"{node.id!r} is an aggregator and holds no documents; "
-                                     f"{what} on the gemeente's own node")
+                                     f"{what} on the crawl node for that region")
 
     @app.post("/documents", dependencies=ADMIN)
     async def put_one(doc: DocIn):
-        gemeente_only("send documents")
+        crawl_node_only("send documents")
         return await node.ingest([doc.model_dump()])
 
     @app.post("/documents/bulk", dependencies=ADMIN)
     async def put_bulk(docs: list[DocIn]):
-        gemeente_only("send documents")
+        crawl_node_only("send documents")
         return await node.ingest([d.model_dump() for d in docs])
 
     @app.post("/documents/delete", dependencies=ADMIN)
     async def delete_many(body: DeleteIn):
-        gemeente_only("delete documents")
+        crawl_node_only("delete documents")
         return {"removed": await node.delete_docs(body.ids)}
 
     @app.delete("/documents/{doc_id}", dependencies=ADMIN)
     async def delete(doc_id: str):
-        gemeente_only("delete documents")
+        crawl_node_only("delete documents")
         return {"removed": await node.delete_everywhere(doc_id)}
 
     # -- the crawl list. A node manages and crawls only its own sites: there is no
@@ -1074,7 +1076,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             peer = node.registry.peers.get(rid)
             where = f" ({peer.url})" if peer else ""
             raise HTTPException(403, f"the sites of {rid!r} are managed on its own node{where}, not on {node.id!r}")
-        gemeente_only("sites are added and crawled")
+        crawl_node_only("sites are added and crawled")
         try:
             return await local()
         except KeyError:
@@ -1189,7 +1191,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         res = await node.search(q, b, circle, near_pt, half_life_km, k, timeout or cfg.timeout,
                                 kind, sort, upcoming, past_events,
                                 if_none_match=request.headers.get("if-none-match") if request else None)
-        # the ETag stands for the index versions of the gemeenten asked: the same until one changes
+        # the ETag stands for the index versions of the crawl nodes asked: the same until one changes
         headers = {"ETag": f'"{res["etag"]}"', "Cache-Control": "no-cache"} if res.get("etag") else {}
         if res.get("not_modified"):
             return Response(status_code=304, headers=headers)

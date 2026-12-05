@@ -1,4 +1,4 @@
-"""Gemeente nodes hold the documents; aggregator nodes ask the regions below them, live."""
+"""Crawl nodes hold the documents; aggregator nodes ask the regions below them, live."""
 import asyncio
 import json
 import time
@@ -61,19 +61,19 @@ DOCS = [
 ]
 
 
-def test_only_gemeenten_store_and_aggregators_fan_out(monkeypatch, tmp_path):
+def test_only_crawl_nodes_store_and_aggregators_fan_out(monkeypatch, tmp_path):
     nodes, router, client = federation(monkeypatch, tmp_path)
 
     async def go():
-        # aggregators take no documents: a province cannot index on its gemeenten's behalf
+        # aggregators take no documents: a province cannot index on behalf of its crawl nodes
         for agg in ("nederland", "noord-brabant"):
             async with client(agg) as c:
                 assert (await c.post("/documents/bulk", json=DOCS)).status_code == 403
-        # a gemeente keeps only what lies in its own gemeente, and passes nothing on
+        # a crawl node keeps only what lies in its own region, and passes nothing on
         async with client("vught") as c:
             r = (await c.post("/documents/bulk", json=DOCS)).json()
         assert r["stored"] == {"vught": 1}
-        assert sorted(r["rejected"].values()) == ["belongs to s-hertogenbosch", "outside every gemeente"]
+        assert sorted(r["rejected"].values()) == ["belongs to s-hertogenbosch", "outside every crawl node"]
         async with client("s-hertogenbosch") as c:
             assert (await c.post("/documents", json=DOCS[1])).json()["stored"] == {"s-hertogenbosch": 1}
         assert nodes["nederland"].index.count() == nodes["noord-brabant"].index.count() == 0
@@ -98,7 +98,7 @@ def test_only_gemeenten_store_and_aggregators_fan_out(monkeypatch, tmp_path):
             res = (await c.get("/search", params={"q": "kerstmarkt"})).json()
         assert len(res["hits"]) == 3
 
-        # a gemeente that does not answer makes the result partial, the rest still comes back
+        # a crawl node that does not answer makes the result partial, the rest still comes back
         router.down.add("s-hertogenbosch")
         async with client("noord-brabant") as c:
             res = (await c.get("/search", params={"q": "kerstmarkt"})).json()
@@ -118,7 +118,7 @@ def test_status_page_and_managing_children(monkeypatch, tmp_path):
 
     async def go():
         async with client("noord-brabant") as nb, client("nederland") as nl, client("vught") as v:
-            # a gemeente that never ran (no address) and one with an address that does not answer
+            # a crawl node that never ran (no address) and one with an address that does not answer
             assert (await nb.post("/children", json={"id": "tilburg"})).status_code == 200
             assert (await nb.post("/children", json={"id": "breda", "name": "Gemeente Breda",
                                                      "url": "http://breda"})).status_code == 200
@@ -128,9 +128,9 @@ def test_status_page_and_managing_children(monkeypatch, tmp_path):
             assert rows == {"nederland": (0, "up"), "noord-brabant": (1, "up"), "vught": (2, "up"),
                             "s-hertogenbosch": (2, "down"), "tilburg": (2, "unknown"), "breda": (2, "down")}
             names = {t["id"]: t["name"] for _, t in flat(tree)}
-            assert names["tilburg"] == "Gemeente Tilburg" and names["vught"] == "Gemeente Vught"
+            assert names["tilburg"] == "Tilburg" and names["vught"] == "Gemeente Vught"
 
-            # searches still work, and say which gemeenten were missing
+            # searches still work, and say which crawl nodes were missing
             res = (await nl.get("/search", params={"q": "kerstmarkt"})).json()
             assert res["partial"] and res["nodes"]["vught"]["status"] == "ok"
             assert res["nodes"]["tilburg"]["status"] == "unknown"
@@ -154,14 +154,14 @@ def test_a_node_manages_and_crawls_only_its_own_sites(monkeypatch, tmp_path):
     async def go():
         site = {"url": "www.zinindenbosch.example", "crawl": False}
         async with client("noord-brabant") as nb, client("vught") as v, client("s-hertogenbosch") as b:
-            # the province can neither add, list nor crawl a gemeente's sites…
+            # the province can neither add, list nor crawl a crawl node's sites…
             r = await nb.post("/regions/s-hertogenbosch/sites", json=site)
             assert r.status_code == 403 and "own node" in r.json()["detail"]
             assert (await nb.get("/regions/s-hertogenbosch/sites")).status_code == 403
             assert (await nb.post("/regions/noord-brabant/sites", json=site)).status_code == 403
-            # …and neither can another gemeente
+            # …and neither can another crawl node
             assert (await v.post("/regions/s-hertogenbosch/sites", json=site)).status_code == 403
-            # the gemeente itself can
+            # the crawl node itself can
             r = await b.post("/regions/s-hertogenbosch/sites", json=site)
             assert r.status_code == 200, r.text
             sid = r.json()["id"]
@@ -305,13 +305,13 @@ def test_spelling_variants_only_for_a_word_that_occurs_nowhere(monkeypatch, tmp_
     assert {h["id"] for h in res["hits"]} == {"v0", "b0"} and res["spelling"] == {"concrt": ["concert"]}
 
 
-def test_a_search_does_not_wait_for_a_slow_gemeente(monkeypatch, tmp_path):
+def test_a_search_does_not_wait_for_a_slow_crawl_node(monkeypatch, tmp_path):
     nodes, router, client = federation(monkeypatch, tmp_path, cache=False)  # the same search, every time asked
     _fill(nodes)
 
     async def go():
         async with client("nederland") as c:
-            for _ in range(6):  # Noord-Brabant learns how long its gemeenten usually take
+            for _ in range(6):  # Noord-Brabant learns how long its crawl nodes usually take
                 res = (await c.get("/search", params={"q": "zwemmen"})).json()
                 assert not res["partial"]
             assert nodes["noord-brabant"].latency.p95("s-hertogenbosch") < 0.5
@@ -336,7 +336,7 @@ def test_a_search_does_not_wait_for_a_slow_gemeente(monkeypatch, tmp_path):
     asyncio.run(go())
 
 
-def test_without_history_a_slow_gemeente_gets_the_full_timeout(monkeypatch, tmp_path):
+def test_without_history_a_slow_crawl_node_gets_the_full_timeout(monkeypatch, tmp_path):
     nodes, router, client = federation(monkeypatch, tmp_path)
     _fill(nodes)
 
@@ -350,7 +350,7 @@ def test_without_history_a_slow_gemeente_gets_the_full_timeout(monkeypatch, tmp_
     asyncio.run(go())
 
 
-def test_a_gemeente_that_is_always_slow_earns_more_time():
+def test_a_crawl_node_that_is_always_slow_earns_more_time():
     lat = Latency()
     assert lat.deadlines("a", 2.0) == (None, None)  # too few answers: the full timeout
     for _ in range(40):
@@ -389,7 +389,7 @@ def test_dismissed_suggestions_are_listed_and_can_be_put_back(monkeypatch, tmp_p
     asyncio.run(go())
 
 
-def test_a_repeated_search_is_answered_from_the_cache_until_a_gemeente_changes(monkeypatch, tmp_path):
+def test_a_repeated_search_is_answered_from_the_cache_until_a_crawl_node_changes(monkeypatch, tmp_path):
     nodes, router, client = federation(monkeypatch, tmp_path)
     _fill(nodes)
     fan_out = lambda: [a for a in router.asked if a[1] == "/internal/search"]
@@ -410,7 +410,7 @@ def test_a_repeated_search_is_answered_from_the_cache_until_a_gemeente_changes(m
             r = await c.get("/search", params={"q": "zwemmen"}, headers={"If-None-Match": etag})
             assert r.status_code == 304 and r.headers["etag"] == etag and fan_out() == []
 
-        # a write in one gemeente: Vught tells Noord-Brabant, Noord-Brabant tells Nederland
+        # a write in one crawl node: Vught tells Noord-Brabant, Noord-Brabant tells Nederland
         async with client("vught") as c:
             await c.post("/documents", json={"id": "v-new", "title": "Zwembad open", "body": "zwemmen",
                                              "location": VUGHT})
@@ -420,7 +420,7 @@ def test_a_repeated_search_is_answered_from_the_cache_until_a_gemeente_changes(m
             assert r.status_code == 200 and r.headers["etag"] != etag and fan_out()
             assert "v-new" in {h["id"] for h in r.json()["hits"]} and not r.json().get("cached")
             assert (await c.get("/search", params={"q": "zwemmen"})).json()["cached"]
-        # and a delete, in the other gemeente, the same
+        # and a delete, in the other crawl node, the same
         async with client("s-hertogenbosch") as c:
             await c.delete("/documents/b0")
         async with client("nederland") as c:
@@ -428,7 +428,7 @@ def test_a_repeated_search_is_answered_from_the_cache_until_a_gemeente_changes(m
             res = (await c.get("/search", params={"q": "zwemmen"})).json()
             assert fan_out() and "b0" not in {h["id"] for h in res["hits"]}
 
-        # an answer without one of the gemeenten is not kept: the next search asks again
+        # an answer without one of the crawl nodes is not kept: the next search asks again
         router.down.add("s-hertogenbosch")
         async with client("noord-brabant") as c:
             res = (await c.get("/search", params={"q": "lezing"})).json()

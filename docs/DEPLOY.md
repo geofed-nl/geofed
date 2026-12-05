@@ -33,7 +33,7 @@ geofed.nl.                         AAAA   2001:db8::10
 ; a province you run yourself, on the same server
 noord-brabant.geofed.nl.           CNAME  geofed.nl.
 
-; a gemeente run by someone else: point the name at their server
+; a crawl node run by someone else: point the name at their server
 vught.noord-brabant.geofed.nl.     CNAME  zoeken.vught.nl.
 ; or, if they give you an IP address:
 ; vught.noord-brabant.geofed.nl.   A      198.51.100.7
@@ -42,7 +42,7 @@ vught.noord-brabant.geofed.nl.     CNAME  zoeken.vught.nl.
 - Use a CNAME when the operator has their own hostname. They can then move servers without asking you.
 - The apex (`geofed.nl`) cannot be a CNAME. Use A/AAAA there.
 - Some DNS providers allow at most one level in a single record name. Nested names like `vught.noord-brabant` are normal DNS; type the full name.
-- Optionally, you can delegate a whole province with an `NS` record (`noord-brabant.geofed.nl. NS ns1.provincie…`). The province then hands out the gemeente names itself. Only do this for an operator you trust with every name below theirs.
+- Optionally, you can delegate a whole province with an `NS` record (`noord-brabant.geofed.nl. NS ns1.provincie…`). The province then hands out the names of its crawl nodes itself. Only do this for an operator you trust with every name below theirs.
 
 Tell the operator three things: their node id (`vught`), their full name (`vught.noord-brabant.geofed.nl`), and the domain (`geofed.nl`).
 
@@ -97,7 +97,7 @@ A removed or declined node doesn't come back by itself. To include it later, add
 
 Then add websites under **Index**.
 
-Without Docker, it's the same with `uvicorn geofed.server:app --host 127.0.0.1 --port 8000`, the same environment variables (`GEOFED_ROLE=gemeente` or `aggregator`), and any reverse proxy that does HTTPS.
+Without Docker, it's the same with `uvicorn geofed.server:app --host 127.0.0.1 --port 8000`, the same environment variables (`GEOFED_ROLE=crawl` or `aggregator`), and any reverse proxy that does HTTPS.
 
 ## Passwords
 
@@ -124,7 +124,7 @@ GEOFED_NODE_PASSWORD='…' python -m geofed.crawler crawl crawl/vught.json --nod
 - adding or removing documents;
 - the address lookups (`/geo/…`), because they use the node's Nominatim quota.
 
-## Checklist for a new gemeente
+## Checklist for a new crawl node
 
 1. You: add `vught.noord-brabant.geofed.nl` (CNAME or A) and send the operator the name and domain.
 2. Operator: copy [geofed-nl/crawl-node](https://github.com/geofed-nl/crawl-node), fill in `.env`, and run `docker compose up -d`.
@@ -134,8 +134,8 @@ GEOFED_NODE_PASSWORD='…' python -m geofed.crawler crawl crawl/vught.json --nod
 
 ## Limits
 
-- **Let's Encrypt** issues at most 50 new certificates per registered domain per week. That counts all names under `geofed.nl`, so bring a few hundred gemeenten online over several weeks. Renewals don't count.
-- **A child's name sits directly under its parent's name.** To move a gemeente to another parent, give it a new name under that parent.
+- **Let's Encrypt** issues at most 50 new certificates per registered domain per week. That counts all names under `geofed.nl`, so bring a few hundred crawl nodes online over several weeks. Renewals don't count.
+- **A child's name sits directly under its parent's name.** To move a crawl node to another parent, give it a new name under that parent.
 - **Node-to-node search calls aren't authenticated.** HTTPS and the DNS names make sure a parent talks to the right child. The data they exchange is public anyway.
 
 ## Several nodes on one server (Docker Swarm, Portainer, Nginx Proxy Manager)

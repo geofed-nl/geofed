@@ -1,7 +1,7 @@
 """Who runs this node, and how its crawler introduces itself.
 
 Every node has an owner: the contact details are shown on the node's /contact page,
-on the status page of the regions above it, and (on a gemeente node) in the crawler's
+on the status page of the regions above it, and (on a crawl node) in the crawler's
 User-Agent, so the owner of a crawled website knows whom to ask.
 
 The User-Agent can be set by hand. Left empty, it is built from the contact details:

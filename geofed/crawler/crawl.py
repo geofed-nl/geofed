@@ -2,7 +2,7 @@
 
 A crawl never leaves the website it was given. A local website (located in the region)
 is crawled fully, up to the page limit. A general website (nos.nl) is not crawled at
-all: only the articles that lookup.py finds for the gemeente are fetched, and kept if
+all: only the articles that lookup.py finds for the node's region are fetched, and kept if
 they are about it (places.py). Links to other websites are remembered as suggestions
 (`Crawler.suggested`), never followed.
 

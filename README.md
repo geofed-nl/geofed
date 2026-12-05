@@ -25,7 +25,7 @@ Search is organised like the country itself. **Crawl nodes** each hold the index
 | **Result cache** | Every crawl node has an index version (its start time and its number of writes since). It travels with gossip, and after every write the crawl node also pushes it up at once (`POST /federation/changed`, passed on by each aggregator; the write returns once the parents have heard, or after 2 s). A node keeps its answers in memory (LRU, `GEOFED_RESULT_CACHE` entries, at most 5 minutes), keyed by the query, its filters, `k`, `sort`, today's date and the versions of every crawl node it reaches. So a repeated search asks no one while nothing changed below, and asks again right after a write in any crawl node below. An answer with `partial` set is not kept. `/search` sends the key as `ETag`; with a matching `If-None-Match` it answers `304` without searching. |
 | **Ranking** | Two-phase *DFS-then-fetch*: document frequencies are summed over every crawl node in the tree first, so each crawl node scores with the same global BM25 statistics and scores compare across municipalities. An optional `near=lat,lon` applies distance decay with a half-life (`half_life_km`). |
 | **Failure** | There are no copies: a crawl node that is down or does not answer is missing from the results. The response lists every crawl node that was asked in `nodes` and sets `partial`. |
-| **Storage** | Per crawl node, one of two index backends with the same results. **memory** (default): an in-memory index with an append-only JSONL log, replayed and compacted at startup. **sqlite** (`GEOFED_INDEX=sqlite`): the index on disk in SQLite (Python's own, nothing to install), with small memory use and no replay; for large gemeenten. It is compact: words, documents and buckets by integer id, each posting stored once, documents compressed (about 1.3 KB a document in the benchmark). An index file of an older layout is taken over once. Switching takes the stored documents over once. Both prune: a search walks each word's postings from the highest possible contribution down and stops once no unseen document can still reach the top k, so a word that is in nearly every document costs milliseconds, not a scan of the index (same hits and scores). News by newest and events by soonest are read in date order and stop at the top k. `scripts/bench_index.py` compares them. |
+| **Storage** | Per crawl node, one of two index backends with the same results. **memory** (default): an in-memory index with an append-only JSONL log, replayed and compacted at startup. **sqlite** (`GEOFED_INDEX=sqlite`): the index on disk in SQLite (Python's own, nothing to install), with small memory use and no replay; for large crawl nodes. It is compact: words, documents and buckets by integer id, each posting stored once, documents compressed (about 1.3 KB a document in the benchmark). An index file of an older layout is taken over once. Switching takes the stored documents over once. Both prune: a search walks each word's postings from the highest possible contribution down and stops once no unseen document can still reach the top k, so a word that is in nearly every document costs milliseconds, not a scan of the index (same hits and scores). News by newest and events by soonest are read in date order and stop at the top k. `scripts/bench_index.py` compares them. |
 
 ## Run it
 
@@ -53,7 +53,7 @@ The outlines of Nederland, Noord-Brabant and 's-Hertogenbosch in `regions/` come
 
 ## Example: the gemeente Vught
 
-The `vught` node holds everything located in the municipality of Vught (Vught, Cromvoirt, Helvoirt). To add another gemeente, give it a node with its outline and add its id to the province's `GEOFED_CHILDREN`.
+The `vught` node holds everything located in the municipality of Vught (Vught, Cromvoirt, Helvoirt). To add another gemeente, give it a crawl node with its outline and add its id to the province's `GEOFED_CHILDREN`.
 
 ### Filling it with every website relevant to Vught
 
@@ -67,7 +67,7 @@ docker compose up --build          # or: python scripts/demo.py --keep
 # 3. find the websites located in the municipality, then review crawl/vught.seeds.json
 python -m geofed.crawler discover crawl/vught.json
 
-# 4. crawl and index into Vught's own node (the crawler refuses a province node or another gemeente's node)
+# 4. crawl and index into Vught's own node (the crawler refuses a province node or another crawl node)
 python -m geofed.crawler crawl crawl/vught.json --seeds crawl/vught.seeds.json --node http://127.0.0.1:8004
 #    dry run without a node:  ... --out vught-docs.jsonl
 #    the first run writes crawl/vught.state.sqlite; later runs are incremental (--full ignores it)
@@ -86,7 +86,7 @@ Set `crawl.user_agent` in `crawl/vught.json` to include your own contact URL or 
 
 **What gets indexed:**
 - Local sites: every page, up to `max_pages_per_site`.
-- General websites (nos.nl, bd.nl): not crawled. Only their articles about the gemeente's places are looked up and kept (see *General websites* below).
+- General websites (nos.nl, bd.nl): not crawled. Only their articles about the places in the node's region are looked up and kept (see *General websites* below).
 
 **Where each page is placed**, in order of preference:
 1. schema.org or `geo.position` coordinates on the page
@@ -108,7 +108,7 @@ The method is recorded as a `geo:*` tag.
 - Changed pages replace their documents; an event that disappeared from a page, or a page that is gone (404/410), is deleted from the index.
 - Revisit policy (`crawl.revisit_hours`, in hours): hubs and feeds every run, news from the last 14 days every 6 h, older news every 90 days, upcoming events daily, past events yearly, other pages weekly.
 - When the extractor improves (`EXTRACTOR_VERSION`), pages are reprocessed once.
-- A gemeente node keeps what it knows in one SQLite file, `node.sqlite` (in the folder of `GEOFED_SITES_FILE`, by default the data dir), with real columns rather than JSON: the websites and the documents each produced, removed websites, suggestions, and per website its pages (validators, hash, kind, dates, and `next_due`, when the revisit policy wants the page again, indexed), which documents each page produced, its feeds, hosts and robots.txt files, and the addresses looked up. It is saved incrementally: only what changed is written, by a writer thread, never on the event loop. The search index stays in its own file. The command line keeps the same tables in `<config>.state.sqlite`. Files from before (`sites.json`, `crawl.sqlite`, `geocache.json`, a `.state.json`) are taken over once; the JSON files are kept as `*.imported`.
+- A crawl node keeps what it knows in one SQLite file, `node.sqlite` (in the folder of `GEOFED_SITES_FILE`, by default the data dir), with real columns rather than JSON: the websites and the documents each produced, removed websites, suggestions, and per website its pages (validators, hash, kind, dates, and `next_due`, when the revisit policy wants the page again, indexed), which documents each page produced, its feeds, hosts and robots.txt files, and the addresses looked up. It is saved incrementally: only what changed is written, by a writer thread, never on the event loop. The search index stays in its own file. The command line keeps the same tables in `<config>.state.sqlite`. Files from before (`sites.json`, `crawl.sqlite`, `geocache.json`, a `.state.json`) are taken over once; the JSON files are kept as `*.imported`.
 
 **Politeness:**
 - robots.txt is respected, including Crawl-delay (also with a fraction, `Crawl-delay: 0.5`). It is kept with the crawl state and used for 24 hours, then asked again with its validators; a refusal (401/403) is not kept.
@@ -117,19 +117,19 @@ The method is recorded as a `geo:*` tag.
 - `noindex` and `nofollow` are respected.
 - Size and page limits apply, and social media hosts are skipped.
 
-**The crawl list:** every gemeente node holds one list of websites to crawl (`sites.json` in its data dir, or `GEOFED_SITES_FILE`) and crawls them itself, with the `crawl` settings from `GEOFED_CRAWL_CONFIG`. Open the gemeente's own node in the browser (Vught: http://127.0.0.1:8004) and go to the **Sites** tab. A node only manages and crawls its own list: an aggregator has none, and links from its status page lead to each gemeente's own Sites page.
+**The crawl list:** every crawl node holds one list of websites to crawl (in its node database, see above) and crawls them itself, with the `crawl` settings from `GEOFED_CRAWL_CONFIG`. Open the crawl node in the browser (Vught: http://127.0.0.1:8004) and go to the **Sites** tab. A node only manages and crawls its own list: an aggregator has none, and links from its status page lead to each crawl node's own Sites page.
 
 Every entry is the same kind of thing, however it got into the list:
 - added on the Sites tab;
-- copied in **once** from the seeds of `GEOFED_CRAWL_CONFIG` and its `.seeds.json` (when the config's `name` is this gemeente). After that the list is leading; the config is not read again;
+- copied in **once** from the seeds of `GEOFED_CRAWL_CONFIG` and its `.seeds.json` (when the config's `name` is this node's id). After that the list is leading; the config is not read again;
 - created for a website whose documents arrive from the command-line crawler.
 
-**Addresses found while crawling:** a postal address on a website (schema.org `address`, an `<address>` element, or a Dutch address with a full postcode in the text, e.g. *Taalstraat 1, 5261 BD Vught*) is looked up with the node's address search. On a local site's home page or contact page it becomes the site's position (if it lies in the gemeente) and its other pages follow; an event's venue street gives that event its spot. PO boxes and addresses outside the gemeente are not used. Command-line crawls with `--node` use the node's lookup too.
+**Addresses found while crawling:** a postal address on a website (schema.org `address`, an `<address>` element, or a Dutch address with a full postcode in the text, e.g. *Taalstraat 1, 5261 BD Vught*) is looked up with the node's address search. On a local site's home page or contact page it becomes the site's position (if it lies in the node's region) and its other pages follow; an event's venue street gives that event its spot. PO boxes and addresses outside the region are not used. Command-line crawls with `--node` use the node's lookup too.
 
-**Positions only from clear evidence:** a page gets a point on the map only when something says where it is: its own coordinates, the site's pin, the website's own address, or an event venue. Otherwise it has no point and is about the **whole gemeente**: it shows no dot on the map, says *hele gemeente* in the results, and passes a `bbox` or radius filter whenever the gemeente's outline meets it. Nothing is put at the gemeente's centre for lack of a position. Data from before this rule was converted once at startup (`area_version` in `sites.json`).
+**Positions only from clear evidence:** a page gets a point on the map only when something says where it is: its own coordinates, the site's pin, the website's own address, or an event venue. Otherwise it has no point and is about the node's **whole region**: it shows no dot on the map, says *hele gebied* in the results, and passes a `bbox` or radius filter whenever the region's outline meets it. Nothing is put at the region's centre for lack of a position. Data from before this rule was converted once at startup (`area_version` in the node database).
 
 Each entry can be edited (name, page limit, path prefix, lokaal/regionaal, location), crawled, or removed; **Alles crawlen** crawls the whole list, a few sites at a time.
-- **Lokale website** (default, `local: true`): the whole website is crawled and every page belongs to this gemeente. A page without its own coordinates in the gemeente goes to the site's pin, else to the website's own address (coordinates or postcode on its home page, or the same on several pages).
+- **Lokale website** (default, `local: true`): the whole website is crawled and every page belongs to this node's region. A page without its own coordinates in the region goes to the site's pin, else to the website's own address (coordinates or postcode on its home page, or the same on several pages).
 - **Algemene website** (`local: false`, e.g. nos.nl, bd.nl, Omroep Brabant): see *General websites* below.
 
 **No crawl leaves its website.** Links from local websites to other websites are not followed. They're listed under **Voorgestelde websites** on the Index page, with the sites that link to them, to add or dismiss (`suggestions` in the list; social media and the like are never suggested).
@@ -140,13 +140,13 @@ A general website writes about the whole country or region. It is not crawled. I
 
 1. its **news sitemap**, listed in robots.txt: recent articles (14 days) with title and keywords;
 2. its **RSS/Atom feeds**, advertised on the home page;
-3. optionally a **section page** for this gemeente (the entry's scope, or the path of its URL, e.g. `omroepbrabant.nl/lokaal/vught`): every article it links to.
+3. optionally a **section page** for this region (the entry's scope, or the path of its URL, e.g. `omroepbrabant.nl/lokaal/vught`): every article it links to.
 
-An article from the sitemap or a feed is a candidate when a strong place name is in its title, keywords or URL. Only candidates are fetched (at most 60 per lookup), and each is kept only if it is about the gemeente by the place list. General websites are looked up daily, or as their website type says. Everything stays at gemeente level: the articles are about the *hele gemeente*, unless they carry their own coordinates or an event venue in the gemeente.
+An article from the sitemap or a feed is a candidate when a strong place name is in its title, keywords or URL. Only candidates are fetched (at most 60 per lookup), and each is kept only if it is about the region by the place list. General websites are looked up daily, or as their website type says. Everything stays at region level: the articles are about the *hele gebied*, unless they carry their own coordinates or an event venue in the region.
 
 ### Place names
 
-Each gemeente node has a place list ([geofed/places.py](geofed/places.py)), edited under **Instellingen → Plaatsen**. **Ophalen bij CBS en BAG** fills it from PDOK by gemeentecode (found by name, e.g. GM0865 for Vught):
+Each crawl node has a place list ([geofed/places.py](geofed/places.py)), edited under **Instellingen → Plaatsen**. For a region that is a gemeente, **Ophalen bij CBS en BAG** fills it from PDOK by gemeentecode (found by name, e.g. GM0865 for Vught):
 
 - the gemeente and its BAG **woonplaatsen**: *strong*, unless the woonplaats name also exists elsewhere in the country;
 - its CBS **wijken and buurten**: *weak*. CBS wording is cleaned ("Verspr huizen Brokkenbroek en Laar" → Brokkenbroek, Laar), and generic names (Centrum, Villapark) are dropped;
@@ -154,19 +154,19 @@ Each gemeente node has a place list ([geofed/places.py](geofed/places.py)), edit
 
 The operator can change each name's strength (strong, weak, off) and add names of their own (Kasteel Maurick, IJzeren Man).
 
-An article is about the gemeente if any of these holds:
+An article is about the region if any of these holds:
 - a strong name is in its title or opening;
 - strong names are mentioned at least 4 times, so a passing mention doesn't count;
-- it gives a postcode of the gemeente;
+- it gives a postcode of the region;
 - a weak name is in its title or opening and a strong name appears anywhere.
 
-Names match as whole words with Dutch endings ("Vughtse", "Vughtenaren"), but never inside other words: the *Vughterstraat* in Den Bosch is not Vught. Without a fetched list, only the gemeente's own name counts.
+Names match as whole words with Dutch endings ("Vughtse", "Vughtenaren"), but never inside other words: the *Vughterstraat* in Den Bosch is not Vught. Without a fetched list, only the region's own name counts.
 
 A re-crawl removes pages that have disappeared. Removing an entry deletes its pages and **excludes** the site: the node refuses its documents, also from the command-line crawler, until you add it again or click *Weer toestaan*, which puts it back in the list with its earlier settings (crawl it again to fetch its pages). *Definitief verwijderen* forgets a removed site: no longer listed and no longer blocked.
 
-**Name and region:** on the **Instellingen** tab the node's name can be changed, and its outline edited on the map (drag a corner, click a midpoint to add one, right-click a corner to remove it) or replaced by uploading a GeoJSON file (Polygon, MultiPolygon, Feature or FeatureCollection; an upload opens in the editor first). The name is stored in the region's GeoJSON (`properties.name`), so gossip carries both to every node: the map, headers and status pages update by themselves. A gemeente node then only accepts documents inside the new outline; documents already in its index stay. The change is saved as `region.geojson` in the data dir (or `GEOFED_REGION_OVERRIDE`) and wins over `GEOFED_REGION`, which stays the original that *Oorspronkelijk gebied herstellen* returns to.
+**Name and region:** on the **Instellingen** tab the node's name can be changed, and its outline edited on the map (drag a corner, click a midpoint to add one, right-click a corner to remove it) or replaced by uploading a GeoJSON file (Polygon, MultiPolygon, Feature or FeatureCollection; an upload opens in the editor first). The name is stored in the region's GeoJSON (`properties.name`), so gossip carries both to every node: the map, headers and status pages update by themselves. A crawl node then only accepts documents inside the new outline; documents already in its index stay. The change is saved as `region.geojson` in the data dir (or `GEOFED_REGION_OVERRIDE`) and wins over `GEOFED_REGION`, which stays the original that *Oorspronkelijk gebied herstellen* returns to.
 
-**Owner and user agent:** on every node's **Instellingen** tab the owner enters contact details (contact person, organisation, e-mail, phone, website). They appear on the node's public `/contact` page and on the status page of the regions above it. On a gemeente node the same tab sets the crawler's User-Agent; left empty it is built from the contact details, e.g. `geofed-crawler/0.1 (+https://www.vught.nl/zoeken; zoeken@vught.nl)` (without a website it links to the node's `/contact` page), and without contact details the crawl config's `user_agent` is used. A custom User-Agent must contain a URL or e-mail address. Crawls started on the node and command-line crawls with `--node` both send it. The `/contact` page also tells website owners how to block the crawler in robots.txt. The settings are saved in `settings.json` in the data dir (or `GEOFED_SETTINGS_FILE`).
+**Owner and user agent:** on every node's **Instellingen** tab the owner enters contact details (contact person, organisation, e-mail, phone, website). They appear on the node's public `/contact` page and on the status page of the regions above it. On a crawl node the same tab sets the crawler's User-Agent; left empty it is built from the contact details, e.g. `geofed-crawler/0.1 (+https://www.vught.nl/zoeken; zoeken@vught.nl)` (without a website it links to the node's `/contact` page), and without contact details the crawl config's `user_agent` is used. A custom User-Agent must contain a URL or e-mail address. Crawls started on the node and command-line crawls with `--node` both send it. The `/contact` page also tells website owners how to block the crawler in robots.txt. The settings are saved in `settings.json` in the data dir (or `GEOFED_SETTINGS_FILE`).
 
 **Another municipality:** copy `crawl/vught.json` and change the boundary query, gazetteer (places, postcodes, aliases) and seeds. Then add a node with that region file.
 
@@ -176,14 +176,14 @@ The boundary, OSM and Wikidata data are © OpenStreetMap contributors (ODbL) and
 
 | Endpoint | |
 |---|---|
-| `POST /documents`, `POST /documents/bulk` (gemeente nodes; documents located elsewhere are returned in `rejected`) | `{id?, title, body, url?, tags[], location?: {lat, lon}, kind?, date?, ends?, venue?}` |
+| `POST /documents`, `POST /documents/bulk` (crawl nodes; documents located elsewhere are returned in `rejected`) | `{id?, title, body, url?, tags[], location?: {lat, lon}, kind?, date?, ends?, venue?}` |
 | `POST /documents/delete` | `{ids: []}`, removes several documents everywhere |
-| `DELETE /documents/{id}` | removes the document from every gemeente node |
+| `DELETE /documents/{id}` | removes the document from the crawl node that holds it |
 | `GET /search` | `q`, `kind=page\|news\|event`, `sort=relevance\|newest\|soonest`, `upcoming=true`, `past_events=true`, `bbox=minLon,minLat,maxLon,maxLat`, `lat`+`lon`+`radius_km`, `near=lat,lon`, `half_life_km`, `k`, `timeout`. Answers with an `ETag` (also `etag` in the body; `cached: true` when it came from the result cache) and `304` on `If-None-Match` while nothing changed |
 | `GET /federation/peers` | membership view: region, heartbeat, alive, doc count, data extent |
 | `GET /federation/status` | this node and, on an aggregator, every region below it, checked live: `up`, `down` (with the error), `unknown` (never seen, no address) |
 | `GET /children` | an aggregator's child regions; `POST` `{id, name?, url?}` adds or changes one, `DELETE /children/{id}` removes it (the child node and its data stay) |
-| `GET /federation/route?lat=&lon=` | which gemeente stores documents at a point (`null` if none) |
+| `GET /federation/route?lat=&lon=` | which crawl node stores documents at a point (`null` if none) |
 | `GET /regions/{region}/sites` | the node's crawl list and the `excluded` sites. Only the node's own list (`{region}` must be the node itself; other regions get `403` with the right node's address). `POST` `{url, name?, types?, lat?, lon?, max_pages?, scope?, local?, crawl?}` adds an entry, `PATCH …/{id}` `{name?, types?, lat?, lon?, max_pages?, scope?, local?}` edits one, `POST …/{id}/crawl` crawls one, `POST …/sites/crawl` crawls them all, `DELETE …/{id}` removes one and its pages, `POST …/sites/include {url}` lifts an exclusion. Aggregators have no list |
 | `GET /settings` / `PUT /settings` | the owner's contact details `{name, organisation, email, phone, website}` and the crawler's `user_agent` (empty: generated); `GET` also returns the `effective_user_agent` and where it comes from |
 | `GET /region` / `PUT /region` / `DELETE /region` | this node's own region: `{name, geojson, custom, vertices, polygons}`. `PUT {name?, geojson?}` renames and/or replaces the outline, checked first (polygons only, valid coordinates, at most 100 000 corners); `DELETE` returns to `GEOFED_REGION` |
@@ -191,7 +191,7 @@ The boundary, OSM and Wikidata data are © OpenStreetMap contributors (ODbL) and
 | `GET /geo/reverse?lat=&lon=` | the street address at a spot, for showing where a site is. Looked up once (see `GEOFED_GEOCODER`: PDOK's Locatieserver in the Netherlands, else OpenStreetMap's Nominatim with the node's User-Agent, at most one request per second) and cached in the node database (an address for a year, "not found" for a week) |
 | `GET /geo/search?q=` | an address typed on the Sites page → matching spots inside this node's region (same services, rules and cache; also used for addresses found while crawling) |
 | `DELETE /regions/{region}/sites/excluded?url=` | forget a removed site: it is no longer listed nor blocked (`POST …/sites/include {url}` puts it back in the list instead) |
-| `GET /places` / `PUT /places` | the gemeente's place names `{names: [{name, strength: strong\|weak\|off, source}], postcodes}`; `POST /places/fetch {code?}` fills them from CBS and BAG at PDOK |
+| `GET /places` / `PUT /places` | the place names of the node's region `{names: [{name, strength: strong\|weak\|off, source}], postcodes}`; `POST /places/fetch {code?}` fills them from CBS and BAG at PDOK |
 | `POST /regions/{region}/sites/suggestions/dismiss` | `{host}`: a suggested website that doesn't belong in the list |
 | `GET /federation/parent` | the aggregator this node hangs under, and the state: `none`, `setup` (region not set yet), `waiting`, `requested` or `member`. `PUT {url}` asks to join (only an aggregator is accepted), `DELETE` leaves. Under a domain the parent follows from the name |
 | `GET /children` → `requests` | nodes that asked to join this aggregator; `POST /children {id}` admits one, `POST /children/{id}/decline` turns it down |
@@ -201,8 +201,8 @@ The boundary, OSM and Wikidata data are © OpenStreetMap contributors (ODbL) and
 
 Example:
 ```bash
-curl 'localhost:8001/search?q=kerst'                            # Nederland: asks every gemeente below it
-curl 'localhost:8001/search?q=kerst&bbox=5.2,51.6,5.35,51.69'   # only the gemeenten touching the box
+curl 'localhost:8001/search?q=kerst'                            # Nederland: asks every crawl node below it
+curl 'localhost:8001/search?q=kerst&bbox=5.2,51.6,5.35,51.69'   # only the crawl nodes touching the box
 curl 'localhost:8004/search?kind=event&upcoming=true&sort=soonest'  # Vught only
 ```
 
@@ -230,7 +230,7 @@ The profiles are in [geofed/sitetypes.py](geofed/sitetypes.py).
 
 Put the federation under one domain, with names following the tree: `geofed.nl` → `noord-brabant.geofed.nl` → `vught.noord-brabant.geofed.nl`. You keep the DNS. To hand a name to an operator you trust, you add one record. They run the node on their own server with HTTPS and their own admin password. Step by step: [docs/DEPLOY.md](docs/DEPLOY.md).
 
-Each node type has a ready-made repository with Docker Compose and automatic HTTPS: [geofed-nl/crawl-node](https://github.com/geofed-nl/crawl-node) for crawl nodes (gemeenten, the lowest level) and [geofed-nl/aggregate-node](https://github.com/geofed-nl/aggregate-node) for aggregate nodes (provinces, the country; they can hang under each other). A new node needs no region file. Its operator logs in, sets the outline and contact details, and names its parent. The parent's operator then adds it, or under a domain it joins by itself.
+Each node type has a ready-made repository with Docker Compose and automatic HTTPS: [geofed-nl/crawl-node](https://github.com/geofed-nl/crawl-node) for crawl nodes (the lowest level, e.g. one per gemeente) and [geofed-nl/aggregate-node](https://github.com/geofed-nl/aggregate-node) for aggregate nodes (provinces, the country; they can hang under each other). A new node needs no region file. Its operator logs in, sets the outline and contact details, and names its parent. The parent's operator then adds it, or under a domain it joins by itself.
 
 ## Configuration
 
@@ -242,7 +242,7 @@ Each node type has a ready-made repository with Docker Compose and automatic HTT
 | `GEOFED_PARENT_FILE` | `<data dir>/parent.json` | the aggregator this node asked to join (under a domain it follows from the name) |
 | `GEOFED_SEEDS` | – | comma-separated node URLs to join through |
 | `GEOFED_CHILDREN` | – | comma-separated ids of the regions directly below; makes this node an aggregator without an index. Seeds the list once; after that the aggregator keeps it in `children.json` in its data dir (or `GEOFED_CHILDREN_FILE`), edited on its status page |
-| `GEOFED_ROLE` | from `GEOFED_CHILDREN` | `gemeente` or `aggregator`; set `aggregator` to start one without children |
+| `GEOFED_ROLE` | from `GEOFED_CHILDREN` | `crawl` or `aggregator`; set `aggregator` to start one without children (`gemeente`, the old name for `crawl`, still works) |
 | `GEOFED_DATA_DIR` | in-memory only | persistence directory |
 | `GEOFED_INDEX` | `memory` | index backend of a crawl node: `memory` or `sqlite` (see Storage) |
 | `GEOFED_REGION_OVERRIDE` | `<data dir>/region.geojson` | the outline and name set on the settings page; wins over `GEOFED_REGION` until reset |
@@ -260,7 +260,7 @@ Each node type has a ready-made repository with Docker Compose and automatic HTT
 ## Known limits and next steps
 
 - **Ranking by date:** recent news and upcoming events get up to a 1.6× boost; past events are halved.
-- **Availability:** a gemeente node is the only home of its documents. Run it on reliable hosting, or add replicas between gemeenten if a gemeente must stay searchable while its node is down.
+- **Availability:** a crawl node is the only home of its documents. Run it on reliable hosting, or add replicas between crawl nodes if a region must stay searchable while its node is down.
 - **Security:** changes need the node's admin password once it has one, or always under `GEOFED_DOMAIN`. Under a domain, DNS decides which server answers for which node. The node-to-node search calls stay unauthenticated, since what they return is public. For more, put mTLS between nodes.
 - **Scale:** each node has one in-memory index. To scale within a region, put Tantivy, Lucene or OpenSearch behind `LocalIndex` and shard inside the region. The federation layer does not change.
 

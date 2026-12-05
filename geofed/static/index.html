@@ -271,7 +271,7 @@
 
     <section id="v-status" class="sites" hidden>
       <h2 id="st-title">Status</h2>
-      <p class="lead">Alle regio’s onder deze node, nu live gecontroleerd. Elke zoekopdracht hier vraagt de gemeenten die online zijn.</p>
+      <p class="lead">Alle regio’s onder deze node, nu live gecontroleerd. Elke zoekopdracht hier vraagt de nodes die online zijn.</p>
       <div class="st-sum" id="st-sum"></div>
       <div id="st-tree"></div>
       <div id="st-req" hidden>
@@ -281,7 +281,7 @@
       </div>
       <form id="c-form" class="admin">
         <h3 id="c-title">Regio toevoegen</h3>
-        <div class="hint">Een gemeente of een lager gelegen regio. De node zelf start je apart: zodra hij via gossip meedoet, of op het opgegeven adres antwoordt, wordt hij bij elke zoekopdracht gevraagd.</div>
+        <div class="hint">Een node met een eigen index, of een lager gelegen regio. De node zelf start je apart: zodra hij via gossip meedoet, of op het opgegeven adres antwoordt, wordt hij bij elke zoekopdracht gevraagd.</div>
         <div class="row">
           <input type="text" id="c-id" placeholder="id, bijv. tilburg" autocomplete="off" required>
           <input type="text" id="c-name" placeholder="naam, bijv. Gemeente Tilburg (optioneel)" autocomplete="off">
@@ -306,7 +306,7 @@
       <p class="f lock-note">Alleen-lezen. <a href="#" data-login>Log in</a> als beheerder om iets te wijzigen.</p>
       <div id="rg">
         <h3>Gebied</h3>
-        <div class="hint">De contour van deze node op de kaart. Een gemeente-node neemt alleen documenten aan die erbinnen liggen; andere nodes krijgen de nieuwe contour via gossip. Documenten die al in de index staan blijven staan.</div>
+        <div class="hint">De contour van deze node op de kaart. Een node met een eigen index neemt alleen documenten aan die erbinnen liggen; andere nodes krijgen de nieuwe contour via gossip. Documenten die al in de index staan blijven staan.</div>
         <div class="f" id="rg-info"></div>
         <div class="acts admin" id="rg-acts">
           <button type="button" class="sec" id="rg-edit">Contour bewerken op de kaart</button>
@@ -353,14 +353,14 @@
       <div class="meta" id="set-msg" style="margin-top:12px"></div>
       <div id="pl" hidden>
         <h3>Plaatsen</h3>
-        <div class="hint">Met deze namen kiest de node uit algemene websites (nos.nl, bd.nl) alleen de artikelen over deze gemeente. <b>Sterk</b>: telt in de kop of de opening van een artikel. <b>Zwak</b>: wijken, buurten en namen die ook elders bestaan; die tellen alleen naast een sterke naam. Alles blijft op gemeenteniveau.</div>
+        <div class="hint">Met deze namen kiest de node uit algemene websites (nos.nl, bd.nl) alleen de artikelen over dit gebied. <b>Sterk</b>: telt in de kop of de opening van een artikel. <b>Zwak</b>: wijken, buurten en namen die ook elders bestaan; die tellen alleen naast een sterke naam. Alles blijft op het niveau van het hele gebied.</div>
         <div class="addr admin"><input type="text" id="pl-code" placeholder="gemeentecode, bijv. GM0865 (leeg: op naam zoeken)" autocomplete="off">
           <button type="button" class="sec" id="pl-fetch">Ophalen bij CBS en BAG</button></div>
         <div class="f" id="pl-info"></div>
         <div id="pl-list"></div>
         <div class="addr admin"><input type="text" id="pl-new" placeholder="eigen naam toevoegen, bijv. Kasteel Maurick" autocomplete="off">
           <button type="button" class="sec" id="pl-add">Toevoegen</button></div>
-        <label class="fld">Postcodes van de gemeente (4 cijfers)<input type="text" id="pl-pc" placeholder="bijv. 5261, 5262, 5268" autocomplete="off"></label>
+        <label class="fld">Postcodes van het gebied (4 cijfers)<input type="text" id="pl-pc" placeholder="bijv. 5261, 5262, 5268" autocomplete="off"></label>
         <div class="admin" style="margin-top:8px"><button type="button" class="btn" id="pl-save">Plaatsen opslaan</button></div>
         <div class="meta" id="pl-msg"></div>
       </div>
@@ -380,7 +380,7 @@
 
     <section id="v-sites" class="sites" hidden>
       <h2 id="s-title">Crawllijst</h2>
-      <p class="lead" id="s-lead">De websites die deze gemeente indexeert. Deze node crawlt ze zelf.</p>
+      <p class="lead" id="s-lead">De websites die deze node indexeert. Hij crawlt ze zelf.</p>
       <div id="s-elsewhere" class="f" hidden></div>
       <p class="f lock-note">Alleen-lezen. <a href="#" data-login>Log in</a> als beheerder om websites toe te voegen, te wijzigen of te indexeren.</p>
       <div class="s-layout">
@@ -400,9 +400,9 @@
         <div class="hint" id="s-kind-hint"></div>
         <div id="s-loc">
           <div class="lbl">Locatie</div>
-          <div class="pin"><b id="s-pin">de hele gemeente</b> <button type="button" class="sec" id="s-pick">Locatie kiezen…</button>
+          <div class="pin"><b id="s-pin">het hele gebied</b> <button type="button" class="sec" id="s-pick">Locatie kiezen…</button>
             <button type="button" class="sec" id="s-pin-clear" hidden>Geen vaste plek</button></div>
-          <div class="hint">Zonder vaste plek hoort de website bij de hele gemeente, tenzij hij zelf zijn adres noemt.</div>
+          <div class="hint">Zonder vaste plek hoort de website bij het hele gebied, tenzij hij zelf zijn adres noemt.</div>
         </div>
         <div class="row">
           <input type="number" id="s-max" min="1" max="5000" placeholder="max. pagina’s (50)">
@@ -504,12 +504,12 @@ if (HAS_MAP) {
     // Region tooltip on hover. Regions nest (e.g. vught inside noord-brabant), so list every region under the cursor.
     const tip = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 12 });
     map.on("mousemove", "region-fill", e => {
-      if (edit || isGemeente(selfId)) { tip.remove(); return; }  // a gemeente node: no region info box
+      if (edit || isCrawlNode(selfId)) { tip.remove(); return; }  // a crawl node: no region info box
       if (map.queryRenderedFeatures(e.point, { layers: ["hit-circle"] }).length) { tip.remove(); return; }
       const seen = new Set(), lines = [];
       for (const f of e.features) {
         const p = f.properties; if (seen.has(p.id)) continue; seen.add(p.id);
-        lines.push(`<span class="dot" style="background:${p.color}"></span>${esc(regionName(peers[p.id]))} — ${p.alive ? "online" : "OFFLINE"} · ${p.doc_count} documenten${isGemeente(p.id) ? "" : " in " + leavesUnder(p.id).length + " gemeenten"}`);
+        lines.push(`<span class="dot" style="background:${p.color}"></span>${esc(regionName(peers[p.id]))} — ${p.alive ? "online" : "OFFLINE"} · ${p.doc_count} documenten${isCrawlNode(p.id) ? "" : " in " + leavesUnder(p.id).length + " nodes"}`);
       }
       tip.setLngLat(e.lngLat).setHTML(lines.join("<br>")).addTo(map);
     });
@@ -707,16 +707,18 @@ async function fetchOutlines(list) {
     }));
 }
 // Which region this node serves: shown next to the logo, in the tab title and on the map.
-// the gemeente nodes below an aggregator (they hold the documents)
+// the crawl nodes below an aggregator (they hold the documents)
 function leavesUnder(id, seen = new Set()) {
   const p = peers[id];
   if (seen.has(id)) return [];
-  if (!p) return [id];  // configured but never seen: a gemeente that is not running
+  if (!p) return [id];  // configured but never seen: a crawl node that is not running
   seen.add(id);
   return p.role === "aggregator" ? (p.children || []).flatMap(c => leavesUnder(c, seen)) : [id];
 }
-const isGemeente = id => (peers[id]?.role || "gemeente") === "gemeente";
-const isGemeenteRole = r => (r.peers.find(p => p.id === r.self)?.role || "gemeente") === "gemeente";
+// a crawl node holds an index; "gemeente" is its role as older nodes still report it
+const isCrawlRole = role => !role || role === "crawl" || role === "gemeente";
+const isCrawlNode = id => isCrawlRole(peers[id]?.role);
+const isCrawlNodeRole = r => isCrawlRole(r.peers.find(p => p.id === r.self)?.role);
 function showSelf(p) {
   if (selfId && regionName(p) === selfName) return;
   const first = !selfId;
@@ -724,14 +726,14 @@ function showSelf(p) {
   if (view === "contact") loadContact();  // now with the region's name
   const here = $("here");
   here.innerHTML = `<span class="dot"></span>${esc(selfName)}`;
-  const n = isGemeente(p.id) ? 0 : leavesUnder(p.id).length;
-  here.title = n ? `Een zoekopdracht hier vraagt de gemeenten in ${selfName} om resultaten.`
-                 : `Je zoekt in ${selfName}: alleen resultaten uit deze gemeente.`;
-  $("nav-status").hidden = !n && isGemeente(p.id);
+  const n = isCrawlNode(p.id) ? 0 : leavesUnder(p.id).length;
+  here.title = n ? `Een zoekopdracht hier vraagt de nodes in ${selfName} om resultaten.`
+                 : `Je zoekt in ${selfName}: alleen resultaten van deze node.`;
+  $("nav-status").hidden = !n && isCrawlNode(p.id);
   here.style.setProperty("--rc", color(selfId));
   here.hidden = false;
   const online = leavesUnder(p.id).filter(id => peers[id]?.alive).length;
-  $("tagline").textContent = n ? `Zoeken in ${selfName} · ${online} van ${n} gemeenten online` : `Zoeken in ${selfName}`;
+  $("tagline").textContent = n ? `Zoeken in ${selfName} · ${online} van ${n} nodes online` : `Zoeken in ${selfName}`;
   document.title = !$("q").value.trim() && !type && view === "search" ? `${selfName} — geofed`
     : document.title.replace(/— geofed$/, `— geofed ${selfName}`);
   align();
@@ -748,19 +750,19 @@ async function loadPeers() {
   try {
     const r = await (await fetch("/federation/peers?outlines=false")).json();
     const features = [];
-    // the outlines this page draws: a gemeente node only its own, an aggregator all of them
-    await fetchOutlines(isGemeenteRole(r) ? r.peers.filter(p => p.id === r.self) : r.peers);
+    // the outlines this page draws: a crawl node only its own, an aggregator all of them
+    await fetchOutlines(isCrawlNodeRole(r) ? r.peers.filter(p => p.id === r.self) : r.peers);
     peers = {};
     for (const p of r.peers.sort((a, b) => a.id.localeCompare(b.id))) {
       p.region = outlines[p.id]?.v === p.region_v && outlines[p.id].region ? outlines[p.id].region
         : outlines[p.id]?.region || (p.bbox ? boxOf(p.bbox) : null);
       peers[p.id] = p; color(p.id);
     }
-    // a gemeente node is about itself only: no count of other regions under its map
-    $("who").hidden = isGemeente(r.self);
+    // a crawl node is about itself only: no count of other regions under its map
+    $("who").hidden = isCrawlNode(r.self);
     $("who").textContent = `Node voor ${regionName(peers[r.self]) || r.self} · ${r.peers.filter(p => p.alive).length} van ${r.peers.length} regio’s online`;
-    // a gemeente node shows only its own gemeente; an aggregator shows the regions around and below it
-    const shown = isGemeente(r.self) ? r.peers.filter(p => p.id === r.self) : r.peers;
+    // a crawl node shows only its own region; an aggregator shows the regions around and below it
+    const shown = isCrawlNode(r.self) ? r.peers.filter(p => p.id === r.self) : r.peers;
     for (const p of shown) {
       if (p.id === r.self && !nodeReady) continue;  // not set up: its "region" is the whole world
       for (const f of featuresOf(p.region))
@@ -844,7 +846,7 @@ function eventLine(h) {
   return cancelled + parts.join(" · ");
 }
 
-// the gemeente a result comes from, as a link to its own node with the same search (?q=…&type=…)
+// the crawl node a result comes from, as a link to it with the same search (?q=…&type=…)
 function nodeLink(id) {
   const name = `<span class="dot" style="background:${color(id)}"></span>${esc(regionName(peers[id]) || id)}`;
   const url = peers[id]?.url;
@@ -895,8 +897,8 @@ async function search(ev, frame = !!ev) {
   // slow: it is up, but the search did not wait for it (its usual answer time had long passed)
   const slow = Object.values(r.nodes).filter(n => n.status === "slow").length;
   const offline = Object.keys(r.nodes).length - searched - slow;
-  $("meta").innerHTML = `${count} (${(r.took_ms / 1000).toFixed(2).replace(".", ",")} s, ${isGemeente(r.coordinator) ? "alleen " + esc(selfName || r.coordinator) : searched + " " + (searched === 1 ? "gemeente" : "gemeenten") + " doorzocht"})` +
-    (slow ? ` · ${slow} ${slow === 1 ? "gemeente antwoordde" : "gemeenten antwoordden"} te laat` : "") +
+  $("meta").innerHTML = `${count} (${(r.took_ms / 1000).toFixed(2).replace(".", ",")} s, ${isCrawlNode(r.coordinator) ? "alleen " + esc(selfName || r.coordinator) : searched + " " + (searched === 1 ? "node" : "nodes") + " doorzocht"})` +
+    (slow ? ` · ${slow} ${slow === 1 ? "node antwoordde" : "nodes antwoordden"} te laat` : "") +
     (offline ? ` · <a href="/?view=status" class="to-status">${offline} offline</a>` : "");
 
   popup?.remove();
@@ -931,7 +933,7 @@ async function search(ev, frame = !!ev) {
       ${when}<div class="snip">${snippet(h.body, terms)}</div>
       <div class="hmeta" title="score ${h.score.toFixed(3)} · geleverd door ${esc(h.served_by)}">
         ${nodeLink(h.owner)}
-        ${!h.location ? `<span title="Deze pagina heeft geen eigen plek: ze gaat over de hele gemeente">hele gemeente</span>` : ""}
+        ${!h.location ? `<span title="Deze pagina heeft geen eigen plek: ze gaat over het hele gebied">hele gebied</span>` : ""}
         ${h.distance_km != null ? `<span>${String(h.distance_km).replace(".", ",")} km verderop</span>` : ""}
         ${h.location && HAS_MAP ? `<button class="onmap" data-i="${i}">Toon op kaart</button>` : ""}
       </div></div>`;
@@ -962,16 +964,16 @@ $("f").addEventListener("submit", search);
 $("more").onclick = () => { k = Math.min(100, k + PAGE); search(); };
 
 // ---------------------------------------------------------------- hand-picked sites
-// Each gemeente's node keeps its own crawl list and crawls it. A page gets a position only from
-// clear evidence (its own coordinates, the site's pin or address); otherwise it is about the whole gemeente.
+// Each crawl node keeps its own crawl list and crawls it. A page gets a position only from
+// clear evidence (its own coordinates, the site's pin or address); otherwise it is about the whole region.
 let region = null, pin = null;
 const msg = (text, cls = "") => { $("s-msg").textContent = text; $("s-msg").className = "meta " + cls; };
 
-// A node manages and crawls only its own sites: a gemeente node its own, an aggregator none.
+// A node manages and crawls only its own sites: a crawl node its own, an aggregator none.
 function fillRegionSelect(self) {
-  const own = isGemeente(self), first = region === null && own;
+  const own = isCrawlNode(self), first = region === null && own;
   region = own ? self : null;
-  if (first && view === "sites") loadSites();  // the page opened on Sites before this node knew its gemeente
+  if (first && view === "sites") loadSites();  // the page opened on Sites before this node knew its region
   $("nav-sites").hidden = !own;
   $("s-form").hidden = !own;
   $("s-lead").hidden = !own;
@@ -981,7 +983,7 @@ function fillRegionSelect(self) {
   if (!own) {
     const links = leavesUnder(self).filter(id => peers[id]?.url)
       .map(id => `<a href="${esc(peers[id].url)}/?view=sites" target="_blank" rel="noopener">${esc(regionName(peers[id]))}</a>`);
-    const html = `${esc(regionName(peers[self]))} is geen gemeente en crawlt niets. Elke gemeente beheert en crawlt haar eigen sites op haar eigen node` +
+    const html = `${esc(regionName(peers[self]))} verzamelt alleen resultaten en crawlt niets. Elke node met een eigen index beheert en crawlt zijn eigen sites` +
       (links.length ? `: ${links.join(", ")}.` : ".");
     if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
   }
@@ -1005,10 +1007,10 @@ async function showAddress(loc, out, prefix = "") {
   if (a && out.dataset.loc === addrKey(loc)) out.innerHTML = `${esc(prefix)}${esc(a)} <span class="c-mute">(${coords(loc)})</span>`;
 }
 
-// says where a location lies: a site must be in this gemeente (one elsewhere is added on that gemeente's node).
-// Returns true when the spot belongs to this gemeente.
+// says where a location lies: a site must be in this node's region (one elsewhere is added on that region's node).
+// Returns true when the spot belongs to this node.
 async function checkLoc(loc, out) {
-  if (!loc) { out.dataset.loc = ""; out.textContent = "de hele gemeente"; return true; }
+  if (!loc) { out.dataset.loc = ""; out.textContent = "het hele gebied"; return true; }
   out.dataset.loc = addrKey(loc);
   showAddress(loc, out);
   try {
@@ -1017,12 +1019,12 @@ async function checkLoc(loc, out) {
     out.dataset.loc = "";  // stop the address replacing the warning
     out.innerHTML = `${coords(loc)} — <span class="err">` + (r.owner
       ? `hoort bij <a href="${esc(r.url)}/?view=sites" target="_blank" rel="noopener">${esc(regionName(peers[r.owner]))}</a>; voeg de site daar toe`
-      : "ligt buiten deze gemeente") + "</span>";
+      : "ligt buiten het gebied van deze node") + "</span>";
     return false;
   } catch { return true; }  // the node will check again when saving
 }
 
-// An address typed by hand → spots in this gemeente to choose from (the node asks Nominatim, cached)
+// An address typed by hand → spots in this node's region to choose from (the node asks Nominatim, cached)
 function addressSearch(input, button, results, onPick) {
   const go = async () => {
     const q = input.value.trim();
@@ -1034,7 +1036,7 @@ function addressSearch(input, button, results, onPick) {
       const r = await res.json();
       if (!res.ok) { results.innerHTML = `<div class="f err">${esc(errText(r))}</div>`; return; }
       if (!r.results.length) {
-        results.innerHTML = `<div class="f">Niets gevonden in deze gemeente${r.elsewhere ? ` (${r.elsewhere} buiten de gemeente)` : ""}. Probeer straat en huisnummer, of kies op de kaart.</div>`;
+        results.innerHTML = `<div class="f">Niets gevonden in dit gebied${r.elsewhere ? ` (${r.elsewhere} buiten het gebied)` : ""}. Probeer straat en huisnummer, of kies op de kaart.</div>`;
         return;
       }
       results.innerHTML = r.results.map((x, i) => `<button type="button" data-i="${i}">${esc(x.address)}</button>`).join("");
@@ -1072,9 +1074,9 @@ function pickLocation(current, label) {
         for (const l of lmMap.getStyle().layers)
           if (l.type === "symbol" && l.layout?.["text-field"])
             lmMap.setLayoutProperty(l.id, "text-field", ["coalesce", ["get", "name:nl"], ["get", "name"]]);
-        lmMap.addSource("gemeente", { type: "geojson", data: empty() });
-        lmMap.addLayer({ id: "g-fill", type: "fill", source: "gemeente", paint: { "fill-color": "#5fd3a6", "fill-opacity": 0.06 } });
-        lmMap.addLayer({ id: "g-line", type: "line", source: "gemeente", paint: { "line-color": "#5fd3a6", "line-width": 2 } });
+        lmMap.addSource("area", { type: "geojson", data: empty() });
+        lmMap.addLayer({ id: "g-fill", type: "fill", source: "area", paint: { "fill-color": "#5fd3a6", "fill-opacity": 0.06 } });
+        lmMap.addLayer({ id: "g-line", type: "line", source: "area", paint: { "line-color": "#5fd3a6", "line-width": 2 } });
         lmShowArea();
       });
       lmMap.on("click", e => lmSet({ lat: +e.lngLat.lat.toFixed(6), lon: +e.lngLat.wrap().lng.toFixed(6) }));
@@ -1087,8 +1089,8 @@ function pickLocation(current, label) {
 }
 function lmShowArea() {
   const g = peers[region]?.region;
-  if (!g || !lmMap.getSource("gemeente")) return;
-  lmMap.getSource("gemeente").setData(g);
+  if (!g || !lmMap.getSource("area")) return;
+  lmMap.getSource("area").setData(g);
   lmMap.fitBounds(lmChoice ? [[lmChoice.lon - 0.02, lmChoice.lat - 0.012], [lmChoice.lon + 0.02, lmChoice.lat + 0.012]]
                            : boundsOf(g), { padding: 30, duration: 0 });
 }
@@ -1101,7 +1103,7 @@ async function lmSet(loc, check = true) {
   } else lmMarker.setLngLat([loc.lon, loc.lat]);
   $("lm-ok").disabled = true;
   const ok = await checkLoc(loc, $("lm-out"));
-  if (lmChoice === loc) $("lm-ok").disabled = !ok;  // a spot in another gemeente cannot be chosen here
+  if (lmChoice === loc) $("lm-ok").disabled = !ok;  // a spot in another node's region cannot be chosen here
 }
 function lmClose(value) {
   $("loc-modal").close();
@@ -1128,7 +1130,7 @@ $("s-pick").onclick = async () => {
   if (loc !== undefined) setAddPin(loc);
 };
 $("s-pin-clear").onclick = () => setAddPin(null);
-function setPin() { pin = null; $("s-pin").dataset.loc = ""; $("s-pin").textContent = "de hele gemeente";
+function setPin() { pin = null; $("s-pin").dataset.loc = ""; $("s-pin").textContent = "het hele gebied";
   $("s-pin-clear").hidden = true; }
 
 let sitesTimer = null;
@@ -1160,11 +1162,11 @@ const STATE_NL = { alias: "alias", done: "klaar", crawling: "bezig", queued: "in
   interrupted: "onderbroken", cancelled: "geannuleerd", new: "nieuw" };
 
 // ---------------------------------------------------------------- status (aggregator nodes)
-// The tree below this node, checked live by the node on every load: each gemeente is asked now.
+// The tree below this node, checked live by the node on every load: each crawl node is asked now.
 const ST = { up: ["online", "ok"], down: ["offline", "bad"], unknown: ["nooit gezien", "off"], loop: ["lus", "bad"] };
 const errNl = e => /timeout/i.test(e) ? "geen antwoord op tijd" : /Connect/i.test(e) ? "geen verbinding" : "fout van de node";
 const secsAgo = s => s < 90 ? `${Math.round(s)} s geleden` : s < 5400 ? `${Math.round(s / 60)} min geleden` : `${Math.round(s / 3600)} uur geleden`;
-const gemeenten = n => n.role === "aggregator" ? (n.children || []).flatMap(gemeenten) : [n];
+const crawlNodes = n => n.role === "aggregator" ? (n.children || []).flatMap(crawlNodes) : [n];
 let statusTimer = null, statusTree = null;
 
 async function loadStatus() {
@@ -1182,10 +1184,10 @@ async function loadStatus() {
 function statusRow(n, depth) {
   const [label, cls] = ST[n.status] || [n.status, "off"];
   const agg = n.role === "aggregator";
-  const kids = agg ? gemeenten(n) : [];
+  const kids = agg ? crawlNodes(n) : [];
   const facts = [
     esc(n.id),
-    agg ? `${kids.filter(k => k.status === "up").length} van ${kids.length} gemeenten online`
+    agg ? `${kids.filter(k => k.status === "up").length} van ${kids.length} nodes online`
         : n.status === "up" ? `${n.docs} documenten` : null,
     n.status === "up" && n.ms != null ? `${Math.round(n.ms)} ms` : null,
     !agg && n.status === "up" && n.url ? `<a href="${esc(n.url)}/?view=sites" target="_blank" rel="noopener">sites beheren ↗</a>` : null,
@@ -1203,7 +1205,7 @@ function statusRow(n, depth) {
       <button class="sec danger" data-del="${esc(n.id)}">Verwijderen</button></div>` : "";
   return `<div class="strow" style="--d:${depth - 1}"><span class="sdot ${cls}"></span>
       <div class="sbody"><div class="t">${n.url && n.status === "up" ? `<a href="${esc(n.url)}/" target="_blank" rel="noopener">${esc(n.name || n.id)}</a>` : esc(n.name || n.id)} <span class="state ${esc(n.status)}">${label}</span>
-        <span class="kind">${agg ? "regio" : n.role === "gemeente" ? "gemeente" : ""}</span></div>
+        <span class="kind">${agg ? "regio" : isCrawlRole(n.role) ? "node" : ""}</span></div>
         <div class="f">${facts}</div>${contact}</div>${acts}</div>` +
     (n.children || []).map(c => statusRow(c, depth + 1)).join("");
 }
@@ -1211,12 +1213,12 @@ function statusRow(n, depth) {
 function renderStatus(t) {
   $("st-title").textContent = `Status · ${t.name}`;
   if (t.role !== "aggregator") {
-    $("st-sum").innerHTML = "Dit is een gemeente-node: hij heeft zelf de index en geen regio’s onder zich.";
+    $("st-sum").innerHTML = "Dit is een node met een eigen index: hij crawlt zelf en heeft geen regio’s onder zich.";
     $("st-tree").innerHTML = ""; $("c-form").hidden = true; return;
   }
   $("c-form").hidden = false;
-  const all = gemeenten(t), up = all.filter(n => n.status === "up").length;
-  $("st-sum").innerHTML = `<b>${up}</b> van ${all.length} gemeenten online`;
+  const all = crawlNodes(t), up = all.filter(n => n.status === "up").length;
+  $("st-sum").innerHTML = `<b>${up}</b> van ${all.length} nodes online`;
   $("st-tree").innerHTML = (t.children || []).map(c => statusRow(c, 1)).join("") ||
     `<div class="f">Nog geen regio’s onder ${esc(t.name)}.</div>`;
   $("st-tree").querySelectorAll("[data-edit]").forEach(b => b.onclick = () => editChild(b.dataset.edit));
@@ -1226,7 +1228,7 @@ function renderStatus(t) {
 function renderRequests(reqs) {
   $("st-req").hidden = !reqs.length;
   $("st-req-list").innerHTML = reqs.map(r => `<div class="req"><div class="sbody">
-      <div class="t">${esc(r.name)} <span class="kind">${r.role === "aggregator" ? "regio" : "gemeente"}</span></div>
+      <div class="t">${esc(r.name)} <span class="kind">${r.role === "aggregator" ? "regio" : "node"}</span></div>
       <div class="f">${esc(r.id)} · <a href="${esc(r.url)}/" target="_blank" rel="noopener">${esc(r.url)}</a></div></div>
       <button class="btn admin" data-admit="${esc(r.id)}">Toevoegen</button>
       <button class="sec danger admin" data-decline="${esc(r.id)}">Weigeren</button></div>`).join("");
@@ -1284,12 +1286,12 @@ document.addEventListener("click", ev => {
   if (a) { ev.preventDefault(); history.pushState(null, "", "/?view=status"); fromUrl(); }
 });
 
-// The crawl list of this gemeente: one list, every entry alike
+// The crawl list of this crawl node: one list, every entry alike
 let editing = null;  // id of the entry whose edit form is open
-// where an entry is: its pin, its own address (found on its pages), or the whole gemeente
+// where an entry is: its pin, its own address (found on its pages), or the whole region
 const sitePlace = s => s.pinned ? `speld op ${s.lat.toFixed(4)}, ${s.lon.toFixed(4)}`
   : s.address && s.lat != null ? `adres van de website: ${s.address}`
-  : s.lat != null ? `adres van de website (${s.lat.toFixed(4)}, ${s.lon.toFixed(4)})` : "de hele gemeente";
+  : s.lat != null ? `adres van de website (${s.lat.toFixed(4)}, ${s.lon.toFixed(4)})` : "het hele gebied";
 // website types (sitetypes.py): they steer the crawl and are shown with every result
 const SITE_TYPES = {
   overheid: ["Overheid", "gemeente, provincie, waterschap: veel pagina’s, elke week"],
@@ -1305,12 +1307,12 @@ const typeBadges = types => (types || []).map(t => `<span class="stype" title="$
 const checkedTypes = root => [...root.querySelectorAll('input[name="type"]:checked')].map(i => i.value);
 const everyNl = h => !h ? null : h <= 24 ? "elke dag" : h <= 24 * 7 ? "elke week" : "elke maand";
 $("s-types").innerHTML = typeChips("type");
-// a source is local (the whole website belongs to the gemeente) or general (nos.nl: only its articles about the gemeente)
+// a source is local (the whole website belongs to the region) or general (nos.nl: only its articles about the region)
 const KIND_HINT = {
-  local: "Een website van of over deze gemeente: de hele website wordt gelezen en elke pagina hoort bij de gemeente. Links naar andere websites worden niet gevolgd, maar als voorstel bewaard.",
-  general: "Een website over het hele land of de regio (nos.nl, bd.nl): hij wordt niet doorzocht. Alleen artikelen over de plaatsen van deze gemeente worden opgezocht via zijn nieuws-sitemap, zijn feed en een eventuele pagina voor deze gemeente.",
+  local: "Een website uit of over dit gebied: de hele website wordt gelezen en elke pagina hoort bij het gebied. Links naar andere websites worden niet gevolgd, maar als voorstel bewaard.",
+  general: "Een website over het hele land of de regio (nos.nl, bd.nl): hij wordt niet doorzocht. Alleen artikelen over de plaatsen in dit gebied worden opgezocht via zijn nieuws-sitemap, zijn feed en een eventuele pagina voor dit gebied.",
 };
-const SCOPE_HINT = { local: "padvoorvoegsel, bijv. /nieuws", general: "pagina voor deze gemeente, bijv. /lokaal/vught" };
+const SCOPE_HINT = { local: "padvoorvoegsel, bijv. /nieuws", general: "pagina voor dit gebied, bijv. /lokaal/vught" };
 function showKind() {
   const k = document.querySelector('input[name="s-kind"]:checked').value;
   $("s-kind-hint").textContent = KIND_HINT[k];
@@ -1347,32 +1349,32 @@ function siteRow(s) {
           <div class="fld">Soort website<div class="tpick">${typeChips("type", s.types)}</div></div>
           <div class="row">
             <label class="fld">Max. pagina’s<input type="number" name="max_pages" min="1" max="5000" placeholder="${s.profile?.max_pages || 50} (uit het type)" value="${s.max_pages || ""}"></label>
-            <label class="fld">${s.local === false ? "Pagina voor deze gemeente" : "Alleen pad"}<input type="text" name="scope" placeholder="${s.local === false ? "bijv. /lokaal/vught" : "bijv. /nieuws"}" value="${esc(s.scope || "")}"></label>
+            <label class="fld">${s.local === false ? "Pagina voor dit gebied" : "Alleen pad"}<input type="text" name="scope" placeholder="${s.local === false ? "bijv. /lokaal/vught" : "bijv. /nieuws"}" value="${esc(s.scope || "")}"></label>
           </div>
           <div class="fld">Bron<div class="tpick">
             <label class="tchip"><input type="radio" name="kind" value="local" ${s.local === false ? "" : "checked"}>Lokale website</label>
             <label class="tchip"><input type="radio" name="kind" value="general" ${s.local === false ? "checked" : ""}>Algemene website</label></div></div>
-          <div class="hint">Lokaal: de hele website hoort bij de gemeente. Algemeen: alleen artikelen over de plaatsen van de gemeente, opgezocht via sitemap, feed en de pagina voor deze gemeente.</div>
+          <div class="hint">Lokaal: de hele website hoort bij het gebied. Algemeen: alleen artikelen over de plaatsen in het gebied, opgezocht via sitemap, feed en de pagina voor dit gebied.</div>
         </fieldset>
         <fieldset><legend>Locatie</legend>
           <div class="pin"><b class="where-out">${place}</b></div>
           <div class="acts"><button type="button" class="sec" data-act="pick">Locatie kiezen…</button>
             <button type="button" class="sec" data-act="nofix">Geen vaste plek</button></div>
-          <div class="hint">Zonder vaste plek: het adres dat de website zelf noemt, anders de hele gemeente.</div>
+          <div class="hint">Zonder vaste plek: het adres dat de website zelf noemt, anders het hele gebied.</div>
         </fieldset>
       </div>
       <div class="acts"><button class="btn">Opslaan</button><button type="button" class="sec" data-act="cancel">Annuleren</button></div>
     </form>` : "";
   const pages = s.state === "crawling" && st ? `${st.indexed} <span class="c-mute">/ ${st.fetched}</span>` : `${s.doc_count}`;
   const settings = [
-    s.local === false ? "algemeen: alleen artikelen over de gemeente" : "lokaal" + (s.pinned ? " · speld" : s.lat != null ? " · adres" : " · hele gemeente"),
+    s.local === false ? "algemeen: alleen artikelen over het gebied" : "lokaal" + (s.pinned ? " · speld" : s.lat != null ? " · adres" : " · hele gebied"),
     s.scope ? (s.local === false ? `pagina ${esc(s.scope)}` : `alleen ${esc(s.scope)}`) : null,
     `max. ${s.max_pages || s.profile?.max_pages || 50}`,
     everyNl(s.profile?.every_h) ? `${everyNl(s.profile.every_h)} opnieuw` : null,
   ].filter(Boolean).join(" · ");
   const look = s.last_stats?.lookup;
   const where = s.local === false
-    ? "algemene website: alleen artikelen over de plaatsen van de gemeente" +
+    ? "algemene website: alleen artikelen over de plaatsen in het gebied" +
       (look ? ` · laatste keer ${look.seen} artikelen bekeken, ${look.candidates} opgehaald` : "")
     : place;
   return `<div class="srow site" data-id="${esc(s.id)}">
@@ -1512,7 +1514,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     html = empty || `<div class="stable">${head}${slice.map(siteRow).join("")}</div>` + pg;
   } else if (siteTab === "sugg") {
     const head = `<div class="stable-head">${th("sugg", "host", "Website")}${th("sugg", "from", "Gelinkt vanaf")}${th("sugg", "links", "Links")}<div></div></div>`;
-    html = `<div class="hint">Websites waar de lokale websites naar linken. Ze worden niet gecrawld: voeg ze toe als ze bij deze gemeente horen, of negeer ze.</div>` +
+    html = `<div class="hint">Websites waar de lokale websites naar linken. Ze worden niet gecrawld: voeg ze toe als ze bij dit gebied horen, of negeer ze.</div>` +
       (empty || `<div class="stable t-sugg">${head}${slice.map(suggRow).join("")}</div>` + pg);
   } else if (siteTab === "dis") {
     const head = `<div class="stable-head">${th("dis", "host", "Website")}${th("dis", "from", "Gelinkt vanaf")}${th("dis", "links", "Links")}<div></div></div>`;
@@ -1584,7 +1586,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
       picked = loc;
       const out = f.querySelector(".where-out");
       if (loc) checkLoc(loc, out);
-      else { out.dataset.loc = ""; out.textContent = "geen vaste plek: het adres van de website, anders de hele gemeente"; }
+      else { out.dataset.loc = ""; out.textContent = "geen vaste plek: het adres van de website, anders het hele gebied"; }
     };
     on("pick", async () => {
       const loc = await pickLocation(picked !== undefined ? picked : s.lat != null ? { lat: s.lat, lon: s.lon } : null, s.name || s.url);  // its pin or its address
@@ -1681,7 +1683,7 @@ async function loadContact() {
     <div class="codebox">${esc(s.effective_user_agent)}</div>
     <p>Liever niet gecrawld worden? Zet in uw robots.txt:</p>
     <div class="codebox">User-agent: ${esc(token)}\nDisallow: /</div>`
-    : `<p class="f">Deze node crawlt zelf niets: hij vraagt de gemeenten in ${esc(name)} om resultaten.</p>`;
+    : `<p class="f">Deze node crawlt zelf niets: hij vraagt de nodes in ${esc(name)} om resultaten.</p>`;
 }
 
 // ---------------------------------------------------------------- settings: the node's owner and its crawler
@@ -1884,7 +1886,7 @@ $("rg-reset").onclick = async () => {
 };
 $("set-nodename-reset").onclick = () => { if (regionInfo) $("set-nodename").value = regionInfo.original_name; };
 
-// ---------------------------------------------------------------- places: which articles of general websites are about the gemeente
+// ---------------------------------------------------------------- places: which articles of general websites are about the region
 let places = [];
 const plmsg = (text, cls = "") => { $("pl-msg").textContent = text; $("pl-msg").className = "meta " + cls; };
 const SOURCE_NL = { gemeente: "gemeente", woonplaats: "woonplaats", wijk: "wijk", buurt: "buurt", eigen: "eigen" };
@@ -1893,7 +1895,7 @@ function showPlaces(p) {
   $("pl-code").value = p.code || "";
   $("pl-pc").value = (p.postcodes || []).join(", ");
   $("pl-info").textContent = p.default
-    ? "Nog niet opgehaald: alleen de naam van de gemeente telt. Haal de woonplaatsen, wijken en buurten op bij het CBS en de BAG."
+    ? "Nog niet opgehaald: alleen de naam van het gebied telt. Haal de woonplaatsen, wijken en buurten op bij het CBS en de BAG."
     : `${p.gemeente || ""}${p.code ? " (" + p.code + ")" : ""} · ${places.filter(n => n.strength === "strong").length} sterk, ` +
       `${places.filter(n => n.strength === "weak").length} zwak` + (p.fetched ? ` · opgehaald ${new Date(p.fetched * 1000).toLocaleDateString(LOCALE)}` : "");
   renderPlaces();

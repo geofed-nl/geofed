@@ -1,4 +1,4 @@
-"""Finding the articles about a gemeente on a general website, without crawling it.
+"""Finding the articles about a crawl node's region on a general website, without crawling it.
 
 A general website (nos.nl, bd.nl, Omroep Brabant) writes about the whole country or
 region. Its own search is usually closed to robots (robots.txt disallows /zoeken), so
@@ -6,7 +6,7 @@ the candidates come from what the site publishes for machines:
 
 * its news sitemap (listed in robots.txt): every recent article with title and keywords
 * its RSS/Atom feeds (advertised on the home page): recent articles with titles
-* optionally a section page for this gemeente (omroepbrabant.nl/lokaal/vught): every
+* optionally a section page for this region (omroepbrabant.nl/lokaal/vught): every
   article it links to on the same site
 
 An article from the sitemap or a feed is a candidate when a strong place name is in its
@@ -141,7 +141,7 @@ async def candidates(client: httpx.AsyncClient, site_url: str, section: str | No
             if matcher.candidate(it.title, it.url):
                 add(it.url, "feed")
 
-    # 3. the section page for this gemeente: all its articles
+    # 3. the section page for this region: all its articles
     if section:
         page_url = section if section.startswith("http") else base + "/" + section.lstrip("/")
         html = await _get(client, page_url)

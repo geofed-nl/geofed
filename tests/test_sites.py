@@ -1,4 +1,4 @@
-"""The crawl list of a gemeente node: one list, every entry added, edited, crawled and removed alike."""
+"""The crawl list of a crawl node: one list, every entry added, edited, crawled and removed alike."""
 import asyncio
 import json
 from pathlib import Path
@@ -47,7 +47,7 @@ def docs_of(node):
     return {d.data["url"]: d for d in node.index.docs.values()}
 
 
-def test_a_local_site_without_a_known_position_is_about_the_whole_gemeente(node):
+def test_a_local_site_without_a_known_position_is_about_the_whole_region(node):
     async def go():
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url="www.vught.example", name="Vught.nu"))
@@ -59,7 +59,7 @@ def test_a_local_site_without_a_known_position_is_about_the_whole_gemeente(node)
     docs = docs_of(node)
     assert set(docs) == {"https://www.vught.example/", "https://www.vught.example/a", "https://www.vught.example/b"}
     home, a, b = (docs[f"https://www.vught.example/{x}"] for x in ("", "a", "b"))
-    # no clear position (Amsterdam coords ignored, no pin): about the whole gemeente, not its centre
+    # no clear position (Amsterdam coords ignored, no pin): about the whole region, not its centre
     assert not home.has_location and home.data["location"] is None
     assert "geo:area" in home.data["tags"] and "local-site" in home.data["tags"] and not a.has_location
     assert (b.lat, b.lon) == (51.6317, 5.2306) and "geo:jsonld" in b.data["tags"]  # own coords inside region kept
@@ -261,7 +261,7 @@ def test_a_position_comes_only_from_a_pin_or_the_websites_own_address(node):
     asyncio.run(go())
 
 
-def test_pages_about_the_whole_gemeente_pass_an_area_filter_that_meets_it(node):
+def test_pages_about_the_whole_region_pass_an_area_filter_that_meets_it(node):
     from geofed.node import InternalQuery
     node.index.put({"id": "a", "title": "Kermis", "body": "kermis", "location": None, "tags": ["geo:area"]}, "vught")
 
@@ -274,7 +274,7 @@ def test_pages_about_the_whole_gemeente_pass_an_area_filter_that_meets_it(node):
     assert [h["area"] for h in inside] == ["vught"] and elsewhere == []
 
 
-def test_old_pages_put_at_the_centre_become_about_the_whole_gemeente(tmp_path, monkeypatch):
+def test_old_pages_put_at_the_centre_become_about_the_whole_region(tmp_path, monkeypatch):
     for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"),
                  "GEOFED_DATA_DIR": str(tmp_path)}.items():
         monkeypatch.setenv(k, v)
@@ -340,7 +340,7 @@ def test_an_address_found_while_crawling_gives_the_location(node):
     assert set(asked) == set(SPOTS)
 
 
-def test_an_address_outside_the_gemeente_is_not_used(node):
+def test_an_address_outside_the_region_is_not_used(node):
     node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(found))
 
     async def locate(address, region):
@@ -383,7 +383,7 @@ def test_excluded_sites_can_be_allowed_back_or_forgotten(node):
 def test_every_event_on_a_calendar_page_gets_its_own_venue(node):
     """A calendar (The Events Calendar, as on klender.helvoirt.net): each event's venue address is looked up."""
     venues = [(f"Straat {i}", "5268 AA", "Helvoirt", (round(51.630 + i / 10000, 4), 5.230)) for i in range(15)]
-    venues.append(("De Lind 79A", "5061 HV", "Oisterwijk", (51.58, 5.19)))  # outside the gemeente: dropped
+    venues.append(("De Lind 79A", "5061 HV", "Oisterwijk", (51.58, 5.19)))  # outside the region: dropped
     events = [{"@context": "https://schema.org", "@type": "Event", "name": f"Activiteit {i}",
                "startDate": f"2099-12-{i + 1:02d}T19:30:00+01:00",
                "location": {"@type": "Place", "name": f"Zaal {i}", "address": {

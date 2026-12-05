@@ -1,4 +1,4 @@
-"""Index work and page parsing run in worker threads: while a gemeente searches or crawls, its
+"""Index work and page parsing run in worker threads: while a crawl node searches or crawls, its
 event loop keeps answering (gossip heartbeats go on, so it is never wrongly marked down)."""
 import asyncio
 import os

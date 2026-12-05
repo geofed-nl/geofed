@@ -1,11 +1,11 @@
 """Joining the federation: which aggregator this node hangs under.
 
 A new node starts on its own. Its operator sets its region and then names its parent:
-the aggregator directly above it (a province above a gemeente, Nederland above a
+the aggregator directly above it (a province above a crawl node, Nederland above a
 province). The node then gossips with the parent and tells everyone whom it asked:
 the parent sees the request on its status page and adds the node as a child.
 
-* Crawl nodes (gemeenten) are the lowest level: nothing can hang under them, so a
+* Crawl nodes are the lowest level: nothing can hang under them, so a
   crawl node is never accepted as a parent.
 * Aggregators can hang under aggregators, as deep as needed.
 * Under a domain (GEOFED_DOMAIN) the parent follows from the name:
