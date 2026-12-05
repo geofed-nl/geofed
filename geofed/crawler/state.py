@@ -11,22 +11,24 @@ was fetched, what kind of page it was, the documents it produced and its links.
   articles and past events rarely; other pages weekly. Skipped pages still pass
   on their stored links, so the crawl reaches the same pages as before.
 
-Stored in SQLite (CrawlStore: one row per page, per website), and saved incrementally:
-only the pages that changed since the last save are written.
+Stored in SQLite (CrawlStore, in the node database: one row per page, per website, with its
+fields as columns, and the documents each page produced in their own table), and saved
+incrementally: only the pages that changed since the last save are written.
 """
 from __future__ import annotations
 
 import asyncio
 import datetime as dt
 import json
-import os
-import sqlite3
-import threading
 import time
 from collections import defaultdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .dates import to_date
+
+if TYPE_CHECKING:
+    from ..nodedb import NodeDB
 
 HOUR = 3600.0
 ROBOTS_TTL_H = 24  # robots.txt is used this long before it is asked again (RFC 9309: at most 24 h)
@@ -45,80 +47,129 @@ DEFAULT_REVISIT_HOURS = {
 }
 
 
+PAGE_COLUMNS = ("v", "fetched", "status", "etag", "lm", "kind", "published", "hash", "last_event", "sim")
+_SIGN = 1 << 63
+
+
+def entry_row(entry: dict, next_due: float | None) -> tuple[tuple, list[str]]:
+    """A page's entry → its columns in the pages table (after scope and url: PAGE_COLUMNS,
+    next_due, and anything else as JSON in extra) and the documents it produced."""
+    e = dict(entry)
+    docs = list(e.pop("docs", None) or [])
+    cols = [e.pop(c, None) for c in PAGE_COLUMNS]
+    sim = cols[-1]
+    if isinstance(sim, int) and sim >= _SIGN:  # a 64-bit simhash in SQLite's signed integer
+        cols[-1] = sim - (1 << 64)
+    return (*cols, next_due, json.dumps(e, ensure_ascii=False) if e else None), docs
+
+
+def row_entry(row, docs: list[str] | None) -> dict:
+    """entry_row the other way: the columns (PAGE_COLUMNS, then extra) → the page's entry."""
+    entry = {c: v for c, v in zip(PAGE_COLUMNS, row) if v is not None}
+    if entry.get("sim") is not None and entry["sim"] < 0:
+        entry["sim"] += 1 << 64
+    extra = row[len(PAGE_COLUMNS)]
+    if extra:
+        entry.update(json.loads(extra))
+    if docs:
+        entry["docs"] = docs
+    return entry
+
+
 class CrawlStore:
-    """Crawl states on disk, in SQLite: per scope (a website's id on a node, "default" on the
-    command line) one row per page, and the feeds and hosts it knows. None: in memory only.
+    """Crawl states on disk, in the node database (nodedb.py): per scope (a website's id on a
+    node, "default" on the command line) one row per page with its columns, which documents
+    each page produced, and the feeds, hosts and robots.txt files it knows. path None: in
+    memory only.
 
     A node reads and writes it from worker threads (load_async, CrawlState.save_async), so a
-    slow disk never holds up the event loop: one connection, one call at a time (the lock)."""
+    slow disk never holds up the event loop."""
 
-    def __init__(self, path: str | Path | None):
-        self.path = str(path) if path else ":memory:"
-        if path:
-            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
-        self.db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
-        self.lock = threading.Lock()
-        self.db.executescript("""
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            CREATE TABLE IF NOT EXISTS pages (scope TEXT NOT NULL, url TEXT NOT NULL, entry TEXT NOT NULL,
-                                              PRIMARY KEY (scope, url)) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS extra (scope TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
-                                              value TEXT NOT NULL, PRIMARY KEY (scope, kind, key)) WITHOUT ROWID;
-        """)
+    def __init__(self, path: str | Path | None = None, db: "NodeDB | None" = None):
+        from ..nodedb import NodeDB
+        self.nodedb = db or NodeDB.at(path)
+        self.path = self.nodedb.path
 
     def load(self, scope: str) -> dict:
-        with self.lock:
-            out = {"pages": {u: json.loads(e) for u, e in
-                             self.db.execute("SELECT url, entry FROM pages WHERE scope = ?", (scope,))},
-                   "feeds": {}, "sites": {}, "robots": {}}
-            for kind, key, value in self.db.execute("SELECT kind, key, value FROM extra WHERE scope = ?", (scope,)):
-                out.setdefault(kind, {})[key] = json.loads(value)
-        return out
+        def read(db):
+            docs = defaultdict(list)
+            for url, doc in db.execute("SELECT url, doc FROM page_docs WHERE scope = ? ORDER BY url, pos", (scope,)):
+                docs[url].append(doc)
+            cols = ", ".join(PAGE_COLUMNS)
+            out = {"pages": {u: row_entry(r, docs.get(u)) for u, *r in
+                             db.execute(f"SELECT url, {cols}, extra FROM pages WHERE scope = ?", (scope,))},
+                   "feeds": {u: json.loads(v) for u, v in
+                             db.execute("SELECT url, value FROM feeds WHERE scope = ?", (scope,))},
+                   "sites": {h: json.loads(v) for h, v in
+                             db.execute("SELECT host, value FROM hosts WHERE scope = ?", (scope,))},
+                   "robots": {}}
+            for origin, text, fetched, etag, lm, value in db.execute(
+                    "SELECT origin, text, fetched, etag, lm, value FROM robots WHERE scope = ?", (scope,)):
+                r = json.loads(value) if value else {}
+                r.update({k: v for k, v in (("text", text), ("fetched", fetched), ("etag", etag), ("lm", lm))
+                          if v is not None})
+                out["robots"][origin] = r
+            return out
+        return self.nodedb.run(read)
 
     async def load_async(self, scope: str) -> dict:
         return await asyncio.to_thread(self.load, scope)
 
     def has(self, scope: str) -> bool:
-        with self.lock:
-            return self.db.execute("SELECT 1 FROM pages WHERE scope = ? UNION ALL SELECT 1 FROM extra "
-                                   "WHERE scope = ? LIMIT 1", (scope, scope)).fetchone() is not None
+        return self.nodedb.run(lambda db: db.execute(
+            "SELECT 1 FROM pages WHERE scope = ? UNION ALL SELECT 1 FROM feeds WHERE scope = ? "
+            "UNION ALL SELECT 1 FROM hosts WHERE scope = ? LIMIT 1", (scope, scope, scope)).fetchone() is not None)
+
+    def due(self, scope: str, now: float, limit: int = 1000) -> list[str]:
+        """The pages of scope the revisit policy wants again by now (as last saved), soonest
+        first, without loading the state: the index on next_due answers it."""
+        return [r[0] for r in self.nodedb.run(lambda db: db.execute(
+            "SELECT url FROM pages WHERE scope = ? AND next_due <= ? ORDER BY next_due LIMIT ?",
+            (scope, now, limit)).fetchall())]
 
     @staticmethod
     def rows(scope: str, pages: dict[str, dict], gone: set[str], feeds: dict, sites: dict,
-             robots: dict | None = None) -> tuple[list, list, list]:
+             robots: dict | None = None, next_due: dict[str, float] | None = None) -> tuple[list, list, list]:
         """What write() stores, as rows: made where the state is changed (the event loop), so
         a worker thread writes a snapshot and never reads entries the crawl is changing."""
+        next_due = next_due or {}
         return ([(scope, u) for u in gone],
-                [(scope, u, json.dumps(e, ensure_ascii=False)) for u, e in pages.items()],
-                [(scope, kind, k, json.dumps(v, ensure_ascii=False))
+                [(scope, u, *entry_row(e, next_due.get(u))) for u, e in pages.items()],
+                [(kind, k, json.loads(json.dumps(v)))
                  for kind, d in (("feeds", feeds), ("sites", sites), ("robots", robots or {})) for k, v in d.items()])
 
     def write_rows(self, scope: str, rows: tuple[list, list, list]) -> None:
         """One transaction: the pages that changed, those dropped, and all feeds, hosts and
         robots.txt files (few)."""
+        from ..nodedb import insert_extra
         gone, pages, extra = rows
-        with self.lock:
-            db = self.db
-            db.execute("BEGIN")
-            try:
-                db.executemany("DELETE FROM pages WHERE scope = ? AND url = ?", gone)
-                db.executemany("INSERT OR REPLACE INTO pages VALUES (?, ?, ?)", pages)
-                db.execute("DELETE FROM extra WHERE scope = ?", (scope,))
-                db.executemany("INSERT INTO extra VALUES (?, ?, ?, ?)", extra)
-                db.execute("COMMIT")
-            except BaseException:
-                db.execute("ROLLBACK")
-                raise
+        n = len(PAGE_COLUMNS) + 2
+
+        def write(db):
+            changed = gone + [(s, u) for s, u, _, _ in pages]
+            db.executemany("DELETE FROM pages WHERE scope = ? AND url = ?", gone)
+            db.executemany("DELETE FROM page_docs WHERE scope = ? AND url = ?", changed)
+            db.executemany(f"INSERT OR REPLACE INTO pages VALUES (?, ?, {', '.join('?' * n)})",
+                           [(s, u, *row) for s, u, row, _ in pages])
+            db.executemany("INSERT OR IGNORE INTO page_docs VALUES (?, ?, ?, ?)",
+                           [(s, u, d, i) for s, u, _, docs in pages for i, d in enumerate(docs)])
+            for table in ("feeds", "hosts", "robots"):
+                db.execute(f"DELETE FROM {table} WHERE scope = ?", (scope,))
+            for kind, key, value in extra:
+                insert_extra(db, scope, kind, key, value)
+        self.nodedb.flush()
+        self.nodedb.transaction(write)
 
     def write(self, scope: str, pages: dict[str, dict], gone: set[str], feeds: dict, sites: dict,
               robots: dict | None = None) -> None:
         self.write_rows(scope, self.rows(scope, pages, gone, feeds, sites, robots))
 
     def clear(self, scope: str) -> None:
-        with self.lock:
-            self.db.execute("DELETE FROM pages WHERE scope = ?", (scope,))
-            self.db.execute("DELETE FROM extra WHERE scope = ?", (scope,))
+        def clear(db):
+            for table in ("pages", "page_docs", "feeds", "hosts", "robots"):
+                db.execute(f"DELETE FROM {table} WHERE scope = ?", (scope,))
+        self.nodedb.flush()
+        self.nodedb.transaction(clear)
 
     async def clear_async(self, scope: str) -> None:
         await asyncio.to_thread(self.clear, scope)
@@ -205,8 +256,10 @@ class CrawlState:
     def _rows(self):
         dirty, gone = self._dirty, self._gone
         self._dirty, self._gone = set(), set()
-        return self.store.rows(self.scope, {u: self.pages[u] for u in dirty if u in self.pages}, gone,
-                               self.feeds, self.sites, self.robots)
+        pages = {u: self.pages[u] for u in dirty if u in self.pages}
+        today = dt.date.today()
+        return self.store.rows(self.scope, pages, gone, self.feeds, self.sites, self.robots,
+                               {u: self.next_due(e, today) for u, e in pages.items()})
 
     def save(self) -> None:
         """Write what changed since the last save (nothing to do without a store)."""
@@ -289,6 +342,14 @@ class CrawlState:
             end = to_date(entry.get("last_event"))
             return "event_upcoming" if not end or end >= today else "event_past"
         return kind if kind in self.revisit else "page"
+
+    def next_due(self, entry: dict | None, today: dt.date | None = None) -> float:
+        """When the revisit policy wants this page again (0: now). Stored with the page, so
+        the store can list what is due without loading the state (CrawlStore.due); due()
+        decides, since a page's category moves with the date (fresh news gets old)."""
+        if not entry or not entry.get("fetched") or entry.get("v") != EXTRACTOR_VERSION:
+            return 0.0
+        return entry["fetched"] + self.revisit[self.category(entry, today or dt.date.today())] * HOUR
 
     def due(self, entry: dict | None, now: float | None = None, today: dt.date | None = None) -> bool:
         if not entry or not entry.get("fetched") or entry.get("v") != EXTRACTOR_VERSION:

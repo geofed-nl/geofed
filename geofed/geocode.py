@@ -8,8 +8,10 @@ Two services, chosen with GEOFED_GEOCODER:
 * "nominatim": only OpenStreetMap's Nominatim, as before.
 
 Nominatim is asked as its usage policy asks: with the node's own User-Agent (the owner's
-contact details, see settings.py), at most one request per second. Every answer is cached on
-disk (geocache.json in the data dir), so each spot is asked once.
+contact details, see settings.py), at most one request per second. Every answer is cached in
+the node database (nodedb.py, table geocache; a geocache.json of before is taken over), so
+each spot is asked once. Answers expire: an address after a year (streets get renamed), "not
+found" after a week (the register may have it by then).
 """
 from __future__ import annotations
 
@@ -21,12 +23,16 @@ from pathlib import Path
 
 import httpx
 
+from .nodedb import NodeDB, dumps, imported
+
 log = logging.getLogger("geofed.geocode")
 NOMINATIM = "https://nominatim.openstreetmap.org/reverse"
 PDOK = "https://api.pdok.nl/bzk/locatieserver/search/v3_1"
 GEOCODERS = ("pdok", "nominatim")
 SEARCH_LIMIT = 6
 PDOK_AT_ONCE = 4             # fair use: a few requests at a time
+FOUND_TTL_S = 365 * 86400  # a cached address is asked again after a year
+EMPTY_TTL_S = 7 * 86400    # "nothing there" after a week
 PDOK_REVERSE_M = 50          # a reverse lookup takes the nearest address within this distance
 PDOK_FIELDS = "type,weergavenaam,straatnaam,huis_nlt,postcode,woonplaatsnaam,centroide_ll,afstand"
 NL = (3.2, 50.7, 7.3, 53.7)  # lon/lat box around the Netherlands
@@ -64,7 +70,7 @@ def format_address(a: dict) -> str | None:
 
 class ReverseGeocoder:
     def __init__(self, node, path: str | None, url: str = NOMINATIM, service: str = "pdok",
-                 pdok: str = PDOK):
+                 pdok: str = PDOK, db: NodeDB | None = None):
         if service not in GEOCODERS:
             raise ValueError(f"GEOFED_GEOCODER must be one of {', '.join(GEOCODERS)}, not {service!r}")
         self.node = node
@@ -72,13 +78,30 @@ class ReverseGeocoder:
         self.service = service
         self.pdok = pdok.rstrip("/")
         self._pdok_slots = asyncio.Semaphore(PDOK_AT_ONCE)
-        self.path = Path(path) if path else None
-        self.cache: dict[str, str | None] = {}
-        if self.path and self.path.exists():
-            try:
-                self.cache = json.loads(self.path.read_text(encoding="utf-8"))
-            except ValueError:
-                self.cache = {}
+        self.path = Path(path) if path else None  # a geocache.json: taken over once
+        self.db = db or (NodeDB.beside(self.path) if self.path else None)
+        self.cache: dict[str, str | list | None] = {}
+        if self.db:
+            now = time.time()
+            if self.path and self.path.exists():
+                try:
+                    old = json.loads(self.path.read_text(encoding="utf-8"))
+                except ValueError:
+                    old = {}
+                self.db.transaction(lambda db: db.executemany(
+                    "INSERT OR IGNORE INTO geocache VALUES (?, ?, ?)",
+                    [(k, dumps(v), now) for k, v in old.items()]))
+                imported(self.path)
+            rows = self.db.run(lambda db: db.execute("SELECT key, value, fetched FROM geocache").fetchall())
+            stale = []
+            for k, v, fetched in rows:
+                v = json.loads(v) if v is not None else None
+                if now - (fetched or 0) > (FOUND_TTL_S if v else EMPTY_TTL_S):
+                    stale.append((k,))
+                else:
+                    self.cache[k] = v
+            if stale:
+                self.db.transaction(lambda db: db.executemany("DELETE FROM geocache WHERE key = ?", stale))
         self._lock = asyncio.Lock()
         self._last = 0.0
 
@@ -86,13 +109,11 @@ class ReverseGeocoder:
     def key(lat: float, lon: float) -> str:
         return f"{lat:.5f},{lon:.5f}"  # about a metre
 
-    def _save(self) -> None:
-        if not self.path:
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.cache, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.path)
+    def _save(self, k: str) -> None:
+        """One answer into the database (by its writer thread, when on the event loop)."""
+        if self.db:
+            row = (k, dumps(self.cache[k]), time.time())
+            self.db.write(lambda db: db.execute("INSERT OR REPLACE INTO geocache VALUES (?, ?, ?)", row))
 
     async def _ask(self, url: str, params: dict):
         """One Nominatim request: one at a time, a second apart, as its usage policy asks."""
@@ -154,7 +175,7 @@ class ReverseGeocoder:
             found = await self._pdok_reverse(lat, lon)
             if found:
                 self.cache[k] = found
-                self._save()
+                self._save(k)
                 return found
         try:
             found = format_address((await self._ask(self.url, {
@@ -163,7 +184,7 @@ class ReverseGeocoder:
             log.warning("address lookup for %s failed: %s", k, exc)
             return None  # not cached: try again another time
         self.cache[k] = found
-        self._save()
+        self._save(k)
         return found
 
     async def locate(self, address: str, region) -> tuple[float, float] | None:
@@ -184,7 +205,7 @@ class ReverseGeocoder:
                 found = await self._pdok_search(q, region)
                 if found:
                     self.cache[k] = found
-                    self._save()
+                    self._save(k)
         if k not in self.cache:  # outside the Netherlands, not found by PDOK, or GEOFED_GEOCODER=nominatim
             b = region.bbox
             try:
@@ -197,7 +218,7 @@ class ReverseGeocoder:
             self.cache[k] = [{"address": format_address(f.get("address") or {}) or f.get("display_name", ""),
                               "lat": round(float(f["lat"]), 6), "lon": round(float(f["lon"]), 6)}
                              for f in found if "lat" in f and "lon" in f]
-            self._save()
+            self._save(k)
         seen, out = set(), []
         for r in self.cache[k]:  # a long street comes back once per piece of road: one per address
             if r["address"] not in seen:

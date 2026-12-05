@@ -20,7 +20,10 @@ collected as suggestions, which the operator can add to the list or dismiss.
 Removing an entry deletes its documents and keeps the site out (also out of
 command-line crawls) until it is added again or allowed again.
 
-The list is a JSON file (GEOFED_SITES_FILE, default <GEOFED_DATA_DIR>/sites.json).
+The list is kept in the node database (nodedb.py: node.sqlite in the folder of
+GEOFED_SITES_FILE, default <GEOFED_DATA_DIR>/sites.json). A sites.json found there is taken
+over when the node starts (renamed to sites.json.imported); stored() gives the list in the
+same shape, e.g. for a backup.
 Crawl settings come from the "crawl" section of GEOFED_CRAWL_CONFIG if set.
 """
 from __future__ import annotations
@@ -42,6 +45,7 @@ from pydantic import BaseModel, Field
 from .sitetypes import TYPES, TypeError_, clean, profile
 from .crawler.lookup import candidates
 from .crawler.crawl import Crawler
+from .nodedb import NodeDB, dumps, imported
 from .crawler.state import CrawlState, CrawlStore
 from .crawler.discover import SiteSeed
 from .crawler.extract import normalize_url
@@ -164,33 +168,68 @@ class SiteManager:
         self.running: dict[str, Crawler] = {}
         self.tasks: dict[str, asyncio.Task] = {}
         self._sem = asyncio.Semaphore(parallel)
-        # what each website's crawls found (pages, validators, documents): crawl.sqlite next to sites.json
-        self.crawl_store = CrawlStore(self.path.with_name("crawl.sqlite") if self.path else None)
-        if self.path and self.path.exists():
+        # the list and what each website's crawls found (pages, validators, documents): the node
+        # database, node.sqlite next to sites.json
+        self.db = NodeDB.beside(self.path)
+        self.crawl_store = CrawlStore(db=self.db)
+        self._written: dict = {"sites": {}, "docs": {}, "excluded": None, "suggestions": {},
+                               "dismissed": set(), "meta": {}}  # what the database holds
+        if self.path and self.path.exists():  # a sites.json: taken over
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(data, list):           # older files: just the list of manual sites
                 data = {"sites": data}
-            sites = data.get("sites", [])
-            # files from before the single list: config seeds were in it already
-            self.config_imported = data.get("config_imported", any(s.get("source") == "config" for s in sites))
-            for s in sites:
-                if s.get("state") in ("queued", "crawling"):
-                    s["state"] = "interrupted"
-                s.pop("source", None)
-                s.setdefault("local", True)
-                s.setdefault("host", host_of(s["url"]))
-                self.sites[s["id"]] = s
-                for d in s.get("doc_ids", []):
-                    self.doc_site[d] = s["id"]
-            self.excluded = [{k: v for k, v in e.items() if k != "source"} for e in data.get("excluded", [])]
-            self.area_version = data.get("area_version", 0)
-            self.suggestions = data.get("suggestions", {})
-            self.dismissed = set(data.get("dismissed", []))
-            if any("crawl_state" in s for s in self.sites.values()):  # from when sites.json held them
-                for s in self.sites.values():
-                    if "crawl_state" in s:
-                        self._crawl_state(s)
-                self._save()
+            self.db.transaction(lambda db: [db.execute(f"DELETE FROM {t}") for t in
+                                            ("sites", "site_docs", "excluded", "suggestions", "dismissed")])
+            self._take(data)
+            for s in self.sites.values():
+                if "crawl_state" in s:  # from when sites.json held them
+                    self._crawl_state(s)
+            self._save()
+            self.db.flush()
+            imported(self.path)
+        elif self.path:
+            self._take(self.stored())
+            self._written = self._snapshot()
+
+    def _take(self, data: dict) -> None:
+        """The list as stored (sites.json's shape) → this manager's state."""
+        sites = data.get("sites", [])
+        # files from before the single list: config seeds were in it already
+        self.config_imported = data.get("config_imported", any(s.get("source") == "config" for s in sites))
+        for s in sites:
+            if s.get("state") in ("queued", "crawling"):
+                s["state"] = "interrupted"
+            s.pop("source", None)
+            s.setdefault("local", True)
+            s.setdefault("host", host_of(s["url"]))
+            self.sites[s["id"]] = s
+            for d in s.get("doc_ids", []):
+                self.doc_site[d] = s["id"]
+        self.excluded = [{k: v for k, v in e.items() if k != "source"} for e in data.get("excluded", [])]
+        self.area_version = data.get("area_version", 0)
+        self.suggestions = data.get("suggestions", {})
+        self.dismissed = set(data.get("dismissed", []))
+
+    def stored(self) -> dict:
+        """The list as the database holds it, in the shape sites.json had."""
+        def read(db):
+            docs: dict[str, list[str]] = {}
+            for site, doc in db.execute("SELECT site, doc FROM site_docs ORDER BY rowid"):
+                docs.setdefault(site, []).append(doc)
+            sites = []
+            for sid, value in db.execute("SELECT id, value FROM sites ORDER BY rowid"):
+                s = json.loads(value)
+                s["doc_ids"] = docs.get(sid, [])
+                sites.append(s)
+            meta = {k: json.loads(v) for k, v in db.execute("SELECT key, value FROM meta")}
+            return {"sites": sites,
+                    "excluded": [json.loads(v) for (v,) in db.execute("SELECT value FROM excluded ORDER BY pos")],
+                    "config_imported": meta.get("config_imported", False),
+                    "area_version": meta.get("area_version", 0),
+                    "suggestions": {h: json.loads(v) for h, v in
+                                    db.execute("SELECT host, value FROM suggestions ORDER BY rowid")},
+                    "dismissed": sorted(h for (h,) in db.execute("SELECT host FROM dismissed"))}
+        return self.db.run(read)
 
     def _crawl_state(self, s: dict, revisit_hours: dict | None = None) -> CrawlState:
         """A website's crawl state from the store (one still in its entry is moved there first)."""
@@ -210,16 +249,73 @@ class SiteManager:
         return [d for d in (self.node.index.docs.get(i) for i in ids) if d is not None]
 
     # ---- storage ------------------------------------------------------
+    def _snapshot(self) -> dict:
+        """What the database should hold, in the shape _save compares (made on the loop)."""
+        sites, docs = {}, {}
+        for sid, s in self.sites.items():
+            v = {k: x for k, x in s.items() if k not in ("doc_ids", "crawl_state")}
+            sites[sid] = (s["url"], s.get("host"), s.get("name"), int(bool(s.get("local"))),
+                          s.get("state"), s.get("last_crawl"), dumps(v))
+            docs[sid] = tuple(s.get("doc_ids", ()))
+        return {"sites": sites, "docs": docs, "excluded": dumps(self.excluded),
+                "suggestions": {h: dumps(v) for h, v in self.suggestions.items()},
+                "dismissed": set(self.dismissed),
+                "meta": {"config_imported": self.config_imported, "area_version": self.area_version}}
+
     def _save(self) -> None:
+        """Write what changed since the last save: the websites whose entry changed, the
+        documents they gained or lost, and the small lists. On the event loop the writing is
+        done by the database's writer thread (in order), so the loop never waits for a disk."""
         if not self.path:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"sites": list(self.sites.values()), "excluded": self.excluded,
-                                   "config_imported": self.config_imported, "area_version": self.area_version,
-                                   "suggestions": self.suggestions, "dismissed": sorted(self.dismissed)},
-                                  ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(self.path)
+        now, was = self._snapshot(), self._written
+        self._written = now
+        gone = [sid for sid in was["sites"] if sid not in now["sites"]]
+        changed = [(sid, *row) for sid, row in now["sites"].items() if was["sites"].get(sid) != row]
+        doc_adds, doc_dels = [], []
+        for sid, ids in now["docs"].items():
+            old = was["docs"].get(sid, ())
+            if ids == old:
+                continue
+            if ids[:len(old)] == old:                      # the usual case: documents added
+                doc_adds += [(sid, d) for d in ids[len(old):]]
+            else:
+                keep, had = set(ids), set(old)
+                doc_dels += [(sid, d) for d in had - keep]
+                doc_adds += [(sid, d) for d in ids if d not in had]
+        excluded = json.loads(now["excluded"]) if now["excluded"] != was["excluded"] else None
+        sug_put = [(h, json.loads(v).get("n"), v) for h, v in now["suggestions"].items()
+                   if was["suggestions"].get(h) != v]
+        sug_del = [(h,) for h in was["suggestions"] if h not in now["suggestions"]]
+        dis_add = [(h,) for h in now["dismissed"] - was["dismissed"]]
+        dis_del = [(h,) for h in was["dismissed"] - now["dismissed"]]
+        meta = {k: v for k, v in now["meta"].items() if was["meta"].get(k, object()) != v}
+
+        def write(db):
+            db.executemany("DELETE FROM sites WHERE id = ?", [(sid,) for sid in gone])
+            db.executemany("DELETE FROM site_docs WHERE site = ?", [(sid,) for sid in gone])
+            db.executemany("INSERT INTO sites (id, url, host, name, local, state, last_crawl, value) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET url = excluded.url, "
+                           "host = excluded.host, name = excluded.name, local = excluded.local, "
+                           "state = excluded.state, last_crawl = excluded.last_crawl, value = excluded.value",
+                           changed)
+            db.executemany("DELETE FROM site_docs WHERE site = ? AND doc = ?", doc_dels)
+            db.executemany("INSERT OR IGNORE INTO site_docs VALUES (?, ?)", doc_adds)
+            if excluded is not None:
+                db.execute("DELETE FROM excluded")
+                db.executemany("INSERT INTO excluded VALUES (?, ?, ?)",
+                               [(i, e.get("host"), dumps(e)) for i, e in enumerate(excluded)])
+            db.executemany("INSERT INTO suggestions VALUES (?, ?, ?) ON CONFLICT (host) DO UPDATE "
+                           "SET n = excluded.n, value = excluded.value", sug_put)
+            db.executemany("DELETE FROM suggestions WHERE host = ?", sug_del)
+            db.executemany("INSERT OR IGNORE INTO dismissed VALUES (?)", dis_add)
+            db.executemany("DELETE FROM dismissed WHERE host = ?", dis_del)
+            for k, v in meta.items():
+                NodeDB.set_meta(db, k, v)
+
+        if gone or changed or doc_adds or doc_dels or excluded is not None or sug_put or sug_del \
+                or dis_add or dis_del or meta:
+            self.db.write(write)
 
     def public(self, s: dict) -> dict:
         out = {k: v for k, v in s.items() if k not in ("doc_ids", "crawl_state")}
