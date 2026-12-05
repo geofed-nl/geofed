@@ -186,8 +186,8 @@ The boundary, OSM and Wikidata data are © OpenStreetMap contributors (ODbL) and
 | `GET /settings` / `PUT /settings` | the owner's contact details `{name, organisation, email, phone, website}` and the crawler's `user_agent` (empty: generated); `GET` also returns the `effective_user_agent` and where it comes from |
 | `GET /region` / `PUT /region` / `DELETE /region` | this node's own region: `{name, geojson, custom, vertices, polygons}`. `PUT {name?, geojson?}` renames and/or replaces the outline, checked first (polygons only, valid coordinates, at most 100 000 corners); `DELETE` returns to `GEOFED_REGION` |
 | `GET /contact` | public page: who runs this node, the User-Agent it crawls with, and how to block it |
-| `GET /geo/reverse?lat=&lon=` | the street address at a spot, for showing where a site is. Looked up once at OpenStreetMap's Nominatim with the node's User-Agent, at most one request per second, and cached in `geocache.json` in the data dir |
-| `GET /geo/search?q=` | an address typed on the Sites page → matching spots inside this node's region (Nominatim, same rules and cache) |
+| `GET /geo/reverse?lat=&lon=` | the street address at a spot, for showing where a site is. Looked up once (see `GEOFED_GEOCODER`: PDOK's Locatieserver in the Netherlands, else OpenStreetMap's Nominatim with the node's User-Agent, at most one request per second) and cached in `geocache.json` in the data dir |
+| `GET /geo/search?q=` | an address typed on the Sites page → matching spots inside this node's region (same services, rules and cache; also used for addresses found while crawling) |
 | `DELETE /regions/{region}/sites/excluded?url=` | forget a removed site: it is no longer listed nor blocked (`POST …/sites/include {url}` puts it back in the list instead) |
 | `GET /places` / `PUT /places` | the gemeente's place names `{names: [{name, strength: strong\|weak\|off, source}], postcodes}`; `POST /places/fetch {code?}` fills them from CBS and BAG at PDOK |
 | `POST /regions/{region}/sites/suggestions/dismiss` | `{host}`: a suggested website that doesn't belong in the list |
@@ -244,7 +244,9 @@ Each node type has a ready-made repository with Docker Compose and automatic HTT
 | `GEOFED_DATA_DIR` | in-memory only | persistence directory |
 | `GEOFED_INDEX` | `memory` | index backend of a crawl node: `memory` or `sqlite` (see Storage) |
 | `GEOFED_REGION_OVERRIDE` | `<data dir>/region.geojson` | the outline and name set on the settings page; wins over `GEOFED_REGION` until reset |
-| `GEOFED_NOMINATIM` | `https://nominatim.openstreetmap.org/reverse` | where addresses are looked up (point it at your own Nominatim if you run one) |
+| `GEOFED_GEOCODER` | `pdok` | addresses ↔ spots. `pdok`: in the Netherlands PDOK's Locatieserver (the BAG; no rate limit), with Nominatim for what it does not find and for anywhere else. `nominatim`: only Nominatim (one request per second) |
+| `GEOFED_PDOK` | `https://api.pdok.nl/bzk/locatieserver/search/v3_1` | the Locatieserver |
+| `GEOFED_NOMINATIM` | `https://nominatim.openstreetmap.org/reverse` | where Nominatim is asked (point it at your own Nominatim if you run one) |
 | `GEOFED_SETTINGS_FILE` | `<data dir>/settings.json` | the owner's contact details and the crawler's User-Agent |
 | `GEOFED_DOMAIN` | – | the federation's domain, e.g. `geofed.nl`. Names then follow the tree (`vught.noord-brabant.geofed.nl`): `GEOFED_URL` must fit, parents call children at `<id>.<own name>`, foreign gossip is ignored, and every node needs a password. See [docs/DEPLOY.md](docs/DEPLOY.md) |
 | `GEOFED_ADMIN_PASSWORD` | – | the admin password (otherwise set with `python -m geofed.admin set-password --data <data dir>`) |
