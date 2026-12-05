@@ -441,3 +441,75 @@ def test_crawl_states_move_from_sites_json_to_the_store_and_go_with_their_websit
 
     asyncio.run(again.remove(sid))
     assert again.crawl_store.load(sid)["pages"] == {} and not again.crawl_store.has(sid)
+
+
+def _crawl_with(node, handler, url):
+    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def go():
+        node.http = httpx.AsyncClient()
+        s = node.sites.add(SiteIn(url=url))
+        await node.sites.tasks[s["id"]]
+        return node.sites.get(s["id"])
+    return asyncio.run(go())
+
+
+def _tls_name_error(request):
+    import ssl
+    err = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
+                                          f"Hostname mismatch, certificate is not valid for '{request.url.host}'")
+    err.verify_code = 62
+    raise httpx.ConnectError(str(err), request=request) from err
+
+
+def _dns_error(request):
+    import socket
+    err = socket.gaierror(-2, "Name or service not known")
+    raise httpx.ConnectError("[Errno -2] Name or service not known", request=request) from err
+
+
+def test_cloudflare_and_a_domain_that_is_gone_are_named(node):
+    def cloudflare(request):
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n", headers={"content-type": "text/plain"})
+        return httpx.Response(403, text="<html>Just a moment...</html>",
+                              headers={"server": "cloudflare", "cf-mitigated": "challenge", "content-type": "text/html"})
+
+    site = _crawl_with(node, cloudflare, "www.vught.example")
+    assert site["state"] == "error" and "Cloudflare" in site["error"] and "robots.txt staat" in site["error"]
+    assert site["last_stats"]["failures"]["cloudflare"] >= 1
+
+    site = _crawl_with(node, _dns_error, "www.club.example")
+    assert site["state"] == "error" and site["error"].startswith("De domeinnaam www.club.example bestaat niet")
+    assert "Ook club.example lukt niet" in site["error"]   # the other name was tried too
+
+
+def test_a_certificate_for_the_other_name_crawls_that_name(node):
+    asked = []
+
+    def handler(request):
+        asked.append((request.url.host, request.url.path))
+        if request.url.host == "kaatje.example":            # its certificate is for www.kaatje.example
+            _tls_name_error(request)
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /dicht\n", headers={"content-type": "text/plain"})
+        if request.url.path == "/sitemap.xml":
+            return httpx.Response(404)
+        return httpx.Response(200, headers={"content-type": "text/html"},
+                              text="<html><head><title>Kaatje bij de Sluis</title></head><body><p>"
+                                   + "Restaurant in Vught aan de Taalstraat. " * 20 + "</p>"
+                                   "<a href='/menu'>menu</a> <a href='/dicht'>dicht</a></body></html>")
+
+    site = _crawl_with(node, handler, "https://kaatje.example/")
+    assert site["state"] == "done" and site["doc_ids"]
+    assert ("www.kaatje.example", "/robots.txt") in asked          # its own robots.txt, and obeyed
+    assert ("www.kaatje.example", "/dicht") not in asked and ("www.kaatje.example", "/menu") in asked
+    assert "het certificaat hoort bij een andere naam" in site["notice"]
+    assert "https://www.kaatje.example/" in site["notice"]
+
+    def neither(request):
+        _tls_name_error(request)
+
+    site = _crawl_with(node, neither, "https://repair.example/")
+    assert site["state"] == "error" and "hoort niet bij repair.example" in site["error"]
+    assert "Ook www.repair.example lukt niet" in site["error"] and "notice" not in site

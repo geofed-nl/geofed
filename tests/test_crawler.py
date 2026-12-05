@@ -378,3 +378,27 @@ def test_the_crawler_client_uses_http2_and_limits_its_connections(monkeypatch):
     assert made["http2"] is True and made["limits"].max_connections == 16
     crawl_module.crawl_client({"timeout_s": 15, "user_agent": "x", "concurrency": 2, "http2": False})
     assert made["http2"] is False and made["limits"].max_keepalive_connections == 4
+
+
+def test_why_a_request_failed():
+    import socket
+    import ssl
+    from geofed.crawler.crawl import failure_of, other_name
+    req = httpx.Request("GET", "https://x.example/")
+
+    def chained(cause, msg="x"):
+        try:
+            raise httpx.ConnectError(msg, request=req) from cause
+        except httpx.ConnectError as e:
+            return e
+    tls = ssl.SSLCertVerificationError(1, "certificate verify failed: Hostname mismatch")
+    tls.verify_code = 62
+    expired = ssl.SSLCertVerificationError(1, "certificate verify failed: certificate has expired")
+    expired.verify_code = 10
+    assert failure_of(chained(socket.gaierror(-2, "Name or service not known"))) == "dns"
+    assert failure_of(chained(tls)) == "tls-name" and failure_of(chained(expired)) == "tls"
+    assert failure_of(httpx.ConnectTimeout("t", request=req)) == "timeout"
+    assert failure_of(httpx.RemoteProtocolError("Server disconnected", request=req)) == "dropped"
+    assert failure_of(chained(ConnectionRefusedError(111, "Connection refused"))) == "connect"
+    assert other_name("https://kaatje.example/a?b=1") == "https://www.kaatje.example/a?b=1"
+    assert other_name("http://www.club.example:8080/") == "http://club.example:8080/"
