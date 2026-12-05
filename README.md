@@ -52,9 +52,9 @@ GEOFED_CHILDREN=vught,s-hertogenbosch uvicorn geofed.server:app --host 0.0.0.0
 
 The outlines of Nederland, Noord-Brabant and 's-Hertogenbosch in `regions/` come from OpenStreetMap (simplified). An aggregator's outline is used for the map and to skip children outside a searched area.
 
-## Example: the gemeente Vught
+## Example: the municipality Vught
 
-The `vught` node holds everything located in the municipality of Vught (Vught, Cromvoirt, Helvoirt). To add another gemeente, give it a crawl node with its outline and add its id to the province's `GEOFED_CHILDREN`.
+The `vught` node holds everything located in the municipality of Vught (Vught, Cromvoirt, Helvoirt). To add another municipality, give it a crawl node with its outline and add its id to the province's `GEOFED_CHILDREN`.
 
 ### Filling it with every website relevant to Vught
 
@@ -81,7 +81,7 @@ Set `crawl.user_agent` in `crawl/vught.json` to include your own contact URL or 
 
 **Where the sites come from** (`geofed/crawler/discover.py`):
 1. **OpenStreetMap**, via Overpass: every shop, school, club, church, restaurant or other feature *inside the boundary* that has a `website` tag. The feature's coordinates become the site's location.
-2. **Wikidata**: items located in gemeente Vught (`P131`) that have an official website (`P856`).
+2. **Wikidata**: items located in Vught (`P131`) that have an official website (`P856`).
 3. **Seeds** in `crawl/vught.json`: vught.nl, Nationaal Monument Kamp Vught, Omroep Brabant's local pages for Vught, Helvoirt and Cromvoirt (crawled with a `scope`), and Wikipedia.
 4. **Link discovery while crawling.** An unknown site linked from a relevant page is checked. If one of its pages shows a **Vught postcode** (5261–5264, 5266 Cromvoirt, 5268 Helvoirt) or **schema.org coordinates inside the boundary**, it is promoted to a local site and crawled in full. This catches local sites that aren't in OSM.
 
@@ -147,7 +147,7 @@ An article from the sitemap or a feed is a candidate when a strong place name is
 
 ### Place names
 
-Each crawl node has a place list ([geofed/places.py](geofed/places.py)), edited under **Instellingen → Plaatsen**. For a region that is a gemeente, **Ophalen bij CBS en BAG** fills it from PDOK by gemeentecode (found by name, e.g. GM0865 for Vught):
+Each crawl node has a place list ([geofed/places.py](geofed/places.py)), edited under **Instellingen → Plaatsen**. For a region that is a municipality in the Netherlands, **Ophalen bij CBS en BAG** fills it from PDOK by `gemeentecode` (found by name, e.g. GM0865 for Vught):
 
 - the gemeente and its BAG **woonplaatsen**: *strong*, unless the woonplaats name also exists elsewhere in the country;
 - its CBS **wijken and buurten**: *weak*. CBS wording is cleaned ("Verspr huizen Brokkenbroek en Laar" → Brokkenbroek, Laar), and generic names (Centrum, Villapark) are dropped;
@@ -231,7 +231,7 @@ The profiles are in [geofed/sitetypes.py](geofed/sitetypes.py).
 
 Put the federation under one domain, with names following the tree: `geofed.nl` → `noord-brabant.geofed.nl` → `vught.noord-brabant.geofed.nl`. You keep the DNS. To hand a name to an operator you trust, you add one record. They run the node on their own server with HTTPS and their own admin password. Step by step: [docs/DEPLOY.md](docs/DEPLOY.md).
 
-Each node type has a ready-made repository with Docker Compose and automatic HTTPS: [geofed-nl/crawl-node](https://github.com/geofed-nl/crawl-node) for crawl nodes (the lowest level, e.g. one per gemeente) and [geofed-nl/aggregate-node](https://github.com/geofed-nl/aggregate-node) for aggregate nodes (provinces, the country; they can hang under each other). A new node needs no region file. Its operator logs in, sets the outline and contact details, and names its parent. The parent's operator then adds it, or under a domain it joins by itself.
+Each node type has a ready-made repository with Docker Compose and automatic HTTPS: [geofed-nl/crawl-node](https://github.com/geofed-nl/crawl-node) for crawl nodes (the lowest level, e.g. one per municipality) and [geofed-nl/aggregate-node](https://github.com/geofed-nl/aggregate-node) for aggregate nodes (provinces, the country; they can hang under each other). A new node needs no region file. Its operator logs in, sets the outline and contact details, and names its parent. The parent's operator then adds it, or under a domain it joins by itself.
 
 ## Configuration
 
