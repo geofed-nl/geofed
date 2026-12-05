@@ -1,10 +1,12 @@
 """Gemeente nodes hold the documents; aggregator nodes ask the regions below them, live."""
 import asyncio
 import json
+import time
 from pathlib import Path
 
 import httpx
 
+from geofed.latency import Latency
 from geofed.node import Config, create_app
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,10 +24,15 @@ class Router(httpx.AsyncBaseTransport):
     def __init__(self, apps):
         self.transports = {nid: httpx.ASGITransport(app=app) for nid, app in apps.items()}
         self.down: set[str] = set()
+        self.delay: dict[str, float] = {}   # node id: seconds before it answers
+        self.asked: list[tuple[str, str]] = []
 
     async def handle_async_request(self, request):
+        self.asked.append((request.url.host, request.url.path))
         if request.url.host in self.down or request.url.host not in self.transports:
             raise httpx.ConnectError("down", request=request)
+        if self.delay.get(request.url.host):
+            await asyncio.sleep(self.delay[request.url.host])
         return await self.transports[request.url.host].handle_async_request(request)
 
 
@@ -296,3 +303,67 @@ def test_spelling_variants_only_for_a_word_that_occurs_nowhere(monkeypatch, tmp_
     # "concrt" is nowhere: its variant "concert" is used, and said
     res = asyncio.run(search("concrt"))
     assert {h["id"] for h in res["hits"]} == {"v0", "b0"} and res["spelling"] == {"concrt": ["concert"]}
+
+
+def test_a_search_does_not_wait_for_a_slow_gemeente(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    _fill(nodes)
+
+    async def go():
+        async with client("nederland") as c:
+            for _ in range(6):  # Noord-Brabant learns how long its gemeenten usually take
+                res = (await c.get("/search", params={"q": "zwemmen"})).json()
+                assert not res["partial"]
+            assert nodes["noord-brabant"].latency.p95("s-hertogenbosch") < 0.5
+
+            router.delay["s-hertogenbosch"] = 1.5
+            router.asked.clear()
+            t0 = time.perf_counter()
+            res = (await c.get("/search", params={"q": "zwemmen"})).json()
+            took = time.perf_counter() - t0
+        assert took < 1.0                                    # not the 1.5 s, nor the 2 s timeout
+        assert res["partial"] and res["nodes"]["s-hertogenbosch"]["status"] == "slow"
+        assert res["nodes"]["vught"]["status"] == "ok"
+        assert {h["id"] for h in res["hits"]} == {f"v{i}" for i in range(6)}  # the others' hits
+        # asked once more after its usual time, in case the first request got stuck
+        assert router.asked.count(("s-hertogenbosch", "/internal/search")) == 2
+
+        router.delay.clear()
+        async with client("nederland") as c:
+            res = (await c.get("/search", params={"q": "zwemmen"})).json()
+        assert not res["partial"] and "b0" in {h["id"] for h in res["hits"]}
+
+    asyncio.run(go())
+
+
+def test_without_history_a_slow_gemeente_gets_the_full_timeout(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    _fill(nodes)
+
+    async def go():
+        router.delay["s-hertogenbosch"] = 0.7  # first search: nothing known about it yet
+        async with client("noord-brabant") as c:
+            res = (await c.get("/search", params={"q": "zwemmen"})).json()
+        assert not res["partial"] and "b0" in {h["id"] for h in res["hits"]}
+        assert router.asked.count(("s-hertogenbosch", "/internal/search")) == 1
+
+    asyncio.run(go())
+
+
+def test_a_gemeente_that_is_always_slow_earns_more_time():
+    lat = Latency()
+    assert lat.deadlines("a", 2.0) == (None, None)  # too few answers: the full timeout
+    for _ in range(40):
+        lat.record("a", 0.02)
+    assert lat.deadlines("a", 2.0) == (Latency.HEDGE_FLOOR, Latency.SLOW_FLOOR)
+    lat.record("a", Latency.SLOW_FLOOR)  # one late answer barely counts
+    assert lat.deadlines("a", 2.0) == (Latency.HEDGE_FLOOR, Latency.SLOW_FLOOR)
+    budgets = []
+    for _ in range(4):  # but late every time: each search gives it more time ...
+        give_up = lat.deadlines("a", 2.0)[1]
+        budgets.append(give_up)
+        lat.record("a", give_up)
+    assert budgets == sorted(budgets) and budgets[-1] > budgets[0]
+    for _ in range(50):
+        lat.record("a", 1.5)
+    assert lat.deadlines("a", 2.0) == (1.5, None)  # ... until it gets the full timeout again

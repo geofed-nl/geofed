@@ -892,8 +892,11 @@ async function search(ev, frame = !!ev) {
                                                   : `De ${r.hits.length} nieuwste artikelen`)
                          : `${r.hits.length}${r.hits.length >= k ? "+" : ""} ${noun}`;
   const searched = Object.values(r.nodes).filter(n => n.status === "ok").length;
-  const offline = Object.keys(r.nodes).length - searched;
+  // slow: it is up, but the search did not wait for it (its usual answer time had long passed)
+  const slow = Object.values(r.nodes).filter(n => n.status === "slow").length;
+  const offline = Object.keys(r.nodes).length - searched - slow;
   $("meta").innerHTML = `${count} (${(r.took_ms / 1000).toFixed(2).replace(".", ",")} s, ${isGemeente(r.coordinator) ? "alleen " + esc(selfName || r.coordinator) : searched + " " + (searched === 1 ? "gemeente" : "gemeenten") + " doorzocht"})` +
+    (slow ? ` · ${slow} ${slow === 1 ? "gemeente antwoordde" : "gemeenten antwoordden"} te laat` : "") +
     (offline ? ` · <a href="/?view=status" class="to-status">${offline} offline</a>` : "");
 
   popup?.remove();

@@ -38,6 +38,7 @@ from .federation import Peer, Registry
 from .geocode import GEOCODERS, PDOK, ReverseGeocoder
 from .geo import BBox, Region
 from .index import BACKENDS, LocalIndex, Stats, open_index, rescore, tokenize
+from .latency import Latency
 from .membership import Membership, MembershipError
 from .places import PlaceList, PlacesError
 from .settings import NodeSettings, SettingsError, SettingsIn
@@ -237,6 +238,7 @@ class Node:
         self.children = ChildManager(self, cfg.children_file if cfg.role == "aggregator" else None,
                                      cfg.children if cfg.role == "aggregator" else [])
         self.http: httpx.AsyncClient | None = None
+        self.latency = Latency()  # each child's recent answer times, to stop waiting for a slow one
         self.settings = NodeSettings(cfg.settings_file, cfg.url, crawl_settings()["user_agent"])
         self.geocoder = ReverseGeocoder(self, os.path.join(cfg.data_dir, "geocache.json") if cfg.data_dir else None,
                                         os.environ.get("GEOFED_NOMINATIM", "https://nominatim.openstreetmap.org/reverse"),
@@ -397,18 +399,55 @@ class Node:
                 ask.append((cid, url))                     # alive, or not in gossip yet: just ask
         return ask, skipped
 
+    async def _ask(self, cid: str, url: str, endpoint: str, body: dict, timeout: float):
+        """Ask one child, like _call, but without waiting much longer than it usually takes:
+        after its usual time ask once more (whichever answer comes first counts), after twice
+        that give up and call it "slow" (see Latency). Only for a gemeente: an aggregator
+        child stops waiting for its own slow gemeenten, and so answers in time by itself;
+        giving up on it sooner would lose all its gemeenten for one."""
+        p = self.registry.peers.get(cid)
+        if p is None or p.role != "gemeente":
+            return await self._call(url, endpoint, body, timeout)
+        hedge, give_up = self.latency.deadlines(cid, timeout)
+        t0 = time.perf_counter()
+        took = lambda: time.perf_counter() - t0
+        call = lambda: asyncio.create_task(self._call(url, endpoint, body, timeout))
+        pending, failed = {call()}, None
+        try:
+            while pending:
+                until = [d for d in (hedge, give_up) if d is not None]
+                wait = max(0.0, min(until) - took()) if until else None
+                done, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    st, payload, _ = task.result()
+                    if st == "ok":
+                        self.latency.record(cid, took())
+                        return st, payload, round(took() * 1000, 1)
+                    failed = (st, payload, round(took() * 1000, 1))
+                if hedge is not None and took() >= hedge:
+                    hedge = None
+                    if pending:  # still waiting for the first: ask again
+                        pending.add(call())
+                elif give_up is not None and took() >= give_up and pending:
+                    self.latency.record(cid, took())  # counts with the time it was given
+                    return "slow", None, round(took() * 1000, 1)
+            return failed
+        finally:
+            for task in pending:
+                task.cancel()
+
     async def _fan_out(self, q: InternalQuery, endpoint: str, extra: dict | None = None):
         ask, nodes = self._children(q)
         body = {**q.model_dump(), **(extra or {}), "path": q.path + [self.id],
                 "timeout": max(0.3, q.timeout - 0.2)}  # leave each level time to merge
-        res = await asyncio.gather(*(self._call(url, endpoint, body, q.timeout) for _, url in ask))
+        res = await asyncio.gather(*(self._ask(cid, url, endpoint, body, q.timeout) for cid, url in ask))
         out = []
         for (cid, _), (st, payload, ms) in zip(ask, res):
             if st == "ok":
                 out.append(payload)
                 nodes.update(payload.get("nodes", {}))
             else:
-                nodes[cid] = {"status": st, "ms": ms}
+                nodes[cid] = {"status": st, "ms": ms}  # down, timeout, slow, error: the result is partial
         return out, nodes
 
     # ---- status of the tree below (live: every node is asked now) ------------
@@ -425,7 +464,9 @@ class Node:
             e = self.children.entries.get(cid, {})
             base = {"id": cid, "name": self.children.name_of(cid), "configured_url": e.get("url"),
                     "role": p.role if p else None, "url": self.children.url_of(cid),
-                    "last_seen_s": round(time.monotonic() - p.updated_at, 1) if p else None}
+                    "last_seen_s": round(time.monotonic() - p.updated_at, 1) if p else None,
+                    # how long its searches usually take; a search stops waiting about twice that
+                    "search_p95_ms": round(p95 * 1000, 1) if (p95 := self.latency.p95(cid)) is not None else None}
             if cid in path:
                 return {**base, "status": "loop"}
             if not base["url"]:
