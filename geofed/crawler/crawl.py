@@ -323,8 +323,9 @@ class Crawler:
         self.stats.fetched += 1
         if host_of(final_url) != host and host_of(final_url) not in self.sites:
             self.sites[host_of(final_url)] = site  # redirect alias, e.g. vught.nl → www.vught.nl
-        page = extract(res.body, final_url, self.today,
-                       feed_date=self.feed_dates.get(url) or self.feed_dates.get(final_url))
+        # parsing is CPU work: in a worker thread, so searches and gossip are answered meanwhile
+        page = await asyncio.to_thread(extract, res.body, final_url, self.today,
+                                       feed_date=self.feed_dates.get(url) or self.feed_dates.get(final_url))
         if page.canonical and page.canonical != final_url and page.canonical in self.seen:
             return
         self.seen.add(final_url)

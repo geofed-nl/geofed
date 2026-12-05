@@ -315,8 +315,9 @@ class SiteManager:
                                seed.get("lat"), seed.get("lon"), seed.get("scope"), seed.get("max_pages"),
                                types=_types(seed.get("types")))
             self.config_imported = True
-        orphans = [d.data for i, d in self.node.index.docs.items()
-                   if d.owner == self.node.id and i not in self.doc_site]
+        with self.node.index.reading():  # documents may be written from a worker thread
+            orphans = [d.data for i, d in self.node.index.docs.items()
+                       if d.owner == self.node.id and i not in self.doc_site]
         self.adopt(orphans)
         for s in self.sites.values():  # documents already there: crawled before, from the command line
             if s["state"] == "new" and s.get("doc_ids"):
@@ -691,12 +692,12 @@ class SiteManager:
                 # followed link brought in (those websites are crawled, and found, by their own entry)
                 for u in [u for u in state.pages if host_of(u) in others]:
                     state.pages.pop(u)
-                legacy |= {d for d in s.get("doc_ids", []) if d in self.node.index.docs
-                           and host_of(self.node.index.docs[d].data.get("url")) in others}
+                legacy |= {d for d in s.get("doc_ids", []) if (x := self.node.index.docs.get(d))
+                           and host_of(x.data.get("url")) in others}
             if not local:
                 # from before general websites: pages a followed link brought in from other websites
-                legacy |= {d for d in s.get("doc_ids", []) if d in self.node.index.docs
-                           and host_of(self.node.index.docs[d].data.get("url")) != s["host"]}
+                legacy |= {d for d in s.get("doc_ids", []) if (x := self.node.index.docs.get(d))
+                           and host_of(x.data.get("url")) != s["host"]}
             crawler = Crawler(cfg, placer, sink, client,
                               deleter=self._delete_ids, state=state, force=force and local,
                               venues=venues if local else gaz, news_only=not local,
