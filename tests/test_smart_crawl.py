@@ -15,7 +15,7 @@ from geofed.crawler.feeds import parse_feed
 from geofed.crawler.geoparse import Gazetteer
 from geofed.crawler.state import CrawlState
 from geofed.geo import Region
-from geofed.index import LocalIndex
+from geofed.index import open_index
 
 ROOT = Path(__file__).resolve().parent.parent
 CFG = json.loads((ROOT / "crawl" / "vught.json").read_text())
@@ -284,7 +284,7 @@ def test_news_only_reads_feeds(tmp_path):
 
 # ---------------------------------------------------------------- index
 def test_index_kinds_dates_and_freshness():
-    idx = LocalIndex()
+    idx = open_index()
     idx.put({"id": "old", "title": "Markt nieuws", "body": "markt", "kind": "news", "date": "2026-01-10"}, "v")
     idx.put({"id": "new", "title": "Markt nieuws", "body": "markt", "kind": "news", "date": "2026-12-03"}, "v")
     idx.put({"id": "past", "title": "Markt", "body": "markt", "kind": "event", "date": "2026-11-01"}, "v")

@@ -24,7 +24,7 @@ Search is organised like the country itself. **Crawl nodes** each hold the index
 | **Search** | A crawl node searches only its own index; it never asks a higher level. An aggregator asks every child whose outline touches the query area (`bbox` or radius), each child does the same, and every level merges the top k of its children. No caching: each search asks the crawl nodes again. |
 | **Ranking** | Two-phase *DFS-then-fetch*: document frequencies are summed over every crawl node in the tree first, so each crawl node scores with the same global BM25 statistics and scores compare across municipalities. An optional `near=lat,lon` applies distance decay with a half-life (`half_life_km`). |
 | **Failure** | There are no copies: a crawl node that is down or does not answer is missing from the results. The response lists every crawl node that was asked in `nodes` and sets `partial`. |
-| **Storage** | In-memory index with an append-only JSONL log per crawl node node. The log is replayed and compacted at startup. |
+| **Storage** | Per crawl node, one of two index backends with the same results. **memory** (default): an in-memory index with an append-only JSONL log, replayed and compacted at startup. **sqlite** (`GEOFED_INDEX=sqlite`): the index on disk in SQLite (Python's own, nothing to install), with small memory use and no replay; for large gemeenten. Switching takes the stored documents over once. `scripts/bench_index.py` compares them. |
 
 ## Run it
 
@@ -242,6 +242,7 @@ Each node type has a ready-made repository with Docker Compose and automatic HTT
 | `GEOFED_CHILDREN` | – | comma-separated ids of the regions directly below; makes this node an aggregator without an index. Seeds the list once; after that the aggregator keeps it in `children.json` in its data dir (or `GEOFED_CHILDREN_FILE`), edited on its status page |
 | `GEOFED_ROLE` | from `GEOFED_CHILDREN` | `gemeente` or `aggregator`; set `aggregator` to start one without children |
 | `GEOFED_DATA_DIR` | in-memory only | persistence directory |
+| `GEOFED_INDEX` | `memory` | index backend of a crawl node: `memory` or `sqlite` (see Storage) |
 | `GEOFED_REGION_OVERRIDE` | `<data dir>/region.geojson` | the outline and name set on the settings page; wins over `GEOFED_REGION` until reset |
 | `GEOFED_NOMINATIM` | `https://nominatim.openstreetmap.org/reverse` | where addresses are looked up (point it at your own Nominatim if you run one) |
 | `GEOFED_SETTINGS_FILE` | `<data dir>/settings.json` | the owner's contact details and the crawler's User-Agent |
