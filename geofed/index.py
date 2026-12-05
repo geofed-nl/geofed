@@ -77,6 +77,36 @@ def _deletes(w: str) -> list[str]:
     return [w[:i] + w[i + 1:] for i in range(1, len(w))]
 
 
+def near_keys(t: str, maxd: int, alphabet: Iterable[str]) -> set[str]:
+    """The keys to look up for words within maxd (1 or 2) edits of t: a word is a candidate if
+    it is one of these keys or filed under one (see _Vocabulary). For one edit: t and its
+    deletions; for two, the query side first makes one edit of its own."""
+    starts = {t}
+    if maxd >= 2:
+        for i in range(1, len(t) + 1):
+            head, tail = t[:i], t[i:]
+            for c in alphabet:
+                starts.add(head + c + tail)                # a letter put in
+                if tail and c != tail[0]:
+                    starts.add(head + c + tail[1:])        # a letter changed
+            if tail:
+                starts.add(head + tail[1:])                # a letter left out
+    keys = set(starts)
+    for s in starts:
+        keys.update(_deletes(s))
+    return keys
+
+
+def close_to(t: str, cands: Iterable[str], maxd: int) -> set[str]:
+    """The candidates really within maxd edits of t, with its first letter."""
+    return {w for w in cands if w != t and w and w[0] == t[0] and _within_edits(t, w, maxd)}
+
+
+def compound_range(prefix: str) -> tuple[str, str]:
+    """Bounds of all words starting with prefix, in sorted order."""
+    return prefix, prefix + "\U0010ffff"
+
+
 class _Vocabulary:
     """The indexed words, arranged so query expansion never walks all of them.
 
@@ -138,32 +168,19 @@ class _Vocabulary:
         v = self.by_delete.get(k)
         return () if v is None else (v,) if isinstance(v, str) else v
 
-    def _near1(self, t: str, out: set[str]) -> None:
-        """Words within one edit of t, with t's first letter (found by key, then checked)."""
-        for k in [t, *_deletes(t)]:
-            if k in self.words:
-                out.add(k)
-            out.update(self._filed(k))
-
     def near(self, t: str, maxd: int) -> set[str]:
         """Words within maxd (1 or 2) edits of t that start with t's first letter."""
         cands: set[str] = set()
-        self._near1(t, cands)
-        if maxd >= 2:
-            letters = self.alphabet
-            for i in range(1, len(t) + 1):
-                head, tail = t[:i], t[i:]
-                for c in letters:
-                    self._near1(head + c + tail, cands)            # a letter put in
-                    if tail and c != tail[0]:
-                        self._near1(head + c + tail[1:], cands)    # a letter changed
-                if tail:
-                    self._near1(head + tail[1:], cands)            # a letter left out
-        return {w for w in cands if w != t and w[0] == t[0] and _within_edits(t, w, maxd)}
+        for k in near_keys(t, maxd, self.alphabet):
+            if k in self.words:
+                cands.add(k)
+            cands.update(self._filed(k))
+        return close_to(t, cands, maxd)
 
     def _range(self, words: list[str], prefix: str) -> list[str]:
-        lo = bisect.bisect_left(words, prefix)
-        hi = bisect.bisect_left(words, prefix + "\U0010ffff")
+        a, b = compound_range(prefix)
+        lo = bisect.bisect_left(words, a)
+        hi = bisect.bisect_left(words, b)
         return words[lo:hi]
 
     def longer(self, t: str, extra: int) -> set[str]:
@@ -220,6 +237,35 @@ class _Extent:
                 out.append(h[0] * sign)
         min_lat, max_lat, min_lon, max_lon = out
         return BBox(min_lon, min_lat, max_lon, max_lat)
+
+
+COMPOUND_EXTRA = 3  # a compound is at least this many letters longer than the word in it
+
+
+def pick_variants(terms: Iterable[str], longer, near, df, per_kind: int) -> dict[str, dict[str, str]]:
+    """variants() for any backend: longer(t) gives compounds, near(t, maxd) spelling variants,
+    df(w) a word's document frequency."""
+    out: dict[str, dict[str, str]] = {}
+    for t in set(terms):
+        if len(t) < 4 or t.isdigit():
+            continue
+        maxd = 2 if len(t) >= 8 else 1
+        compound = longer(t)
+        fuzzy = near(t, maxd) - compound
+        found = {}
+        for kind, words in (("fuzzy", fuzzy), ("compound", compound)):
+            ranked = sorted(((df(w), w) for w in words), reverse=True)
+            found.update({w: kind for n, w in ranked[:per_kind] if n})
+        if found:
+            out[t] = found
+    return out
+
+
+def doc_tokens(doc: dict) -> list[str]:
+    """The words a document is indexed under: the title counts twice."""
+    text = " ".join(str(doc.get(k) or "") for k in ("title", "title", "body"))
+    text += " " + " ".join(doc.get("tags") or [])
+    return tokenize(text)
 
 
 def tokenize(text: str) -> list[str]:
@@ -330,6 +376,9 @@ class LocalIndex:
         if data_dir:
             os.makedirs(data_dir, exist_ok=True)
             path = os.path.join(data_dir, "docs.jsonl")
+            db = os.path.join(data_dir, "index.sqlite")
+            if not os.path.exists(path) and os.path.exists(db):  # coming from SQLite: take it over once
+                self._import_sqlite(data_dir, path)
             if os.path.exists(path):
                 self._replay(path)
                 self._compact(path)
@@ -337,6 +386,18 @@ class LocalIndex:
             self._log = open(path, "a", encoding="utf-8")
 
     # ---- persistence -------------------------------------------------
+    def _import_sqlite(self, data_dir: str, path: str) -> None:
+        from .index_sqlite import SqliteIndex
+        old = SqliteIndex(data_dir)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            for d in old.docs.values():
+                f.write(json.dumps({"op": "put", "owner": d.owner, "doc": d.data}) + "\n")
+        old._db().close()
+        os.replace(path + ".tmp", path)
+        for ext in ("", "-wal", "-shm"):
+            if os.path.exists(old.path + ext):
+                os.replace(old.path + ext, old.path + ext + ".imported")
+
     def _replay(self, path: str) -> None:
         with open(path, encoding="utf-8") as f:
             for line in f:
@@ -385,9 +446,7 @@ class LocalIndex:
 
     def _put(self, doc: dict, owner: str) -> None:
         self._delete(doc["id"])
-        text = " ".join(str(doc.get(k) or "") for k in ("title", "title", "body"))  # title x2 = boost
-        text += " " + " ".join(doc.get("tags") or [])
-        tokens = tokenize(text)
+        tokens = doc_tokens(doc)
         loc = doc.get("location")
         lat, lon = (loc["lat"], loc["lon"]) if loc else (None, None)
         d = Doc(doc["id"], owner, doc, len(tokens), Counter(tokens), lat, lon)
@@ -478,20 +537,8 @@ class LocalIndex:
             def df(t: str) -> int:
                 return self._df(t, owners, every)
 
-            out: dict[str, dict[str, str]] = {}
-            for t in set(terms):
-                if len(t) < 4 or t.isdigit():
-                    continue
-                maxd = 2 if len(t) >= 8 else 1
-                compound = self.vocab.longer(t, 3)
-                fuzzy = self.vocab.near(t, maxd) - compound
-                found = {}
-                for kind, words in (("fuzzy", fuzzy), ("compound", compound)):
-                    ranked = sorted(((df(w), w) for w in words), reverse=True)
-                    found.update({w: kind for n, w in ranked[:per_kind] if n})
-                if found:
-                    out[t] = found
-            return out
+            return pick_variants(terms, lambda t: self.vocab.longer(t, COMPOUND_EXTRA),
+                                 self.vocab.near, df, per_kind)
 
     # ---- search ------------------------------------------------------
     def _geo_candidates(self, bbox: BBox, limit: int | None = None) -> set[str] | None:
@@ -536,11 +583,7 @@ class LocalIndex:
         again with other statistics (rescore()): the document's length, the factor for
         freshness and distance, and per group the matched terms with weight and frequency.
         """
-        today = today or dt.date.today()
-        today_s = today.isoformat()
-        if groups is None:
-            groups = [[(t, 1.0)] for t in terms]
-        terms = list(dict.fromkeys(t for g in groups for t, _ in g))
+        groups, terms = query_groups(terms, groups)
         with self._lock.read():
             if circle and not bbox:
                 bbox = BBox.around(*circle)
@@ -556,73 +599,93 @@ class LocalIndex:
                 cand = self._geo_candidates(bbox) | (self.unlocated if area_in else set())
             else:
                 cand = set(self.docs)
-
             stats = stats or self._stats(terms, owners)  # already holding the read lock
-            avgdl = stats.avgdl
-            idf = {t: math.log(1 + (stats.n_docs - stats.df.get(t, 0) + 0.5)
-                               / (stats.df.get(t, 0) + 0.5)) for t in set(terms)}
+            top = rank((self.docs[i] for i in cand), terms, groups, stats, owners=owners, bbox=bbox,
+                       circle=circle, near=near, half_life_km=half_life_km, k=k, kind=kind,
+                       date_from=date_from, sort=sort, today=today, past_events=past_events, area_in=area_in)
+            return [as_hit(x, groups, explain) for x in top]
 
-            def scored():
-                for i in cand:
-                    d = self.docs[i]
-                    if owners is not None and d.owner not in owners:
+
+def query_groups(terms: list[str], groups: list[list[tuple[str, float]]] | None):
+    """The query as groups of weighted alternatives, and all distinct terms in it."""
+    if groups is None:
+        groups = [[(t, 1.0)] for t in terms]
+    return groups, list(dict.fromkeys(t for g in groups for t, _ in g))
+
+
+def rank(docs: Iterable[Doc], terms: list[str], groups, stats: Stats, *, owners=None, bbox=None,
+         circle=None, near=None, half_life_km=500.0, k=10, kind=None, date_from=None,
+         sort="relevance", today=None, past_events=False, area_in=False) -> list[tuple]:
+    """The best k of the candidate documents, as (score, distance, doc, factor): every filter
+    is checked here, so a backend may hand over more candidates than match. A document needs
+    in data only kind, date and ends, and in tf only the query's terms."""
+    today = today or dt.date.today()
+    today_s = today.isoformat()
+    avgdl = stats.avgdl
+    idf = {t: math.log(1 + (stats.n_docs - stats.df.get(t, 0) + 0.5)
+                       / (stats.df.get(t, 0) + 0.5)) for t in set(terms)}
+
+    def scored():
+        for d in docs:
+            if owners is not None and d.owner not in owners:
+                continue
+            if kind and d.data.get("kind", "page") != kind:
+                continue
+            if (not past_events and d.data.get("kind") == "event"
+                    and (d.data.get("ends") or d.data.get("date") or today_s)[:10] < today_s):
+                continue
+            if date_from or sort != "relevance":
+                when = d.data.get("date")
+                if not when:
+                    continue
+                if date_from and (d.data.get("ends") or when)[:10] < date_from:
+                    continue
+            dist = None
+            if bbox or circle or near:
+                if not d.has_location:
+                    if (bbox or circle) and not area_in:
                         continue
-                    if kind and d.data.get("kind", "page") != kind:
+                else:
+                    if bbox and not bbox.contains(d.lon, d.lat):
                         continue
-                    if (not past_events and d.data.get("kind") == "event"
-                            and (d.data.get("ends") or d.data.get("date") or today_s)[:10] < today_s):
+                    if circle and haversine_km(circle[0], circle[1], d.lat, d.lon) > circle[2]:
                         continue
-                    if date_from or sort != "relevance":
-                        when = d.data.get("date")
-                        if not when:
-                            continue
-                        if date_from and (d.data.get("ends") or when)[:10] < date_from:
-                            continue
-                    dist = None
-                    if bbox or circle or near:
-                        if not d.has_location:
-                            if (bbox or circle) and not area_in:
-                                continue
-                        else:
-                            if bbox and not bbox.contains(d.lon, d.lat):
-                                continue
-                            if circle and haversine_km(circle[0], circle[1], d.lat, d.lon) > circle[2]:
-                                continue
-                            if near:
-                                dist = haversine_km(near[0], near[1], d.lat, d.lon)
-                    text = 0.0
-                    norm = K1 * (1 - B + B * d.length / avgdl)
-                    for g in groups:
-                        best = 0.0
-                        for t, w in g:
-                            f = d.tf.get(t, 0)
-                            if f:
-                                best = max(best, w * idf[t] * f * (K1 + 1) / (f + norm))
-                        text += best
-                    mult = 1.0
-                    if d.data.get("kind") in ("news", "event"):
-                        mult *= freshness(d.data, today)
                     if near:
-                        # distance decay with a half-life; docs without location get the floor
-                        decay = 0.5 ** (dist / half_life_km) if dist is not None else 0.0
-                        mult *= 0.3 + 0.7 * decay
-                    yield (text if terms else 1.0) * mult, dist, d, mult
+                        dist = haversine_km(near[0], near[1], d.lat, d.lon)
+            text = 0.0
+            norm = K1 * (1 - B + B * d.length / avgdl)
+            for g in groups:
+                best = 0.0
+                for t, w in g:
+                    f = d.tf.get(t, 0)
+                    if f:
+                        best = max(best, w * idf[t] * f * (K1 + 1) / (f + norm))
+                text += best
+            mult = 1.0
+            if d.data.get("kind") in ("news", "event"):
+                mult *= freshness(d.data, today)
+            if near:
+                # distance decay with a half-life; docs without location get the floor
+                decay = 0.5 ** (dist / half_life_km) if dist is not None else 0.0
+                mult *= 0.3 + 0.7 * decay
+            yield (text if terms else 1.0) * mult, dist, d, mult
 
-            if sort == "newest":
-                top = heapq.nlargest(k, scored(), key=lambda x: (x[2].data["date"], x[0]))
-            elif sort == "soonest":
-                top = heapq.nsmallest(k, scored(), key=lambda x: (x[2].data["date"], -x[0]))
-            else:
-                top = heapq.nlargest(k, scored(), key=lambda x: x[0])
-            out = []
-            for sc, dist, d, mult in top:
-                h = {**d.data, "score": round(sc, 6), "owner": d.owner,
-                     "distance_km": None if dist is None else round(dist, 1)}
-                if explain:
-                    h["_m"] = {"len": d.length, "mult": mult,
-                               "g": [[[t, w, d.tf[t]] for t, w in g if d.tf.get(t)] for g in groups]}
-                out.append(h)
-            return out
+    if sort == "newest":
+        return heapq.nlargest(k, scored(), key=lambda x: (x[2].data["date"], x[0]))
+    if sort == "soonest":
+        return heapq.nsmallest(k, scored(), key=lambda x: (x[2].data["date"], -x[0]))
+    return heapq.nlargest(k, scored(), key=lambda x: x[0])
+
+
+def as_hit(top: tuple, groups, explain: bool, data: dict | None = None) -> dict:
+    """A ranked document as a search hit (data: its full data, when rank() had only a part)."""
+    sc, dist, d, mult = top
+    h = {**(data if data is not None else d.data), "score": round(sc, 6), "owner": d.owner,
+         "distance_km": None if dist is None else round(dist, 1)}
+    if explain:
+        h["_m"] = {"len": d.length, "mult": mult,
+                   "g": [[[t, w, d.tf[t]] for t, w in g if d.tf.get(t)] for g in groups]}
+    return h
 
 
 def rescore(hit: dict, stats: Stats, skip: list[set[str]] | None = None,
@@ -646,3 +709,19 @@ def rescore(hit: dict, stats: Stats, skip: list[set[str]] | None = None,
             best = max(best, w * idf * f * (K1 + 1) / (f + norm))
         text += best
     return text * m["mult"]
+
+
+BACKENDS = ("memory", "sqlite")
+
+
+def open_index(data_dir: str | None = None, backend: str | None = None):
+    """The index for a node: "memory" (LocalIndex, the default) or "sqlite" (SqliteIndex, for
+    large gemeenten). backend None: GEOFED_INDEX, else memory. Either takes over the other's
+    stored documents the first time it opens a data directory."""
+    backend = backend or os.environ.get("GEOFED_INDEX") or "memory"
+    if backend == "memory":
+        return LocalIndex(data_dir)
+    if backend == "sqlite":
+        from .index_sqlite import SqliteIndex
+        return SqliteIndex(data_dir)
+    raise ValueError(f"GEOFED_INDEX must be one of {', '.join(BACKENDS)}, not {backend!r}")

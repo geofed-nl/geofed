@@ -4,7 +4,7 @@ from pathlib import Path
 
 from geofed.federation import Peer, Registry
 from geofed.geo import BBox, Region, haversine_km
-from geofed.index import LocalIndex, Stats, tokenize
+from geofed.index import Stats, open_index, tokenize
 
 REGIONS = Path(__file__).resolve().parent.parent / "regions"
 
@@ -53,7 +53,7 @@ def test_tokenize_strips_accents_and_stopwords():
 
 
 def _idx():
-    idx = LocalIndex()
+    idx = open_index()
     idx.put({"id": "a", "title": "cocoa farm", "body": "cocoa in Ghana",
              "location": {"lat": 6.7, "lon": -1.6}}, "gh")
     idx.put({"id": "b", "title": "coffee farm", "body": "coffee", "location": {"lat": 6.2, "lon": -75.6}}, "am")
@@ -78,11 +78,11 @@ def test_global_stats_change_scores():
 
 
 def test_persistence_roundtrip(tmp_path):
-    idx = LocalIndex(str(tmp_path))
+    idx = open_index(str(tmp_path))
     idx.put({"id": "x", "title": "forest"}, "n1")
     idx.put({"id": "y", "title": "river"}, "n1")
     idx.delete("y")
-    again = LocalIndex(str(tmp_path))
+    again = open_index(str(tmp_path))
     assert set(again.docs) == {"x"} and again.docs["x"].owner == "n1"
 
 
@@ -100,7 +100,7 @@ def test_registry_failure_detection():
 
 def test_query_expansion_typos_and_compounds():
     from geofed.node import expand_query
-    idx = LocalIndex()
+    idx = open_index()
     idx.put({"id": "advent", "title": "2e adventszondag viering", "body": "kerk Helvoirt"}, "vught")
     idx.put({"id": "zondag", "title": "Zondag markt", "body": "markt op zondag"}, "vught")
     idx.put({"id": "other", "title": "Voetbal", "body": "uitslagen"}, "vught")

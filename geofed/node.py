@@ -37,7 +37,7 @@ from .domain import Domain
 from .federation import Peer, Registry
 from .geocode import ReverseGeocoder
 from .geo import BBox, Region
-from .index import LocalIndex, Stats, rescore, tokenize
+from .index import BACKENDS, LocalIndex, Stats, open_index, rescore, tokenize
 from .membership import Membership, MembershipError
 from .places import PlaceList, PlacesError
 from .settings import NodeSettings, SettingsError, SettingsIn
@@ -130,6 +130,9 @@ class Config:
         # under a domain the id is the first label of the node's name: vught.noord-brabant.geofed.nl → vught
         derived = host.split(".", 1)[0] if base and host.endswith("." + base) else None
         self.data_dir = e("GEOFED_DATA_DIR")
+        self.index_backend = e("GEOFED_INDEX", "memory")  # "memory" or "sqlite" (large gemeenten)
+        if self.index_backend not in BACKENDS:
+            raise ValueError(f"GEOFED_INDEX must be one of {', '.join(BACKENDS)}")
         self.node_id = e("GEOFED_NODE_ID") or derived or self._lasting_id()
         region = e("GEOFED_REGION")
         if region and Path(region).exists():
@@ -217,7 +220,9 @@ class Node:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         # only gemeente nodes keep documents; an aggregator's index stays empty and in memory
-        self.index = LocalIndex(None if cfg.role == "aggregator" else cfg.data_dir)
+        # an aggregator stores nothing: always the (empty) in-memory index
+        self.index = (LocalIndex(None) if cfg.role == "aggregator"
+                      else open_index(cfg.data_dir, cfg.index_backend))
         self.domain = Domain(cfg.domain, cfg.url, cfg.node_id)
         self.admin = Admin(cfg.admin_file, public=self.domain.enabled, env_password=os.environ.get("GEOFED_ADMIN_PASSWORD"))
         self.registry = Registry(Peer(cfg.node_id, cfg.url, cfg.region, role=cfg.role), cfg.fail_after)

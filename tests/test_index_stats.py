@@ -1,11 +1,14 @@
-"""Search statistics come from running counters, not from walking every document per query."""
+"""Search statistics, query expansion, the extent and the spatial grid: right (the same as
+checking every document) and not slower with more documents. Each test runs on the index
+GEOFED_INDEX selects; checks of the in-memory index's own structures only there."""
 import random
+from collections import Counter
 import time
 
-from geofed.index import LocalIndex, Stats
+from geofed.index import LocalIndex, Stats, open_index
 
 
-def recount(ix: LocalIndex, terms, owners) -> Stats:
+def recount(ix, terms, owners) -> Stats:
     """The slow way: what stats() used to compute."""
     docs = [d for d in ix.docs.values() if owners is None or d.owner in owners]
     df = {t: sum(1 for d in docs if t in d.tf) for t in set(terms)}
@@ -13,7 +16,7 @@ def recount(ix: LocalIndex, terms, owners) -> Stats:
 
 
 def test_counters_stay_right_through_puts_overwrites_and_deletes(tmp_path):
-    ix = LocalIndex(str(tmp_path))
+    ix = open_index(str(tmp_path))
     rnd = random.Random(1)
     words = ["kermis", "markt", "kerst", "vught", "boxtel", "koor", "fiets"]
     for i in range(300):
@@ -25,18 +28,18 @@ def test_counters_stay_right_through_puts_overwrites_and_deletes(tmp_path):
     for owners in ({"vught"}, {"boxtel"}, {"vught", "boxtel"}, {"vught", "elders"}, None, set()):
         assert ix.stats(words + ["nergens"], owners) == recount(ix, words + ["nergens"], owners), owners
         assert ix.count(owners) == recount(ix, [], owners).n_docs
-    again = LocalIndex(str(tmp_path))  # read back from disk: the same counters
+    again = open_index(str(tmp_path))  # read back from disk: the same counters
     assert again.stats(words, None) == ix.stats(words, None)
-    assert again.n_docs == ix.n_docs and again.total_len == ix.total_len
+    if isinstance(ix, LocalIndex):
+        assert again.n_docs == ix.n_docs and again.total_len == ix.total_len
     for i in list(ix.docs):
         ix.delete(i)
-    assert not ix.n_docs and not ix.total_len and ix.stats(words, {"vught"}) == Stats(0, 0, dict.fromkeys(words, 0))
+    assert ix.count() == 0 and ix.stats(words, {"vught"}) == Stats(0, 0, dict.fromkeys(words, 0))
 
 
 def test_stats_do_not_depend_on_the_number_of_documents():
-    ix = LocalIndex()
-    for i in range(50_000):
-        ix.put({"id": str(i), "title": f"woord{i % 5000}", "body": "kermis in vught"}, "vught")
+    ix = open_index()
+    ix.put_many([{"id": str(i), "title": f"woord{i % 5000}", "body": "kermis in vught"} for i in range(50_000)], "vught")
     t0 = time.perf_counter()
     for _ in range(100):
         st = ix.stats(["kermis", "woord7", "vught"], {"vught"})
@@ -45,16 +48,17 @@ def test_stats_do_not_depend_on_the_number_of_documents():
     assert per_query < 0.001  # walking 50k documents took ~15 ms
 
 
-def brute_variants(ix: LocalIndex, terms, per_kind=10):
+def brute_variants(ix, terms, per_kind=10):
     """What variants() did before: every indexed word, for every term."""
     from geofed.index import _within_edits
+    vocab = Counter(t for d in ix.docs.values() for t in d.tf)  # word: number of documents
     out = {}
     for t in set(terms):
         if len(t) < 4 or t.isdigit():
             continue
         maxd = 2 if len(t) >= 8 else 1
         fuzzy, compound = [], []
-        for w in ix.postings:
+        for w in vocab:
             if w == t:
                 continue
             if len(w) >= len(t) + 3 and (w.startswith(t) or w.endswith(t)):
@@ -63,7 +67,7 @@ def brute_variants(ix: LocalIndex, terms, per_kind=10):
                 fuzzy.append(w)
         found = {}
         for kind, words in (("fuzzy", fuzzy), ("compound", compound)):
-            ranked = sorted(((len(ix.postings[w]), w) for w in words), reverse=True)
+            ranked = sorted(((vocab[w], w) for w in words), reverse=True)
             found.update({w: kind for n, w in ranked[:per_kind] if n})
         if found:
             out[t] = found
@@ -88,10 +92,9 @@ def test_query_expansion_finds_exactly_what_comparing_with_every_word_found():
         a, b = rnd.choice(stems), rnd.choice(stems)
         vocab |= {a + b, a + "s" + b, misspell(rnd, a), misspell(rnd, a + b),
                   "".join(rnd.choices("abcdefgklmnorstuvz", k=rnd.randrange(4, 14)))}
-    ix = LocalIndex()
+    ix = open_index()
     words = sorted(vocab)
-    for i, w in enumerate(words):
-        ix.put({"id": str(i), "title": w, "body": " ".join(rnd.sample(words, 3))}, "vught")
+    ix.put_many([{"id": str(i), "title": w, "body": " ".join(rnd.sample(words, 3))} for i, w in enumerate(words)], "vught")
     for i in range(0, len(words), 5):      # some words disappear again, some new ones arrive
         ix.delete(str(i))
     ix.put({"id": "new", "title": "adventszondag kerstmarktje", "body": ""}, "vught")
@@ -105,7 +108,7 @@ def test_query_expansion_finds_exactly_what_comparing_with_every_word_found():
 def test_query_expansion_does_not_depend_on_the_number_of_words():
     def per_query(n_words):
         rnd = random.Random(3)
-        ix = LocalIndex()
+        ix = open_index()
         ix.put_many([{"id": str(i), "title": "".join(rnd.choices("abcdefghijklmnoprstuvwz", k=rnd.randrange(5, 14))),
                       "body": "adventszondag kerstmarkt"} for i in range(n_words)], "vught")
         t0 = time.perf_counter()
@@ -117,14 +120,14 @@ def test_query_expansion_does_not_depend_on_the_number_of_words():
     assert large < 3 * small + 0.002  # 16 times the words; before, also 16 times the time
 
 
-def brute_extent(ix: LocalIndex, owner):
+def brute_extent(ix, owner):
     pts = [(d.lon, d.lat) for d in ix.docs.values() if d.owner == owner and d.has_location]
     from geofed.geo import BBox
     return BBox.of_points(pts) if pts else None
 
 
 def test_the_extent_stays_right_as_documents_come_go_and_move(tmp_path):
-    ix = LocalIndex(str(tmp_path))
+    ix = open_index(str(tmp_path))
     rnd = random.Random(5)
     for i in range(3000):
         owner = rnd.choice(["vught", "boxtel"])
@@ -138,7 +141,7 @@ def test_the_extent_stays_right_as_documents_come_go_and_move(tmp_path):
         if i % 97 == 0:
             for o in ("vught", "boxtel"):
                 assert ix.extent(o) == brute_extent(ix, o), i
-    assert LocalIndex(str(tmp_path)).extent("vught") == ix.extent("vught")  # read back from disk
+    assert open_index(str(tmp_path)).extent("vught") == ix.extent("vught")  # read back from disk
     for i in list(ix.docs):
         ix.delete(i)
     assert ix.extent("vught") is None and ix.extent("elders") is None
@@ -146,7 +149,7 @@ def test_the_extent_stays_right_as_documents_come_go_and_move(tmp_path):
 
 def test_a_gossip_tick_does_not_walk_all_documents():
     def per_tick(n):
-        ix = LocalIndex()
+        ix = open_index()
         ix.put_many([{"id": str(i), "title": "x", "location": {"lat": 51 + i / n, "lon": 5 + i / n}}
                      for i in range(n)], "vught")
         ix.delete("0")
@@ -164,25 +167,29 @@ def test_a_gossip_tick_does_not_walk_all_documents():
 def test_a_small_box_only_touches_documents_near_it():
     from geofed.geo import BBox, haversine_km
     rnd = random.Random(11)
-    ix = LocalIndex()
+    ix = open_index()
     words = ["kermis", "markt", "koor", "fiets", "molen"]
+    docs = []
     for i in range(20_000):  # spread over a gemeente of about 15 x 10 km; some without a position
         doc = {"id": str(i), "title": rnd.choice(words), "body": rnd.choice(words)}
         if i % 10:
             doc["location"] = {"lat": rnd.uniform(51.60, 51.70), "lon": rnd.uniform(5.20, 5.40)}
-        ix.put(doc, "vught")
+        docs.append(doc)
+    ix.put_many(docs, "vught")
     for i in range(0, 20_000, 7):
         ix.delete(str(i))
-    assert ix.unlocated == {i for i, d in ix.docs.items() if not d.has_location}
-
     small = BBox(5.30, 51.650, 5.31, 51.656)  # about 700 x 650 m
-    touched = ix._geo_candidates(small)
-    assert len(touched) < len(ix.docs) / 50 and touched >= {
-        i for i, d in ix.docs.items() if d.has_location and small.contains(d.lon, d.lat)}
+    if isinstance(ix, LocalIndex):
+        assert ix.unlocated == {i for i, d in ix.docs.items() if not d.has_location}
+        touched = ix._geo_candidates(small)
+        assert len(touched) < len(ix.docs) / 50 and touched >= {
+            i for i, d in ix.docs.items() if d.has_location and small.contains(d.lon, d.lat)}
+
+    everything = list(ix.docs.items())
 
     def brute(terms, bbox, circle, area_in):
         out = set()
-        for i, d in ix.docs.items():
+        for i, d in everything:
             if terms and not any(t in d.tf for t in terms):
                 continue
             if not d.has_location:

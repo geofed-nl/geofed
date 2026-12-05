@@ -12,6 +12,9 @@ jobs:
         with: { python-version: "3.12" }
       - run: pip install -r requirements.txt pytest pytest-github-actions-annotate-failures
       - run: pytest -q
+      - name: the same tests on the SQLite index
+        run: pytest -q
+        env: { GEOFED_INDEX: sqlite }
   image:
     # publishes ghcr.io/geofed-nl/geofed, which the crawl-node and aggregate-node repositories run
     needs: test
