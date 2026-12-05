@@ -43,3 +43,75 @@ def test_stats_do_not_depend_on_the_number_of_documents():
     per_query = (time.perf_counter() - t0) / 100
     assert st.n_docs == 50_000 and st.df == {"kermis": 50_000, "woord7": 10, "vught": 50_000}
     assert per_query < 0.001  # walking 50k documents took ~15 ms
+
+
+def brute_variants(ix: LocalIndex, terms, per_kind=10):
+    """What variants() did before: every indexed word, for every term."""
+    from geofed.index import _within_edits
+    out = {}
+    for t in set(terms):
+        if len(t) < 4 or t.isdigit():
+            continue
+        maxd = 2 if len(t) >= 8 else 1
+        fuzzy, compound = [], []
+        for w in ix.postings:
+            if w == t:
+                continue
+            if len(w) >= len(t) + 3 and (w.startswith(t) or w.endswith(t)):
+                compound.append(w)
+            elif w[0] == t[0] and _within_edits(t, w, maxd):
+                fuzzy.append(w)
+        found = {}
+        for kind, words in (("fuzzy", fuzzy), ("compound", compound)):
+            ranked = sorted(((len(ix.postings[w]), w) for w in words), reverse=True)
+            found.update({w: kind for n, w in ranked[:per_kind] if n})
+        if found:
+            out[t] = found
+    return out
+
+
+def misspell(rnd, w):
+    for _ in range(rnd.choice([1, 1, 2])):
+        i = rnd.randrange(1, len(w))
+        op = rnd.choice("idsx")
+        c = rnd.choice("aeiokrstnlg")
+        w = (w[:i] + c + w[i:] if op == "i" else w[:i] + w[i + 1:] if op == "d" and len(w) > 4 else
+             w[:i - 1] + w[i] + w[i - 1] + w[i + 1:] if op == "x" and i > 1 else w[:i] + c + w[i + 1:])
+    return w
+
+
+def test_query_expansion_finds_exactly_what_comparing_with_every_word_found():
+    rnd = random.Random(7)
+    stems = ["zondag", "kerst", "markt", "kermis", "fiets", "molen", "vught", "concert", "boxtel"]
+    vocab = set()
+    for _ in range(3000):  # compounds, misspellings and stray words
+        a, b = rnd.choice(stems), rnd.choice(stems)
+        vocab |= {a + b, a + "s" + b, misspell(rnd, a), misspell(rnd, a + b),
+                  "".join(rnd.choices("abcdefgklmnorstuvz", k=rnd.randrange(4, 14)))}
+    ix = LocalIndex()
+    words = sorted(vocab)
+    for i, w in enumerate(words):
+        ix.put({"id": str(i), "title": w, "body": " ".join(rnd.sample(words, 3))}, "vught")
+    for i in range(0, len(words), 5):      # some words disappear again, some new ones arrive
+        ix.delete(str(i))
+    ix.put({"id": "new", "title": "adventszondag kerstmarktje", "body": ""}, "vught")
+    terms = (stems + [misspell(rnd, s) for s in stems for _ in range(3)] +
+             [misspell(rnd, a + b) for a in stems for b in stems] + ["adventzondag", "kerstmakrt"])
+    assert ix.variants(terms, {"vught"}) == brute_variants(ix, terms)
+    assert ix.variants(["adventzondag"], None)["adventzondag"]["adventszondag"] == "fuzzy"
+    assert ix.variants(["kerstmakrt"], None)["kerstmakrt"].get("kerstmarkt") == "fuzzy"  # two letters swapped
+
+
+def test_query_expansion_does_not_depend_on_the_number_of_words():
+    def per_query(n_words):
+        rnd = random.Random(3)
+        ix = LocalIndex()
+        ix.put_many([{"id": str(i), "title": "".join(rnd.choices("abcdefghijklmnoprstuvwz", k=rnd.randrange(5, 14))),
+                      "body": "adventszondag kerstmarkt"} for i in range(n_words)], "vught")
+        t0 = time.perf_counter()
+        for _ in range(5):
+            ix.variants(["adventzondag", "zondag", "kermis"], {"vught"})
+        return (time.perf_counter() - t0) / 5
+
+    small, large = per_query(5_000), per_query(80_000)
+    assert large < 3 * small + 0.002  # 16 times the words; before, also 16 times the time
