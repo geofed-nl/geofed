@@ -315,3 +315,66 @@ def test_lastmod_in_a_sitemap_is_read_as_a_moment():
     assert _lastmod("2026-12-05T10:00:00Z") == dt.datetime(2026, 12, 5, 10, tzinfo=dt.timezone.utc).timestamp()
     assert _lastmod("2026-12-05T11:00:00+01:00") == _lastmod("2026-12-05T10:00:00Z")
     assert _lastmod("gisteren") is None and _lastmod(None) is None
+
+
+def test_robots_txt_is_kept_for_a_day_and_then_asked_again_conditionally():
+    from geofed.crawler.state import CrawlState
+    robots = {"text": "User-agent: *\nDisallow: /privé\n", "etag": '"r1"', "status": 200}
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append((request.url.path, request.headers.get("if-none-match")))
+        if request.url.path == "/robots.txt":
+            if robots["status"] != 200:
+                return httpx.Response(robots["status"])
+            if request.headers.get("if-none-match") == robots["etag"]:
+                return httpx.Response(304)
+            return httpx.Response(200, text=robots["text"], headers={"content-type": "text/plain", "etag": robots["etag"]})
+        if request.url.path == "/sitemap.xml":
+            return httpx.Response(404)
+        return httpx.Response(200, headers={"content-type": "text/html"},
+                              text=html("Club Vught", "In Vught. " * 20, ["/privé", "/open"]))
+
+    cfg = json.loads(json.dumps(CFG))
+    cfg["crawl"].update(per_host_delay_s=0)
+    state = CrawlState()
+
+    def crawl():
+        async def sink(batch):
+            pass
+        asked.clear()
+        crawler = Crawler(cfg, Gazetteer(cfg["gazetteer"], VUGHT), sink,
+                          httpx.AsyncClient(transport=httpx.MockTransport(handler)), state=state, force=True)
+        stats = asyncio.run(crawler.run([SiteSeed("https://club.example/", source="config", local=True)]))
+        return stats, [p for p, _ in asked]
+
+    stats, paths = crawl()
+    assert paths.count("/robots.txt") == 1 and "/privé" not in [p.replace("%C3%A9", "é") for p in paths]
+    stats, paths = crawl()                                   # the same day: not asked again
+    assert "/robots.txt" not in paths and stats.robots_cached == 1 and stats.robots_blocked >= 1
+
+    state.robots["https://club.example"]["fetched"] -= 25 * 3600
+    stats, paths = crawl()                                   # a day later: asked, unchanged (304)
+    assert ("/robots.txt", '"r1"') in asked and stats.robots_cached == 1 and stats.robots_blocked >= 1
+
+    robots.update(text="User-agent: *\nDisallow: /open\n", etag='"r2"')
+    state.robots["https://club.example"]["fetched"] -= 25 * 3600
+    stats, paths = crawl()                                   # changed: the new rules apply
+    assert "/open" not in paths and state.robots["https://club.example"]["etag"] == '"r2"'
+
+    robots["status"] = 403
+    state.robots["https://club.example"]["fetched"] -= 25 * 3600
+    for _ in range(2):                                       # a refusal is not kept: asked every crawl
+        stats, paths = crawl()
+        assert paths == ["/robots.txt"] and stats.refused == 1
+    assert "https://club.example" not in state.robots
+
+
+def test_the_crawler_client_uses_http2_and_limits_its_connections(monkeypatch):
+    import geofed.crawler.crawl as crawl_module
+    made = {}
+    monkeypatch.setattr(crawl_module.httpx, "AsyncClient", lambda **kw: made.update(kw) or kw)
+    crawl_module.crawl_client({"timeout_s": 15, "user_agent": "geofed-crawler/0.1", "concurrency": 4})
+    assert made["http2"] is True and made["limits"].max_connections == 16
+    crawl_module.crawl_client({"timeout_s": 15, "user_agent": "x", "concurrency": 2, "http2": False})
+    assert made["http2"] is False and made["limits"].max_keepalive_connections == 4

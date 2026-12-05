@@ -27,6 +27,7 @@ from pathlib import Path
 from .dates import to_date
 
 HOUR = 3600.0
+ROBOTS_TTL_H = 24  # robots.txt is used this long before it is asked again (RFC 9309: at most 24 h)
 # Bump when extraction changes what a page becomes (content, kind, events, dates): pages
 # processed by an older version are fetched and processed again, not answered with a 304.
 EXTRACTOR_VERSION = 7  # 7: event dates from eventSchedule, event ids by their page
@@ -63,7 +64,7 @@ class CrawlStore:
     def load(self, scope: str) -> dict:
         out = {"pages": {u: json.loads(e) for u, e in
                          self.db.execute("SELECT url, entry FROM pages WHERE scope = ?", (scope,))},
-               "feeds": {}, "sites": {}}
+               "feeds": {}, "sites": {}, "robots": {}}
         for kind, key, value in self.db.execute("SELECT kind, key, value FROM extra WHERE scope = ?", (scope,)):
             out.setdefault(kind, {})[key] = json.loads(value)
         return out
@@ -72,8 +73,10 @@ class CrawlStore:
         return self.db.execute("SELECT 1 FROM pages WHERE scope = ? UNION ALL "
                                "SELECT 1 FROM extra WHERE scope = ? LIMIT 1", (scope, scope)).fetchone() is not None
 
-    def write(self, scope: str, pages: dict[str, dict], gone: set[str], feeds: dict, sites: dict) -> None:
-        """One transaction: the pages that changed, those dropped, and all feeds and hosts (few)."""
+    def write(self, scope: str, pages: dict[str, dict], gone: set[str], feeds: dict, sites: dict,
+              robots: dict | None = None) -> None:
+        """One transaction: the pages that changed, those dropped, and all feeds, hosts and
+        robots.txt files (few)."""
         db = self.db
         db.execute("BEGIN")
         try:
@@ -83,7 +86,8 @@ class CrawlStore:
             db.execute("DELETE FROM extra WHERE scope = ?", (scope,))
             db.executemany("INSERT INTO extra VALUES (?, ?, ?, ?)",
                            [(scope, kind, k, json.dumps(v, ensure_ascii=False))
-                            for kind, d in (("feeds", feeds), ("sites", sites)) for k, v in d.items()])
+                            for kind, d in (("feeds", feeds), ("sites", sites), ("robots", robots or {}))
+                            for k, v in d.items()])
             db.execute("COMMIT")
         except BaseException:
             db.execute("ROLLBACK")
@@ -146,6 +150,8 @@ class CrawlState:
         self.pages: dict[str, dict] = _Pages(data.get("pages", {}), self)
         self.feeds: dict[str, dict] = data.get("feeds", {})   # feed url -> {host, local, fetched, etag, lm}
         self.sites: dict[str, dict] = data.get("sites", {})   # host -> {local, lat, lon}
+        # scheme://host -> {text, fetched, etag, lm}: robots.txt, asked again after ROBOTS_TTL_H
+        self.robots: dict[str, dict] = data.get("robots", {})
         if imported:  # everything in it is new to the store
             self.store.clear(scope)
             self._dirty = set(self.pages)
@@ -165,7 +171,7 @@ class CrawlState:
             self._changed(url)
 
     def to_dict(self) -> dict:
-        return {"pages": self.pages, "feeds": self.feeds, "sites": self.sites}
+        return {"pages": self.pages, "feeds": self.feeds, "sites": self.sites, "robots": self.robots}
 
     def save(self) -> None:
         """Write what changed since the last save (nothing to do without a store)."""
@@ -174,7 +180,7 @@ class CrawlState:
         dirty, gone = self._dirty, self._gone
         self._dirty, self._gone = set(), set()
         self.store.write(self.scope, {u: self.pages[u] for u in dirty if u in self.pages}, gone,
-                         self.feeds, self.sites)
+                         self.feeds, self.sites, self.robots)
 
     # ---- which pages produce a document ---------------------------------
     # The crawler changes pages through these, so the reverse map stays right and asking
