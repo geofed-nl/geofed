@@ -117,6 +117,10 @@ def test_a_website_that_redirects_to_another_in_the_list_is_an_alias_and_not_ind
         # what an earlier crawl of it (before it was known as an alias) left attached to it
         held = node.sites.get(a["id"])["doc_ids"][0]
         node.sites._attach(node.sites.get(b["id"]), held)
+        # ... and a copy the real website no longer produces (an older extractor: a date from 2022)
+        await node.ingest([{"id": "stale", "title": "Santa Fun Run", "body": "oud", "kind": "event",
+                            "url": RUN["url"], "date": "2022-10-04T22:44", "ends": "2099-12-21T00:00"}], adopt=False)
+        node.sites._attach(node.sites.get(b["id"]), "stale")
         fetched.clear()
         node.sites.start(b["id"])
         await node.sites.tasks[b["id"]]
@@ -132,6 +136,7 @@ def test_a_website_that_redirects_to_another_in_the_list_is_an_alias_and_not_ind
     assert same["anders.example"]["same_as"] == [] and same["anders.example"]["alias_of"] is None
     assert same["bezoek.example"]["state"] == "alias" and same["bezoek.example"]["alias_of"]["id"] == a["id"]
     assert same["bezoek.example"]["doc_count"] == 0 and held in node.sites.get(a["id"])["doc_ids"]  # handed over
+    assert "stale" not in node.index.docs and "stale" not in node.sites.get(a["id"])["doc_ids"]  # out of date: gone
     with pytest.raises(SiteError, match="stuurt door naar visit.example"):
         node.sites.start(b["id"])
     node.sites.get(b["id"])["last_crawl"] = 0
