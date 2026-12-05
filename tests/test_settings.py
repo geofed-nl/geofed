@@ -1,9 +1,11 @@
 """The node's owner: contact details, the contact page, and the crawler's User-Agent."""
 import asyncio
 import json
+import time
 from pathlib import Path
 
 import httpx
+import pytest
 
 from geofed.node import Config, Node, create_app
 from geofed.settings import PRODUCT
@@ -87,6 +89,7 @@ def test_aggregators_have_contact_details_but_no_crawler(tmp_path, monkeypatch):
 
 
 def test_address_lookup_is_cached_and_sends_the_node_user_agent(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEOFED_GEOCODER", "nominatim")  # only Nominatim, as before PDOK
     app, c = make(tmp_path, monkeypatch)
     asked = []
 
@@ -110,6 +113,7 @@ def test_address_lookup_is_cached_and_sends_the_node_user_agent(tmp_path, monkey
 
 
 def test_address_search_returns_spots_in_this_gemeente(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEOFED_GEOCODER", "nominatim")  # only Nominatim, as before PDOK
     app, c = make(tmp_path, monkeypatch)
     asked = []
 
@@ -130,3 +134,74 @@ def test_address_search_returns_spots_in_this_gemeente(tmp_path, monkeypatch):
         assert len(asked) == 1 and asked[0].url.path == "/search" and asked[0].url.params["bounded"] == "1"
 
     asyncio.run(go())
+
+
+def pdok_doc(street="Taalstraat", nr="1", pc="5261BD", town="Vught", lat=51.6553, lon=5.2934, **kw):
+    return {"type": "adres", "straatnaam": street, "huis_nlt": nr, "postcode": pc, "woonplaatsnaam": town,
+            "weergavenaam": f"{street} {nr}, {pc} {town}", "centroide_ll": f"POINT({lon} {lat})", **kw}
+
+
+def test_a_dutch_address_is_found_in_the_bag_through_pdok(tmp_path, monkeypatch):
+    app, c = make(tmp_path, monkeypatch)
+    asked = []
+
+    def services(request):
+        asked.append(request)
+        assert request.url.host == "api.pdok.nl", "Nominatim should not be asked"
+        if request.url.path.endswith("/free"):
+            return httpx.Response(200, json={"response": {"docs": [
+                pdok_doc(), pdok_doc(town="Amsterdam", pc="1011AB", lat=52.37, lon=4.9)]}})
+        return httpx.Response(200, json={"response": {"docs": [pdok_doc(afstand=3.2)]}})
+
+    async def go():
+        node = app.state.node
+        node.http = httpx.AsyncClient(transport=httpx.MockTransport(services))
+        async with c:
+            for _ in range(2):
+                r = (await c.get("/geo/search", params={"q": "5261 BD 1"})).json()
+                assert r["results"] == [{"address": "Taalstraat 1, 5261 BD Vught", "lat": 51.6553, "lon": 5.2934, "inside": True}]
+                assert r["elsewhere"] == 1
+                r = (await c.get("/geo/reverse", params={"lat": 51.6553, "lon": 5.2934})).json()
+                assert r["address"] == "Taalstraat 1, 5261 BD Vught"
+        assert await node.geocoder.locate("Taalstraat 1, 5261 BD Vught", node.cfg.region) is not None
+        free = [r for r in asked if r.url.path.endswith("/free")]
+        assert len(free) == 2 and len(asked) == 3  # each asked once (and the crawler's form once more)
+        assert free[0].url.params["q"] == "5261 BD 1" and "lat" in free[0].url.params
+        assert "geofed" in free[0].headers["user-agent"].lower()
+
+    asyncio.run(go())
+
+
+def test_what_pdok_does_not_find_goes_to_nominatim_a_second_apart(tmp_path, monkeypatch):
+    app, c = make(tmp_path, monkeypatch)
+    nominatim, pdok = [], []
+
+    def services(request):
+        if request.url.host == "api.pdok.nl":
+            pdok.append(request)
+            if "kapot" in request.url.params.get("q", ""):
+                return httpx.Response(503)                       # PDOK down
+            return httpx.Response(200, json={"response": {"docs": []}})  # not found
+        nominatim.append((time.monotonic(), request))
+        if request.url.path == "/reverse":
+            return httpx.Response(200, json={"address": {"road": "Rue de Rivoli", "city": "Paris"}})
+        return httpx.Response(200, json=[{"lat": "51.65", "lon": "5.29", "address": {"road": "Kasteel", "town": "Vught"}}])
+
+    async def go():
+        node = app.state.node
+        node.http = httpx.AsyncClient(transport=httpx.MockTransport(services))
+        hits = [await node.geocoder.search(q, node.cfg.region) for q in ("Kasteel Maurick", "kapot adres")]
+        assert all(h and h[0]["address"] == "Kasteel, Vught" for h in hits)
+        return await node.geocoder.address(48.85, 2.35)              # Paris: not for PDOK
+
+    assert asyncio.run(go()) == "Rue de Rivoli, Paris"
+    assert len(pdok) == 2 and len(nominatim) == 3
+    assert [r.url.path for _, r in nominatim] == ["/search", "/search", "/reverse"]
+    times = [t for t, _ in nominatim]
+    assert all(b - a >= 0.99 for a, b in zip(times, times[1:]))      # Nominatim's usage policy
+
+
+def test_an_unknown_geocoder_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEOFED_GEOCODER", "google")
+    with pytest.raises(ValueError, match="GEOFED_GEOCODER"):
+        make(tmp_path, monkeypatch)

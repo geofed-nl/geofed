@@ -35,7 +35,7 @@ from .admin import COOKIE, SESSION_HOURS, Admin
 from .children import ChildError, ChildIn, ChildManager
 from .domain import Domain
 from .federation import Peer, Registry
-from .geocode import ReverseGeocoder
+from .geocode import GEOCODERS, PDOK, ReverseGeocoder
 from .geo import BBox, Region
 from .index import BACKENDS, LocalIndex, Stats, open_index, rescore, tokenize
 from .membership import Membership, MembershipError
@@ -130,6 +130,10 @@ class Config:
         # under a domain the id is the first label of the node's name: vught.noord-brabant.geofed.nl → vught
         derived = host.split(".", 1)[0] if base and host.endswith("." + base) else None
         self.data_dir = e("GEOFED_DATA_DIR")
+        # addresses ↔ spots: "pdok" (the BAG in the Netherlands, Nominatim for the rest) or "nominatim"
+        self.geocoder = e("GEOFED_GEOCODER", "pdok")
+        if self.geocoder not in GEOCODERS:
+            raise ValueError(f"GEOFED_GEOCODER must be one of {', '.join(GEOCODERS)}")
         self.index_backend = e("GEOFED_INDEX", "memory")  # "memory" or "sqlite" (large gemeenten)
         if self.index_backend not in BACKENDS:
             raise ValueError(f"GEOFED_INDEX must be one of {', '.join(BACKENDS)}")
@@ -234,7 +238,8 @@ class Node:
         self.http: httpx.AsyncClient | None = None
         self.settings = NodeSettings(cfg.settings_file, cfg.url, crawl_settings()["user_agent"])
         self.geocoder = ReverseGeocoder(self, os.path.join(cfg.data_dir, "geocache.json") if cfg.data_dir else None,
-                                        os.environ.get("GEOFED_NOMINATIM", "https://nominatim.openstreetmap.org/reverse"))
+                                        os.environ.get("GEOFED_NOMINATIM", "https://nominatim.openstreetmap.org/reverse"),
+                                        cfg.geocoder, os.environ.get("GEOFED_PDOK", PDOK))
         self.membership = Membership(self, cfg.parent_file)
         # the gemeente's place names: which articles of general websites are about it (places.py)
         self.places = PlaceList(self, os.path.join(cfg.data_dir, "places.json") if cfg.data_dir else None)
@@ -690,14 +695,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         except SettingsError as exc:
             raise HTTPException(400, str(exc))
 
-    # -- coordinates → a readable address (cached; asks OpenStreetMap's Nominatim once per spot)
+    # -- coordinates → a readable address (cached; asks PDOK or Nominatim once per spot, see geocode.py)
     @app.get("/geo/reverse", dependencies=ADMIN)
     async def reverse(lat: float = Query(..., ge=-90, le=90), lon: float = Query(..., ge=-180, le=180)):
         return {"lat": lat, "lon": lon, "address": await node.geocoder.address(lat, lon)}
 
     @app.get("/geo/search", dependencies=ADMIN)
     async def geo_search(q: str = Query(..., min_length=3, max_length=200)):
-        """An address → matching spots inside this node's region (Nominatim, cached)."""
+        """An address → matching spots inside this node's region (PDOK or Nominatim, cached)."""
         try:
             hits = await node.geocoder.search(q, node.cfg.region)
         except (httpx.HTTPError, ValueError):
