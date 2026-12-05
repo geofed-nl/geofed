@@ -697,8 +697,9 @@ class LocalIndex:
                            kind=kind, date_from=date_from, past_events=past_events, area_in=area_in)
             if (self.prune and terms and sort == "relevance"
                     and sum(len(self.postings.get(t, ())) for t in terms) >= PRUNE_MIN
-                    and not (bbox and self._geo_candidates(bbox, limit=PRUNE_MIN) is not None)):
-                # many documents have the words, and the place (if any) does not narrow them down much
+                    and not (bbox and self._geo_candidates(bbox, limit=max(PRUNE_MIN, len(self.docs) // 2)) is not None)):
+                # many documents have the words, and the place (if any) holds at least half of all
+                # documents: a smaller one narrows the candidates down better than pruning does
                 stats = stats or self._stats(terms, owners)
                 streams, extra = self._streams(terms, kind)
                 top = pruned_rank(streams, lambda ids: [self.docs[i] for i in ids], terms, groups, stats,

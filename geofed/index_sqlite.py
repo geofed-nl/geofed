@@ -433,8 +433,9 @@ class SqliteIndex:
                     if bbox is not None and not area_in else None
                 by_place = in_box is not None and in_box < postings
                 if (self.prune and sort == "relevance" and postings >= PRUNE_MIN and self._ref
-                        and (in_box is None or in_box >= PRUNE_MIN)):
-                    # many documents have the words, and the place (if any) does not narrow them down
+                        and (in_box is None or in_box >= max(PRUNE_MIN, sum(n for n, _ in self._owners().values()) // 2))):
+                    # many documents have the words, and the place (if any) holds at least half of
+                    # all documents: a smaller one narrows the candidates down better than pruning
                     top = self._pruned(db, terms, groups, stats or self._stats(terms, owners), k, today,
                                        doc, cols, filters)
                     full = {d.id: d.data for d in self._load([x[2].id for x in top])}
