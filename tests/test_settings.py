@@ -107,7 +107,9 @@ def test_address_lookup_is_cached_and_sends_the_node_user_agent(tmp_path, monkey
                 r = (await c.get("/geo/reverse", params={"lat": 51.6553, "lon": 5.2934})).json()
                 assert r["address"] == "Taalstraat 1, 5261 BD Vught"
         assert len(asked) == 1 and "zoeken@vught.example" in asked[0].headers["user-agent"]
-        assert json.loads((tmp_path / "vught" / "geocache.json").read_text()) == {"51.65530,5.29340": "Taalstraat 1, 5261 BD Vught"}
+        await node.geocoder.db.flush_async()
+        rows = node.geocoder.db.run(lambda db: db.execute("SELECT key, value FROM geocache").fetchall())
+        assert [(k, json.loads(v)) for k, v in rows] == [("51.65530,5.29340", "Taalstraat 1, 5261 BD Vught")]
 
     asyncio.run(go())
 

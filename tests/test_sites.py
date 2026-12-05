@@ -98,7 +98,7 @@ def test_validation_recrawl_and_remove(node):
 
         r = await node.sites.remove(s["id"])
         assert r["docs_removed"] == 2 and not node.index.docs
-        saved = json.loads(Path(node.cfg.sites_file).read_text())
+        saved = node.sites.stored()  # what the node database holds
         assert saved["sites"] == [] and [e["url"] for e in saved["excluded"]] == ["https://www.vught.example/"]
         # adding it again lifts the exclusion
         node.sites.add(SiteIn(url="www.vught.example", crawl=False))
@@ -295,7 +295,8 @@ def test_old_pages_put_at_the_centre_become_about_the_whole_gemeente(tmp_path, m
     assert n.index.docs["p"].data["location"] is None and "geo:area" in n.index.docs["p"].data["tags"]
     assert n.index.docs["q"].lat == 51.6317                   # its own coordinates stay
     assert n.sites.get("s1")["lat"] is None                   # one page with coordinates is not the address
-    assert json.loads(Path(n.cfg.sites_file).read_text())["area_version"] == 1
+    assert n.sites.stored()["area_version"] == 1
+    assert (Path(n.cfg.sites_file).parent / "sites.json.imported").exists()   # taken over once
 
 
 FOUND = {
@@ -425,17 +426,17 @@ def test_crawl_states_move_from_sites_json_to_the_store_and_go_with_their_websit
         return s["id"]
 
     sid = asyncio.run(go())
-    assert "crawl_state" not in json.loads((tmp_path / "sites.json").read_text())["sites"][0]
+    assert "crawl_state" not in node.sites.stored()["sites"][0]
     stored = node.sites.crawl_store.load(sid)["pages"]
     assert set(stored) == {"https://www.vught.example/", "https://www.vught.example/a", "https://www.vught.example/b"}
 
     # a sites.json from before, with the state in it: moved to the store when the node starts
-    data = json.loads((tmp_path / "sites.json").read_text())
+    data = node.sites.stored()
     data["sites"][0]["crawl_state"] = {"pages": {"https://www.vught.example/oud": {"v": 7, "fetched": 1.0, "docs": ["oud"]}}}
     (tmp_path / "sites.json").write_text(json.dumps(data))
     node.sites.crawl_store.clear(sid)
     again = SiteManager(node, node.cfg.sites_file)
-    assert "crawl_state" not in json.loads((tmp_path / "sites.json").read_text())["sites"][0]
+    assert "crawl_state" not in again.stored()["sites"][0] and not (tmp_path / "sites.json").exists()
     assert set(again.crawl_store.load(sid)["pages"]) == {"https://www.vught.example/oud"}
 
     asyncio.run(again.remove(sid))

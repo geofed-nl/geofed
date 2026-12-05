@@ -37,6 +37,7 @@ from .domain import Domain
 from .federation import Peer, Registry
 from .geocode import GEOCODERS, PDOK, ReverseGeocoder
 from .geo import BBox, Region
+from .nodedb import NodeDB
 from .index import BACKENDS, LocalIndex, Stats, open_index, rescore, tokenize
 from .latency import Latency
 from .membership import Membership, MembershipError
@@ -242,7 +243,8 @@ class Node:
         self.settings = NodeSettings(cfg.settings_file, cfg.url, crawl_settings()["user_agent"])
         self.geocoder = ReverseGeocoder(self, os.path.join(cfg.data_dir, "geocache.json") if cfg.data_dir else None,
                                         os.environ.get("GEOFED_NOMINATIM", "https://nominatim.openstreetmap.org/reverse"),
-                                        cfg.geocoder, os.environ.get("GEOFED_PDOK", PDOK))
+                                        cfg.geocoder, os.environ.get("GEOFED_PDOK", PDOK),
+                                        db=NodeDB.beside(cfg.sites_file) if cfg.sites_file else None)
         self.membership = Membership(self, cfg.parent_file)
         # the gemeente's place names: which articles of general websites are about it (places.py)
         self.places = PlaceList(self, os.path.join(cfg.data_dir, "places.json") if cfg.data_dir else None)
