@@ -117,3 +117,15 @@ def test_switching_backends_keeps_the_documents(tmp_path):
     assert set(back.docs) == set(mem.docs) | {"new"} and (tmp_path / "index.sqlite.imported").exists()
     with pytest.raises(ValueError):
         open_index(None, "elastic")
+
+
+def test_an_sqlite_index_from_before_sound_keys_is_filed_under_them(tmp_path):
+    from geofed.index_sqlite import SqliteIndex
+    ix = SqliteIndex(str(tmp_path))
+    ix.put_many([{"id": f"w{i}", "title": "Kachel", "body": "kachel"} for i in range(3)], "vught")
+    db = ix._db()
+    db.execute("DELETE FROM deletes WHERE key LIKE '~%'")
+    db.execute("DELETE FROM meta WHERE key = 'sounds'")
+    assert ix.variants(["kagel"], None) == {}   # no deletion in common with "kachel": only its sound finds it
+    db.close()
+    assert SqliteIndex(str(tmp_path)).variants(["kagel"], None) == {"kagel": {"kachel": "fuzzy"}}

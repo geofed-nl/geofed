@@ -172,3 +172,34 @@ def test_the_place_list_needs_a_strong_name(node):
     assert node.places.public()["names"] == [{"name": "Vught", "strength": "strong", "source": "gemeente"}]
     with pytest.raises(PlacesError):
         node.places.update([{"name": "Laar", "strength": "weak"}])
+
+
+def test_street_names_come_from_the_locatieserver_page_by_page():
+    import asyncio
+    from types import SimpleNamespace
+
+    from geofed.places import PlaceList
+
+    asked = []
+
+    def handler(request):
+        start = int(request.url.params["start"])
+        asked.append((request.url.path, request.url.params.get_list("fq"), start))
+        docs = [{"straatnaam": f"Straat {i}"} for i in range(start, min(start + 100, 150))] + [{"straatnaam": "Straat 1"}]
+        return httpx.Response(200, json={"response": {"numFound": 150, "docs": docs}})
+
+    async def go():
+        node = SimpleNamespace(http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+                               geocoder=SimpleNamespace(pdok="http://pdok.test/ls"))
+        return await PlaceList(node, None)._streets("GM0865")
+
+    streets = asyncio.run(go())
+    assert len(streets) == 150 and "Straat 149" in streets
+    assert asked == [("/ls/free", ["type:weg", "gemeentecode:0865"], 0), ("/ls/free", ["type:weg", "gemeentecode:0865"], 100)]
+
+
+def test_street_and_site_names_are_known_words(node):
+    node.places.data["streets"] = ["Taalstraat", "Van Miertstraat"]
+    node.places._known = (0.0, frozenset())
+    words = node.places.known_words()
+    assert {"taalstraat", "miertstraat"} <= words and "van" not in words

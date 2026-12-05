@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+from collections.abc import Collection, Iterable
 from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -39,7 +40,7 @@ from .federation import AGGREGATOR, CRAWL, ROLES, Peer, Registry, role_of
 from .geocode import GEOCODERS, PDOK, ReverseGeocoder
 from .geo import BBox, Region
 from .nodedb import NodeDB
-from .index import BACKENDS, LocalIndex, Stats, open_index, rescore, tokenize
+from .index import BACKENDS, LocalIndex, Stats, open_index, rescore, spelling_score, tokenize
 from .latency import Latency
 from .membership import Membership, MembershipError
 from .places import PlaceList, PlacesError
@@ -217,8 +218,18 @@ def corrects(df_word: int, df_variant: int, min_df: int = FUZZY_MIN_DF, ratio: f
     return df_variant >= min_df and (df_word == 0 or df_variant >= ratio * df_word)
 
 
+KNOWN_BONUS = 2.3  # a spelling variant that is a name in the region (places, streets, sites): as if 10 times more common
+
+
+def likely_first(word: str, variants: Iterable[str], df, known: Collection[str] = ()) -> list[str]:
+    """Spelling variants of word, the most likely meant first (index.spelling_score): common,
+    a cheap mistake away, and a name in the region."""
+    return sorted(variants, key=lambda w: (-spelling_score(word, w, df(w), KNOWN_BONUS if w in known else 0.0), w))
+
+
 def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: Stats,
-                 max_fuzzy: int = 3, max_compound: int = 5, rule: dict | None = None):
+                 max_fuzzy: int = 3, max_compound: int = 5, rule: dict | None = None,
+                 known: Collection[str] = ()):
     """Turn each query term into a weighted group of alternatives.
 
     * Spelling variants for a word that occurs nowhere, or far less often than the variant
@@ -226,7 +237,8 @@ def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: S
     * Compound words that start or end with the term are always added, at lower weight:
       "zondag" also finds "adventszondag", "kamp" also "kampvught".
     Exact matches keep weight 1, so they still rank first. rule: corrects()'s thresholds (a
-    crawl node passes LENIENT: only the whole tree knows how often a word occurs).
+    crawl node passes LENIENT: only the whole tree knows how often a word occurs); known: the
+    region's names, preferred spelling variants (see likely_first).
     Returns (groups, {term: [all variants used]}, {term: [spelling variants used]}).
     """
     df = lambda w: stats.df.get(w, 0)
@@ -234,7 +246,8 @@ def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: S
     for t in terms:
         vs = variants.get(t, {})
         by_df = lambda kind: sorted((w for w, k in vs.items() if k == kind), key=lambda w: (-df(w), w))
-        fuzzy = [w for w in by_df("fuzzy") if corrects(df(t), df(w), **(rule or {}))][:max_fuzzy]
+        fuzzy = likely_first(t, (w for w, k in vs.items() if k == "fuzzy" and corrects(df(t), df(w), **(rule or {}))),
+                             df, known)[:max_fuzzy]
         compound = by_df("compound")[:max_compound]
         g = [(t, 1.0)] + [(w, FUZZY_WEIGHT) for w in fuzzy] + [(w, COMPOUND_WEIGHT) for w in compound]
         groups.append(g)
@@ -640,11 +653,14 @@ class Node:
         t0 = time.perf_counter()
         mine = {self.id}
         stats, groups, expanded, fuzzy = (Stats.from_dict(q.stats) if q.stats else None), q.groups, {}, {}
+        known: list[str] = []
         if not two_phase:
             variants = self.index.variants(q.terms, mine) if q.terms else {}
             stats = self.index.stats(list(q.terms) + [v for vs in variants.values() for v in vs], mine)
+            names = self.places.known_words()  # place, street and site names: preferred corrections
+            known = sorted({w for vs in variants.values() for w, kind in vs.items() if kind == "fuzzy" and w in names})
             # leniently: a variant in one document here may be in more elsewhere (the top decides)
-            groups, expanded, fuzzy = expand_query(q.terms, variants, stats, rule=LENIENT)
+            groups, expanded, fuzzy = expand_query(q.terms, variants, stats, rule=LENIENT, known=known)
         hits = self.index.search(
             q.terms, stats, owners=mine,
             bbox=BBox(*q.bbox) if q.bbox else None,
@@ -664,7 +680,7 @@ class Node:
                "nodes": {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1),
                                    "hits": len(hits)}}}
         if not two_phase:
-            out.update(stats=stats.to_dict(), expanded=expanded, fuzzy=fuzzy)
+            out.update(stats=stats.to_dict(), expanded=expanded, fuzzy=fuzzy, known=known)
         return out
 
     async def tree_search(self, q: InternalQuery) -> dict:
@@ -682,16 +698,17 @@ class Node:
         parts, nodes = await self._fan_out(q, "/internal/search")
         if two_phase:
             return {"hits": merge_hits([h for part in parts for h in part["hits"]], q.sort, q.k), "nodes": nodes}
-        stats, expanded, fuzzy = Stats(), {}, {}
+        stats, expanded, fuzzy, known = Stats(), {}, {}, set()
         for part in parts:
             stats.merge(Stats.from_dict(part.get("stats") or {"n_docs": 0, "total_len": 0, "df": {}}))
+            known.update(part.get("known") or [])
             for key, into in (("expanded", expanded), ("fuzzy", fuzzy)):
                 for t, ws in (part.get(key) or {}).items():
                     into[t] = list(dict.fromkeys(into.get(t, []) + ws))
         # leniently too: only the top has the whole tree's statistics
         hits = rescored([h for part in parts for h in part["hits"]], q.terms, stats, fuzzy, rule=LENIENT)
         return {"hits": merge_hits(hits, q.sort, q.k * OVERSAMPLE), "nodes": nodes,
-                "stats": stats.to_dict(), "expanded": expanded, "fuzzy": fuzzy}
+                "stats": stats.to_dict(), "expanded": expanded, "fuzzy": fuzzy, "known": sorted(known)}
 
     RESULT_TTL = 300.0  # seconds: a cached answer is not kept longer than this in any case
 
@@ -736,7 +753,8 @@ class Node:
         # statistics of its subtree, so here they are the whole tree's (see tree_search)
         res = await self.tree_search(base)
         nodes, stats = res["nodes"], Stats.from_dict(res["stats"])
-        expanded, spelling = summarize_expansion(terms, res.get("expanded", {}), res.get("fuzzy", {}), stats)
+        expanded, spelling = summarize_expansion(terms, res.get("expanded", {}), res.get("fuzzy", {}), stats,
+                                                 known=set(res.get("known") or []))
         # the last scoring: only the variants the whole tree settled on (its most common ones)
         hits = merge_hits(rescored(res["hits"], terms, stats, res.get("fuzzy", {}), allow=expanded), sort, k)
         for h in hits:
@@ -774,13 +792,14 @@ def rescored(hits: list[dict], terms: list[str], stats: Stats, fuzzy: dict[str, 
 
 
 def summarize_expansion(terms: list[str], expanded: dict[str, list[str]], fuzzy: dict[str, list[str]],
-                        stats: Stats, max_fuzzy: int = 3, max_compound: int = 5):
+                        stats: Stats, max_fuzzy: int = 3, max_compound: int = 5, known: Collection[str] = ()):
     """What the search says it also looked for, from what the crawl nodes used: spelling variants
-    where they correct the word (see corrects), the most common first (as expand_query does)."""
+    where they correct the word (see corrects), the likely ones first (as expand_query does;
+    known: the variants that are names in a crawl node's region)."""
     df = lambda w: stats.df.get(w, 0)
     out, spelling = {}, {}
     for t in dict.fromkeys(terms):
-        fz = sorted((w for w in fuzzy.get(t, []) if corrects(df(t), df(w))), key=lambda w: (-df(w), w))[:max_fuzzy]
+        fz = likely_first(t, (w for w in fuzzy.get(t, []) if corrects(df(t), df(w))), df, known)[:max_fuzzy]
         comp = sorted((w for w in expanded.get(t, []) if w not in set(fuzzy.get(t, []))), key=lambda w: (-df(w), w))[:max_compound]
         if fz or comp:
             out[t] = fz + comp

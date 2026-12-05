@@ -335,6 +335,27 @@ def test_spelling_is_decided_with_the_whole_trees_counts(monkeypatch, tmp_path):
     assert res["hits"][0]["id"] == "vt"  # the word as typed still ranks first
 
 
+def test_a_name_in_a_crawl_nodes_region_is_the_preferred_correction(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    for i in range(3):
+        nodes["vught"].index.put({"id": f"h{i}", "title": "Helvoirt", "body": "kermis in helvoirt",
+                                  "location": VUGHT}, "vught")
+    for i in range(8):  # more common, and as far from "helvort", but no place
+        nodes["s-hertogenbosch"].index.put({"id": f"x{i}", "title": "Helvert", "body": "helvert",
+                                            "location": BOSCH}, "s-hertogenbosch")
+
+    async def search(q):
+        async with client("nederland") as c:
+            return (await c.get("/search", params={"q": q, "k": 20})).json()
+
+    assert asyncio.run(search("helvort"))["spelling"]["helvort"][0] == "helvert"
+    nodes["vught"].places.update([{"name": "Vught", "strength": "strong"}, {"name": "Helvoirt", "strength": "strong"}])
+    nodes["nederland"]._results.clear()  # the place list is no index write
+    res = asyncio.run(search("helvort"))
+    assert res["spelling"]["helvort"][0] == "helvoirt"
+    assert {h["id"] for h in res["hits"][:3]} == {"h0", "h1", "h2"}
+
+
 def test_a_search_does_not_wait_for_a_slow_crawl_node(monkeypatch, tmp_path):
     nodes, router, client = federation(monkeypatch, tmp_path, cache=False)  # the same search, every time asked
     _fill(nodes)

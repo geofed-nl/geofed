@@ -49,8 +49,8 @@ def test_stats_do_not_depend_on_the_number_of_documents():
 
 
 def brute_variants(ix, terms, per_kind=10):
-    """What variants() did before: every indexed word, for every term."""
-    from geofed.index import _within_edits
+    """variants() the slow way: every indexed word, for every term."""
+    from geofed.index import _within_edits, sound_key, spelling_score
     vocab = Counter(t for d in ix.docs.values() for t in d.tf)  # word: number of documents
     out = {}
     for t in set(terms):
@@ -63,12 +63,13 @@ def brute_variants(ix, terms, per_kind=10):
                 continue
             if len(w) >= len(t) + 3 and (w.startswith(t) or w.endswith(t)):
                 compound.append(w)
-            elif w[0] == t[0] and _within_edits(t, w, maxd):
+            elif w[0] == t[0] and (_within_edits(t, w, maxd) or sound_key(w) == sound_key(t)):
                 fuzzy.append(w)
         found = {}
-        for kind, words in (("fuzzy", fuzzy), ("compound", compound)):
-            ranked = sorted(((vocab[w], w) for w in words), reverse=True)
-            found.update({w: kind for n, w in ranked[:per_kind] if n})
+        ranked = sorted(((spelling_score(t, w, vocab[w]), vocab[w], w) for w in fuzzy), reverse=True)
+        found.update({w: "fuzzy" for _, n, w in ranked[:per_kind] if n})
+        ranked = sorted(((vocab[w], w) for w in compound), reverse=True)
+        found.update({w: "compound" for n, w in ranked[:per_kind] if n})
         if found:
             out[t] = found
     return out

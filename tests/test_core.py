@@ -158,6 +158,44 @@ def test_a_typo_that_is_on_a_page_too_is_corrected_and_a_word_seen_once_is_never
     assert corrects(3, 3 * FUZZY_RATIO) and corrects(0, 1, min_df=1) and corrects(3, 3, min_df=1, ratio=1)
 
 
+def test_spelling_swaps_dutch_confusions_and_names_in_the_region():
+    from geofed.index import edit_cost
+    from geofed.node import expand_query
+    idx = open_index()
+    n = 0
+
+    def put(word, times):
+        nonlocal n
+        for _ in range(times):
+            n += 1
+            idx.put({"id": f"d{n}", "title": word.capitalize(), "body": word}, "vught")
+
+    put("advent", 3); put("kerstmarkt", 3); put("kerstmarka", 3); put("helvoirt", 3); put("helvert", 6)
+    put("vught", 5); put("wijk", 3); put("bank", 4); put("band", 30)
+
+    def spelling(q, known=()):
+        terms = tokenize(q)
+        variants = idx.variants(terms, None)
+        stats = idx.stats(terms + [v for vs in variants.values() for v in vs], None)
+        return expand_query(terms, variants, stats, known=known)[2]
+
+    assert spelling("advnet") == {"advnet": ["advent"]}          # two letters swapped: one edit
+    assert spelling("kerstmarkd")["kerstmarkd"][0] == "kerstmarkt"  # d/t at the end: cheaper than a/d
+    assert spelling("vugt") == {"vugt": ["vught"]}
+    assert spelling("weik") == {"weik": ["wijk"]}                # ij/ei: sounds the same, two letters apart
+    # Helvoirt is a place in the region: preferred over a more common word just as far away
+    assert spelling("helvort")["helvort"][0] == "helvert"
+    assert spelling("helvort", known={"helvoirt"})["helvort"][0] == "helvoirt"
+    # a correct word with a decent df is never replaced
+    assert spelling("bank") == {} and spelling("kerstmarkt") == {} and spelling("advent") == {}
+    # what a mistake costs
+    assert edit_cost("advnet", "advent") == 1 and edit_cost("weik", "wijk") == 0.5
+    assert edit_cost("kerstmarkr", "kerstmarkt") == 0.75   # r is next to t on the keyboard
+    assert edit_cost("kerstmarkp", "kerstmarkt") == 1
+    assert edit_cost("straat", "strat") == 0.5 and edit_cost("school", "sool") == 0.5
+    assert edit_cost("kaas", "kaas") == 0 and edit_cost("ab", "abcd") == 2
+
+
 def test_hierarchy_leaves_and_cycles():
     reg = Registry(Peer("nederland", "http://nl", region("nederland"), children=["noord-brabant"]))
     reg.merge([Peer("noord-brabant", "http://nb", region("noord-brabant"), heartbeat=1,
