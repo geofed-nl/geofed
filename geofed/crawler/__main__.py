@@ -6,7 +6,7 @@
   python -m geofed.crawler crawl crawl/vught.json --out vught-docs.jsonl   # dry run, no node
   python -m geofed.crawler news crawl/vught.json --node http://127.0.0.1:8004   # new articles from feeds
 
-Recrawls are incremental: what each page produced is kept in <config>.state.json, unchanged
+Recrawls are incremental: what each page produced is kept in <config>.state.sqlite, unchanged
 pages are not downloaded or re-indexed again, and pages that disappeared are removed.
 """
 from __future__ import annotations
@@ -46,12 +46,13 @@ def main() -> None:
     c.add_argument("--max-pages", type=int, help="pages per site")
     c.add_argument("--full", action="store_true",
                    help="revisit every known page now (still skips unchanged ones cheaply)")
-    c.add_argument("--state", help="default: <config>.state.json; 'none' for a stateless crawl")
+    c.add_argument("--state", help="default: <config>.state.sqlite (a .state.json of before is taken "
+                                   "over once); 'none' for a stateless crawl")
     n = sub.add_parser("news", help="read the RSS/Atom feeds found so far and index new articles")
     n.add_argument("config")
     n.add_argument("--node")
     n.add_argument("--out")
-    n.add_argument("--state", help="default: <config>.state.json")
+    n.add_argument("--state", help="default: <config>.state.sqlite")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
 
@@ -122,7 +123,8 @@ def main() -> None:
     try:
         stats = asyncio.run(crawler.run(seeds))
     except KeyboardInterrupt:
-        print(f"stopped; progress saved to {state_path}")
+        crawler.state.save()  # what was done until now
+        print(f"stopped; progress saved to {state.path}")
         stats = crawler.stats
     print("done:", stats)
     top = sorted({id(s): s for s in crawler.sites.values()}.values(), key=lambda s: -s.indexed)[:15]

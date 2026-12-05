@@ -415,3 +415,28 @@ def test_every_event_on_a_calendar_page_gets_its_own_venue(node):
     assert len(evs) == 15 and "Activiteit 15" not in evs          # Oisterwijk is not Vught
     for i in range(15):
         assert (evs[f"Activiteit {i}"].lat, evs[f"Activiteit {i}"].lon) == venues[i][3]
+
+
+def test_crawl_states_move_from_sites_json_to_the_store_and_go_with_their_website(node, tmp_path):
+    async def go():
+        node.http = httpx.AsyncClient()
+        s = node.sites.add(SiteIn(url="www.vught.example", name="Vught.nu"))
+        await node.sites.tasks[s["id"]]
+        return s["id"]
+
+    sid = asyncio.run(go())
+    assert "crawl_state" not in json.loads((tmp_path / "sites.json").read_text())["sites"][0]
+    stored = node.sites.crawl_store.load(sid)["pages"]
+    assert set(stored) == {"https://www.vught.example/", "https://www.vught.example/a", "https://www.vught.example/b"}
+
+    # a sites.json from before, with the state in it: moved to the store when the node starts
+    data = json.loads((tmp_path / "sites.json").read_text())
+    data["sites"][0]["crawl_state"] = {"pages": {"https://www.vught.example/oud": {"v": 7, "fetched": 1.0, "docs": ["oud"]}}}
+    (tmp_path / "sites.json").write_text(json.dumps(data))
+    node.sites.crawl_store.clear(sid)
+    again = SiteManager(node, node.cfg.sites_file)
+    assert "crawl_state" not in json.loads((tmp_path / "sites.json").read_text())["sites"][0]
+    assert set(again.crawl_store.load(sid)["pages"]) == {"https://www.vught.example/oud"}
+
+    asyncio.run(again.remove(sid))
+    assert again.crawl_store.load(sid)["pages"] == {} and not again.crawl_store.has(sid)

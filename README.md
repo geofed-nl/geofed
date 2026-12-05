@@ -69,7 +69,7 @@ python -m geofed.crawler discover crawl/vught.json
 # 4. crawl and index into Vught's own node (the crawler refuses a province node or another gemeente's node)
 python -m geofed.crawler crawl crawl/vught.json --seeds crawl/vught.seeds.json --node http://127.0.0.1:8004
 #    dry run without a node:  ... --out vught-docs.jsonl
-#    the first run writes crawl/vught.state.json; later runs are incremental (--full ignores it)
+#    the first run writes crawl/vught.state.sqlite; later runs are incremental (--full ignores it)
 
 # 5. between crawls: only check the RSS/Atom feeds for new articles (cheap, run it often)
 python -m geofed.crawler news crawl/vught.json --node http://127.0.0.1:8004
@@ -107,7 +107,7 @@ The method is recorded as a `geo:*` tag.
 - Changed pages replace their documents; an event that disappeared from a page, or a page that is gone (404/410), is deleted from the index.
 - Revisit policy (`crawl.revisit_hours`, in hours): hubs and feeds every run, news from the last 14 days every 6 h, older news every 90 days, upcoming events daily, past events yearly, other pages weekly.
 - When the extractor improves (`EXTRACTOR_VERSION`), pages are reprocessed once.
-- Hand-picked sites keep their own state in `sites.json`.
+- The crawl state is kept in SQLite, one row per page, and saved incrementally during a crawl: on a node per website in `crawl.sqlite` next to `sites.json`, on the command line in `<config>.state.sqlite`. States from before (in `sites.json`, or a `.state.json`) are taken over once.
 
 **Politeness:**
 - robots.txt is respected, including Crawl-delay.

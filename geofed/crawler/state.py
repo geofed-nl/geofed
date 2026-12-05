@@ -10,11 +10,16 @@ was fetched, what kind of page it was, the documents it produced and its links.
 * Revisit policy: hubs, feeds and fresh news are checked every run; old news
   articles and past events rarely; other pages weekly. Skipped pages still pass
   on their stored links, so the crawl reaches the same pages as before.
+
+Stored in SQLite (CrawlStore: one row per page, per website), and saved incrementally:
+only the pages that changed since the last save are written.
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import sqlite3
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -37,29 +42,139 @@ DEFAULT_REVISIT_HOURS = {
 }
 
 
+class CrawlStore:
+    """Crawl states on disk, in SQLite: per scope (a website's id on a node, "default" on the
+    command line) one row per page, and the feeds and hosts it knows. None: in memory only."""
+
+    def __init__(self, path: str | Path | None):
+        self.path = str(path) if path else ":memory:"
+        if path:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        self.db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        self.db.executescript("""
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            CREATE TABLE IF NOT EXISTS pages (scope TEXT NOT NULL, url TEXT NOT NULL, entry TEXT NOT NULL,
+                                              PRIMARY KEY (scope, url)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS extra (scope TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
+                                              value TEXT NOT NULL, PRIMARY KEY (scope, kind, key)) WITHOUT ROWID;
+        """)
+
+    def load(self, scope: str) -> dict:
+        out = {"pages": {u: json.loads(e) for u, e in
+                         self.db.execute("SELECT url, entry FROM pages WHERE scope = ?", (scope,))},
+               "feeds": {}, "sites": {}}
+        for kind, key, value in self.db.execute("SELECT kind, key, value FROM extra WHERE scope = ?", (scope,)):
+            out.setdefault(kind, {})[key] = json.loads(value)
+        return out
+
+    def has(self, scope: str) -> bool:
+        return self.db.execute("SELECT 1 FROM pages WHERE scope = ? UNION ALL "
+                               "SELECT 1 FROM extra WHERE scope = ? LIMIT 1", (scope, scope)).fetchone() is not None
+
+    def write(self, scope: str, pages: dict[str, dict], gone: set[str], feeds: dict, sites: dict) -> None:
+        """One transaction: the pages that changed, those dropped, and all feeds and hosts (few)."""
+        db = self.db
+        db.execute("BEGIN")
+        try:
+            db.executemany("DELETE FROM pages WHERE scope = ? AND url = ?", [(scope, u) for u in gone])
+            db.executemany("INSERT OR REPLACE INTO pages VALUES (?, ?, ?)",
+                           [(scope, u, json.dumps(e, ensure_ascii=False)) for u, e in pages.items()])
+            db.execute("DELETE FROM extra WHERE scope = ?", (scope,))
+            db.executemany("INSERT INTO extra VALUES (?, ?, ?, ?)",
+                           [(scope, kind, k, json.dumps(v, ensure_ascii=False))
+                            for kind, d in (("feeds", feeds), ("sites", sites)) for k, v in d.items()])
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+
+    def clear(self, scope: str) -> None:
+        self.db.execute("DELETE FROM pages WHERE scope = ?", (scope,))
+        self.db.execute("DELETE FROM extra WHERE scope = ?", (scope,))
+
+
+class _Pages(dict):
+    """state.pages: a dict that notes which pages were set or removed, so save() writes only
+    those. A change inside an entry is noted with state.touch(url)."""
+
+    def __init__(self, data, state: "CrawlState"):
+        super().__init__(data)
+        self._state = state
+
+    def __setitem__(self, url, entry):
+        super().__setitem__(url, entry)
+        self._state._changed(url)
+
+    def __delitem__(self, url):
+        super().__delitem__(url)
+        self._state._removed(url)
+
+    def pop(self, url, *default):
+        had = url in self
+        out = super().pop(url, *default)
+        if had:
+            self._state._removed(url)
+        return out
+
+
 class CrawlState:
+    """path: a SQLite file (the command line; a .json file of before is taken over once).
+    store + scope: a website's state in the node's store. data: a state as a dict (taken into
+    the store, if any: a state from before it was stored there)."""
+
     def __init__(self, path: str | Path | None = None, data: dict | None = None,
-                 revisit_hours: dict | None = None):
-        self.path = Path(path) if path else None
-        if data is None and self.path and self.path.exists():
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        data = data or {}
-        self.pages: dict[str, dict] = data.get("pages", {})
-        self.feeds: dict[str, dict] = data.get("feeds", {})   # feed url -> {host, local, fetched, etag, lm}
-        self.sites: dict[str, dict] = data.get("sites", {})   # host -> {local, lat, lon}
+                 revisit_hours: dict | None = None, store: CrawlStore | None = None, scope: str = "default"):
         self.revisit = {**DEFAULT_REVISIT_HOURS, **(revisit_hours or {})}
         self._claims: dict[str, set[str]] | None = None  # doc id -> pages that produce it (built when asked)
+        self._dirty: set[str] = set()
+        self._gone: set[str] = set()
+        self.scope = scope
+        self.store = store
+        if path:
+            path = Path(path)
+            legacy = path if path.suffix == ".json" else None
+            path = path.with_suffix(".sqlite") if legacy else path
+            self.store = CrawlStore(path)
+            if legacy and legacy.exists() and not self.store.has(scope) and data is None:
+                data = json.loads(legacy.read_text(encoding="utf-8"))  # taken over once
+                legacy.replace(legacy.with_name(legacy.name + ".imported"))
+        self.path = Path(self.store.path) if self.store and self.store.path != ":memory:" else None
+        imported = data is not None and self.store is not None
+        if data is None:
+            data = self.store.load(scope) if self.store else {}
+        self.pages: dict[str, dict] = _Pages(data.get("pages", {}), self)
+        self.feeds: dict[str, dict] = data.get("feeds", {})   # feed url -> {host, local, fetched, etag, lm}
+        self.sites: dict[str, dict] = data.get("sites", {})   # host -> {local, lat, lon}
+        if imported:  # everything in it is new to the store
+            self.store.clear(scope)
+            self._dirty = set(self.pages)
+            self.save()
+
+    def _changed(self, url: str) -> None:
+        self._dirty.add(url)
+        self._gone.discard(url)
+
+    def _removed(self, url: str) -> None:
+        self._gone.add(url)
+        self._dirty.discard(url)
+
+    def touch(self, url: str) -> None:
+        """A page's entry was changed in place: save it too."""
+        if url in self.pages:
+            self._changed(url)
 
     def to_dict(self) -> dict:
         return {"pages": self.pages, "feeds": self.feeds, "sites": self.sites}
 
     def save(self) -> None:
-        if not self.path:
+        """Write what changed since the last save (nothing to do without a store)."""
+        if not self.store:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.to_dict(), ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.path)
+        dirty, gone = self._dirty, self._gone
+        self._dirty, self._gone = set(), set()
+        self.store.write(self.scope, {u: self.pages[u] for u in dirty if u in self.pages}, gone,
+                         self.feeds, self.sites)
 
     # ---- which pages produce a document ---------------------------------
     # The crawler changes pages through these, so the reverse map stays right and asking
@@ -99,6 +214,7 @@ class CrawlState:
         entry = self.pages[url]
         self._claim(url, entry, False)
         entry["docs"] = ids
+        self.touch(url)
         self._claim(url, entry, True)
 
     def claimed(self, doc_id: str) -> bool:
