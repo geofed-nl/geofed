@@ -115,3 +115,47 @@ def test_query_expansion_does_not_depend_on_the_number_of_words():
 
     small, large = per_query(5_000), per_query(80_000)
     assert large < 3 * small + 0.002  # 16 times the words; before, also 16 times the time
+
+
+def brute_extent(ix: LocalIndex, owner):
+    pts = [(d.lon, d.lat) for d in ix.docs.values() if d.owner == owner and d.has_location]
+    from geofed.geo import BBox
+    return BBox.of_points(pts) if pts else None
+
+
+def test_the_extent_stays_right_as_documents_come_go_and_move(tmp_path):
+    ix = LocalIndex(str(tmp_path))
+    rnd = random.Random(5)
+    for i in range(3000):
+        owner = rnd.choice(["vught", "boxtel"])
+        doc = {"id": f"d{rnd.randrange(400)}", "title": "kermis"}
+        if rnd.random() < 0.8:  # most documents have a position (a few share one)
+            doc["location"] = {"lat": round(rnd.uniform(51.6, 51.7), rnd.choice([2, 5])),
+                               "lon": round(rnd.uniform(5.2, 5.4), rnd.choice([2, 5]))}
+        ix.put(doc, owner)
+        if rnd.random() < 0.3:
+            ix.delete(f"d{rnd.randrange(400)}")
+        if i % 97 == 0:
+            for o in ("vught", "boxtel"):
+                assert ix.extent(o) == brute_extent(ix, o), i
+    assert LocalIndex(str(tmp_path)).extent("vught") == ix.extent("vught")  # read back from disk
+    for i in list(ix.docs):
+        ix.delete(i)
+    assert ix.extent("vught") is None and ix.extent("elders") is None
+
+
+def test_a_gossip_tick_does_not_walk_all_documents():
+    def per_tick(n):
+        ix = LocalIndex()
+        ix.put_many([{"id": str(i), "title": "x", "location": {"lat": 51 + i / n, "lon": 5 + i / n}}
+                     for i in range(n)], "vught")
+        ix.delete("0")
+        ix.delete(str(n - 1))  # the corners go: the box shrinks
+        t0 = time.perf_counter()
+        for _ in range(200):
+            box, count = ix.extent("vught"), ix.count({"vught"})
+        assert count == n - 2 and box.min_lat == 51 + 1 / n and box.max_lon == 5 + (n - 2) / n
+        return (time.perf_counter() - t0) / 200
+
+    small, large = per_tick(2_000), per_tick(50_000)
+    assert large < 3 * small + 0.0002  # 25 times the documents; before, also 25 times the time
