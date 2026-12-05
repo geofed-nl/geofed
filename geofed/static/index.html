@@ -72,6 +72,7 @@
   .hmeta { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:12px; color:var(--mute); margin-top:4px }
   .hmeta button { border:0; background:none; color:var(--mute); padding:0; font:inherit; cursor:pointer }
   .hmeta button:hover { color:var(--accent); text-decoration:underline }
+  .hmeta a.node { color:var(--mute) } .hmeta a.node:hover { color:var(--accent); text-decoration:underline }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; vertical-align:0 }
   .more { display:block; margin:10px 0 0; padding:9px 22px; border-radius:20px; border:1px solid var(--line); background:var(--panel);
           color:var(--ink); font:inherit; cursor:pointer } .more:hover { border-color:#3c4d57 }
@@ -812,6 +813,13 @@ function eventLine(h) {
   return cancelled + parts.join(" · ");
 }
 
+// the gemeente a result comes from, as a link to its own node with the same search (?q=…&type=…)
+function nodeLink(id) {
+  const name = `<span class="dot" style="background:${color(id)}"></span>${esc(regionName(peers[id]) || id)}`;
+  const url = peers[id]?.url;
+  if (!url || id === selfId) return `<span>${name}</span>`;
+  return `<a class="node" href="${esc(url.replace(/\/$/, "") + "/" + location.search)}" title="Zoek op de node van ${esc(regionName(peers[id]) || id)}">${name}</a>`;
+}
 function crumb(url) {
   try {
     const u = new URL(url);
@@ -888,7 +896,7 @@ async function search(ev, frame = !!ev) {
       ${ev ? `<div class="evmeta">${eventLine(h)}</div>` : ""}
       ${when}<div class="snip">${snippet(h.body, terms)}</div>
       <div class="hmeta" title="score ${h.score.toFixed(3)} · geleverd door ${esc(h.served_by)}">
-        <span><span class="dot" style="background:${color(h.owner)}"></span>${esc(regionName(peers[h.owner]) || h.owner)}</span>
+        ${nodeLink(h.owner)}
         ${!h.location ? `<span title="Deze pagina heeft geen eigen plek: ze gaat over de hele gemeente">hele gemeente</span>` : ""}
         ${h.distance_km != null ? `<span>${String(h.distance_km).replace(".", ",")} km verderop</span>` : ""}
         ${h.location && HAS_MAP ? `<button class="onmap" data-i="${i}">Toon op kaart</button>` : ""}
