@@ -169,6 +169,8 @@ class LocalIndex:
         self.docs: dict[str, Doc] = {}
         self.postings: dict[str, set[str]] = defaultdict(set)
         self.grid: dict[tuple[int, int], set[str]] = defaultdict(set)
+        self.n_docs: Counter[str] = Counter()     # per owner, kept up to date by _put and _delete,
+        self.total_len: Counter[str] = Counter()  # so statistics never walk all documents
         self._lock = RWLock()
         self._log = None
         if data_dir:
@@ -233,6 +235,8 @@ class LocalIndex:
         lat, lon = (loc["lat"], loc["lon"]) if loc else (None, None)
         d = Doc(doc["id"], owner, doc, len(tokens), Counter(tokens), lat, lon)
         self.docs[d.id] = d
+        self.n_docs[owner] += 1
+        self.total_len[owner] += d.length
         for t in d.tf:
             self.postings[t].add(d.id)
         if d.has_location:
@@ -242,6 +246,10 @@ class LocalIndex:
         d = self.docs.pop(doc_id, None)
         if not d:
             return False
+        self.n_docs[d.owner] -= 1
+        self.total_len[d.owner] -= d.length
+        if not self.n_docs[d.owner]:
+            del self.n_docs[d.owner], self.total_len[d.owner]
         for t in d.tf:
             s = self.postings.get(t)
             if s:
@@ -253,11 +261,17 @@ class LocalIndex:
         return True
 
     # ---- introspection -----------------------------------------------
+    def _covers(self, owners: set[str] | None) -> bool:
+        """Do these owners hold every document here? (On a gemeente: always.)"""
+        return owners is None or all(o in owners for o in self.n_docs)
+
+    def _df(self, t: str, owners: set[str] | None, every: bool) -> int:
+        ids = self.postings.get(t, ())
+        return len(ids) if every else sum(1 for i in ids if self.docs[i].owner in owners)
+
     def count(self, owners: set[str] | None = None) -> int:
-        if owners is None:
-            return len(self.docs)
         with self._lock.read():
-            return sum(1 for d in self.docs.values() if d.owner in owners)
+            return len(self.docs) if owners is None else sum(self.n_docs[o] for o in owners)
 
     def extent(self, owner: str) -> BBox | None:
         """Bounding box of located docs this node owns (advertised via gossip)."""
@@ -270,12 +284,12 @@ class LocalIndex:
             return self._stats(terms, owners)
 
     def _stats(self, terms: Iterable[str], owners: set[str] | None) -> Stats:
-        docs = [d for d in self.docs.values() if owners is None or d.owner in owners]
-        df = {}
-        for t in set(terms):
-            ids = self.postings.get(t, ())
-            df[t] = sum(1 for i in ids if owners is None or self.docs[i].owner in owners)
-        return Stats(len(docs), sum(d.length for d in docs), df)
+        """O(number of terms) when the owners hold every document; else df walks the postings."""
+        every = self._covers(owners)
+        held = self.n_docs if owners is None else {o: self.n_docs[o] for o in owners}
+        n = sum(held.values())
+        total = sum(self.total_len[o] for o in held)
+        return Stats(n, total, {t: self._df(t, owners, every) for t in set(terms)})
 
     def variants(self, terms: Iterable[str], owners: set[str] | None,
                  per_kind: int = 10) -> dict[str, dict[str, str]]:
@@ -289,9 +303,10 @@ class LocalIndex:
         Returns {term: {variant: kind}}, at most per_kind of each kind (most common first).
         """
         with self._lock.read():
+            every = self._covers(owners)
+
             def df(t: str) -> int:
-                return sum(1 for i in self.postings.get(t, ())
-                           if owners is None or self.docs[i].owner in owners)
+                return self._df(t, owners, every)
 
             out: dict[str, dict[str, str]] = {}
             for t in set(terms):
