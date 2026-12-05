@@ -37,6 +37,7 @@ from .dedup import Boilerplate, NearDuplicates, simhash
 from .discover import SiteSeed
 from .extract import Event, Page, extract, host_of, normalize_url
 from .feeds import parse_feed
+from .lookup import parse_sitemap
 from .geoparse import Gazetteer
 from .state import EXTRACTOR_VERSION, CrawlState
 
@@ -67,6 +68,8 @@ class Site:
     pending: list = field(default_factory=list)   # (url, docs, old_ids, simhash) awaiting release
     warm: bool = False
     address: str | None = None    # the site's own postal address, if found and located
+    sitemaps: list[str] = field(default_factory=list)  # from robots.txt
+    sitemaps_read: bool = False
 
 
 @dataclass
@@ -87,6 +90,8 @@ class CrawlStats:
     not_modified: int = 0       # 304 answers
     unchanged: int = 0          # fetched, but the content was the same
     not_due: int = 0            # known page, not revisited yet (revisit policy)
+    sitemap_unchanged: int = 0  # known page, unchanged according to the website's sitemap: not asked
+    sitemap_urls: int = 0       # URLs taken from sitemaps
     removed: int = 0            # documents deleted: page gone, or no longer on the page
     feeds: int = 0
 
@@ -172,6 +177,24 @@ class Frontier:
         return sum(len(h) for h in self.urls.values())
 
 
+MAX_SITEMAP_FILES = 10  # sitemaps read per website (an index and its parts)
+
+
+def _lastmod(value: str | None) -> float | None:
+    """A sitemap's <lastmod> as epoch seconds. A date without a time counts as the end of that
+    day, so a page changed later on the day it was fetched is not taken as unchanged."""
+    if not value:
+        return None
+    try:
+        if len(value) <= 10:
+            day = dt.date.fromisoformat(value)
+            return dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc).timestamp() + 86400
+        when = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return (when if when.tzinfo else when.replace(tzinfo=dt.timezone.utc)).timestamp()
+    except ValueError:
+        return None
+
+
 def _decimal_crawl_delay(robots: str, ua: str) -> float | None:
     """Crawl-delay with a fraction ("Crawl-delay: 0.5"), which urllib.robotparser ignores: from
     the group for this crawler, else from the group for every crawler ("*")."""
@@ -245,6 +268,7 @@ class Crawler:
         self.near = NearDuplicates()
         self.suggested: dict[str, dict] = {}  # other websites linked from this one: host -> {url, n}
         self.redirects: dict[str, str] = {}  # host -> the skipped host its pages redirect to
+        self.lastmod: dict[str, float] = {}  # url -> when its sitemap says it last changed (epoch)
         for url, e in self.state.pages.items():  # pages indexed in earlier runs count as "seen" text
             if e.get("sim") is not None and e.get("docs"):
                 self.near.add(e["sim"], e["docs"][0])
@@ -312,12 +336,57 @@ class Crawler:
             except httpx.HTTPError:
                 rp.allow_all = True
             site.robots = rp
+            text = r.text if rp.disallow_all is False and not rp.allow_all else ""
             cd = rp.crawl_delay(self.ua)
             if cd is None and not rp.disallow_all and not rp.allow_all:
                 cd = _decimal_crawl_delay(r.text, self.ua)  # robotparser takes whole seconds only
             if cd:
                 site.delay = max(site.delay, float(cd))
+            site.sitemaps = re.findall(r"(?im)^\s*sitemap:\s*(\S+)", text) or [f"{scheme}://{netloc}/sitemap.xml"]
         return site.robots.can_fetch(self.ua, url)
+
+    async def _read_sitemaps(self, site: Site, sitemaps: list[str]) -> None:
+        """A local website's sitemaps: its pages go into the frontier (also those no link
+        reaches), and what <lastmod> says lets unchanged pages be skipped without a request."""
+        queue, files, budget = list(dict.fromkeys(sitemaps)), 0, site.max_pages
+        while queue and files < MAX_SITEMAP_FILES:
+            sm = queue.pop(0)
+            if sm.endswith(".gz") or not site.robots or not site.robots.can_fetch(self.ua, sm):
+                continue
+            files += 1
+            try:
+                res = await self._fetch(site, sm, feed=True)
+            except (httpx.HTTPError, UnicodeError):
+                continue
+            to = host_of(res.url)
+            if to != site.host and self._skipped_host(to):
+                self.redirects[site.host] = to  # it sends everything to another entry: an alias
+                return
+            if res.status != 200 or not res.body:
+                continue
+            children, urls = parse_sitemap(res.body)
+            queue += [c["loc"] for c in children if c["loc"] not in queue]
+            for u in urls:
+                n = normalize_url(u["loc"])
+                if not n or not (host_of(n) == site.host or self.sites.get(host_of(n)) is site):
+                    continue
+                when = _lastmod(u.get("date"))
+                if when is not None:
+                    self.lastmod[n] = when
+                if budget > 0 and n not in self.seen:
+                    budget -= 1
+                    self.stats.sitemap_urls += 1
+                    self.enqueue(n, 1, site)
+
+    def _unchanged_by_sitemap(self, url: str, entry: dict | None) -> bool | None:
+        """True: the sitemap says the page has not changed since it was fetched; False: it
+        has; None: no word on it. Overview pages and feeds change without their lastmod
+        (a new item in a list), so for them the sitemap has no say."""
+        when = self.lastmod.get(url)
+        if when is None or not entry or not entry.get("fetched") or entry.get("v") != EXTRACTOR_VERSION \
+                or entry.get("status", 200) != 200 or entry.get("kind") in ("hub", "feed"):
+            return None
+        return when <= entry["fetched"]
 
     async def _fetch(self, site: Site, url: str, validators: dict | None = None,
                      feed: bool = False) -> Fetched:
@@ -388,12 +457,23 @@ class Crawler:
         host = site.host
         if site.fetched >= site.max_pages or host in self.redirects:  # an alias: one redirect says enough
             return
+        if site.local and not site.sitemaps_read and not self.news_only:
+            # first the website's sitemaps (every crawl): which pages there are, and which changed
+            site.sitemaps_read = True
+            await self._robots(site, url)
+            await self._read_sitemaps(site, site.sitemaps)
+            if host in self.redirects:
+                return
         entry = self.state.pages.get(url)
-        if entry and not self.force and not self.state.due(entry, today=self.today):
+        if entry and not self.force and not self.state.due(entry, today=self.today) \
+                and self._unchanged_by_sitemap(url, entry) is not False:  # changed: fetch it now
             self.stats.not_due += 1  # its documents stay as they are
             return
         if not await self._robots(site, url):
             self.stats.robots_blocked += 1
+            return
+        if not self.force and self._unchanged_by_sitemap(url, entry):
+            self.stats.sitemap_unchanged += 1  # due, but the sitemap says it is the same: not asked
             return
         site.fetched += 1
         current = entry is not None and entry.get("v") == EXTRACTOR_VERSION

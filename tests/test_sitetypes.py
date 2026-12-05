@@ -65,7 +65,7 @@ def test_types_steer_the_crawl_and_show_with_results(node):
         s = node.sites.add(SiteIn(url="club.example", types=["vereniging"], max_pages=2))
         assert s["types"] == ["vereniging"] and s["profile"]["every_h"] == 7 * 24
         await node.sites.tasks[s["id"]]
-        assert [p for p in node.asked if p != "/robots.txt"] == ["/", "/agenda"]
+        assert [p for p in node.asked if p not in ("/robots.txt", "/sitemap.xml")] == ["/", "/agenda"]
         # its results carry the type
         res = await node.tree_search(InternalQuery(terms=["activiteiten"], k=5))
         assert res["hits"] and res["hits"][0]["site_types"] == ["vereniging"]
