@@ -223,7 +223,8 @@
   .state.unknown { color:var(--mute) }
   .ct { display:grid; grid-template-columns:max-content 1fr; gap:6px 18px; margin:0 0 8px; font-size:14px }
   .ct dt { color:var(--mute) } .ct dd { margin:0 } .ct a, #ct-crawler a { color:var(--accent) }
-  #ct-crawler h3 { font-size:15px; margin:22px 0 4px } #ct-crawler p { font-size:14px; margin:6px 0; color:var(--ink) }
+  #ct-crawler h3, #ct-log h3 { font-size:15px; margin:22px 0 4px } #ct-crawler p, #ct-log p { font-size:14px; margin:6px 0; color:var(--ink) }
+  #st-missed h3 { margin:22px 0 4px } #st-missed .strow a { color:var(--ink) }
   .codebox { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:8px 10px; margin:6px 0 10px;
              font:13px/1.5 ui-monospace,monospace; white-space:pre-wrap; word-break:break-all }
   #rg { display:grid; gap:6px; max-width:560px; margin-bottom:10px } #rg h3 { font-size:15px; margin:0 } #rg .acts { margin-top:4px }
@@ -274,6 +275,11 @@
       <p class="lead">Alle regio’s onder deze node, nu live gecontroleerd. Elke zoekopdracht hier vraagt de nodes die online zijn.</p>
       <div class="st-sum" id="st-sum"></div>
       <div id="st-tree"></div>
+      <div id="st-missed" class="admin" hidden>
+        <h3>Gemist</h3>
+        <div class="hint">Zoekopdrachten op deze node van de afgelopen 30 dagen die niets of weinig vonden, met wat er binnen een minuut daarna werd gezocht. Alleen per dag geteld: geen IP-adressen, niets over wie zocht. Ontbreekt er een website, of een naam onder Plaatsen? Werd een spelfout niet verbeterd, zet hem dan in <code>tests/spelling_cases.txt</code>.</div>
+        <div id="st-missed-list"></div>
+      </div>
       <div id="st-req" hidden>
         <h3>Aanmeldingen</h3>
         <div class="hint">Nodes die deze node als bovenliggende node hebben gekozen. Na <b>Toevoegen</b> worden ze bij elke zoekopdracht gevraagd.</div>
@@ -299,6 +305,8 @@
       <p class="lead">Deze node van geofed, een gefedereerde lokale zoekmachine, wordt beheerd door:</p>
       <dl class="ct" id="ct-who"></dl>
       <div id="ct-crawler"></div>
+      <div id="ct-log"><h3>Zoekopdrachten</h3>
+        <p>Zoekopdrachten die niets of weinig vinden, telt deze node per dag, samen met de zoekopdracht die er binnen een minuut op volgde. Zo ziet de beheerder wat er ontbreekt. Over wie er zocht wordt niets bewaard: geen IP-adres, geen account. Na 30 dagen worden de tellingen verwijderd.</p></div>
     </section>
 
     <section id="v-settings" class="sites" hidden>
@@ -688,6 +696,8 @@ document.addEventListener("keydown", e => {
 
 // ---------------------------------------------------------------- regions
 let peers = {}, selfId = null, selfName = "", hitsFramed = false;
+let crawlOnly = false;  // a crawl node: its status page only has the missed searches, for its operator
+const statusNav = () => $("nav-status").hidden = crawlOnly && document.body.classList.contains("locked");
 const regionName = p => p?.name || featuresOf(p?.region).map(f => f.properties?.name).find(Boolean) || p?.id || "";
 // The outlines, by version: the peer list says each one's version (region_v), and an outline is
 // fetched only when that changes. Until it is here a region is drawn as its bounding box.
@@ -729,7 +739,7 @@ function showSelf(p) {
   const n = isCrawlNode(p.id) ? 0 : leavesUnder(p.id).length;
   here.title = n ? `Een zoekopdracht hier vraagt de nodes in ${selfName} om resultaten.`
                  : `Je zoekt in ${selfName}: alleen resultaten van deze node.`;
-  $("nav-status").hidden = !n && isCrawlNode(p.id);
+  crawlOnly = !n && isCrawlNode(p.id); statusNav();
   here.style.setProperty("--rc", color(selfId));
   here.hidden = false;
   const online = leavesUnder(p.id).filter(id => peers[id]?.alive).length;
@@ -778,6 +788,10 @@ async function loadPeers() {
 // ---------------------------------------------------------------- search
 const PAGE = 10;
 let k = PAGE;
+// a search that found little: sent along with the next one within a minute, so the node's
+// missed log knows what people searched instead (the node itself does not link searches)
+const FEW = 3, FOLLOW_MS = 60_000;
+let lastMiss = null;
 
 // A snippet around the first query word, with the query words in bold.
 function snippet(body, terms, len = 260) {
@@ -879,12 +893,14 @@ async function search(ev, frame = !!ev) {
   // freshness boost) when searching. All: relevance, with fresh news and near events boosted.
   if (type === "event") { params.set("upcoming", "true"); params.set("sort", "soonest"); }
   if (type === "news" && !q) params.set("sort", "newest");
+  if (q && lastMiss && lastMiss.q !== q && Date.now() - lastMiss.t < FOLLOW_MS) params.set("prev", lastMiss.q);
   let res, r;
   try { res = await fetch("/search?" + params); r = await res.json(); }
   catch { $("meta").textContent = "De zoeknode is niet bereikbaar."; $("meta").className = "meta err"; return; }
   if (!res.ok) { $("meta").textContent = errText(r); $("meta").className = "meta err"; $("hits").innerHTML = ""; return; }
 
   $("meta").className = "meta";
+  if (q && q !== lastMiss?.q) lastMiss = r.hits.length < FEW ? { q, t: Date.now() } : null;
   const one = r.hits.length === 1;
   const noun = type === "event" ? (one ? "komend evenement" : "komende evenementen")
              : type === "news" ? (one ? "artikel" : "artikelen") : (one ? "resultaat" : "resultaten");
@@ -1177,6 +1193,7 @@ async function loadStatus() {
     renderStatus(statusTree);
     if (statusTree.role === "aggregator") renderRequests((await (await fetch("/children")).json()).requests || []);
     else $("st-req").hidden = true;
+    loadMissed();
   } catch { $("st-tree").innerHTML = `<div class="f err">node niet bereikbaar</div>`; }
   statusTimer = setTimeout(loadStatus, 5000);
 }
@@ -1223,6 +1240,22 @@ function renderStatus(t) {
     `<div class="f">Nog geen regio’s onder ${esc(t.name)}.</div>`;
   $("st-tree").querySelectorAll("[data-edit]").forEach(b => b.onclick = () => editChild(b.dataset.edit));
   $("st-tree").querySelectorAll("[data-del]").forEach(b => b.onclick = () => removeChild(b.dataset.del));
+}
+
+async function loadMissed() {
+  if (document.body.classList.contains("locked")) { $("st-missed").hidden = true; return; }
+  const res = await fetch("/admin/missed");
+  if (!res.ok) { $("st-missed").hidden = true; return; }
+  const m = await res.json();
+  $("st-missed").hidden = false;
+  const times = n => n === 1 ? "1 keer" : `${n} keer`;
+  $("st-missed-list").innerHTML = m.queries.map(q => {
+    const facts = [q.zero === q.searches ? `${times(q.zero)} niets gevonden`
+                   : `${times(q.searches)} gezocht, ${q.zero ? times(q.zero) + " niets gevonden" : "steeds minder dan " + m.few + " resultaten"}`,
+                   q.next.length ? "daarna: " + q.next.map(x => `<a href="${esc(searchUrl(x.query, ""))}">${esc(x.query)}</a>${x.times > 1 ? ` (${x.times}×)` : ""}`).join(", ") : null];
+    return `<div class="strow"><div class="sbody"><div class="t"><a href="${esc(searchUrl(q.query, ""))}">${esc(q.query)}</a></div>
+      <div class="f">${facts.filter(Boolean).join(" · ")}</div></div></div>`;
+  }).join("") || `<div class="f">De afgelopen ${m.days} dagen vond elke zoekopdracht hier genoeg.</div>`;
 }
 
 function renderRequests(reqs) {
@@ -1993,6 +2026,7 @@ let admin = { required: false, logged_in: true, domain: null, child_suffix: null
 function applyAdmin() {
   const locked = admin.required && !admin.logged_in;
   document.body.classList.toggle("locked", locked);
+  statusNav();
   $("nav-login").hidden = !admin.required;
   $("nav-login").textContent = admin.logged_in ? "Uitloggen" : "Inloggen";
   $("set-form").querySelectorAll("input").forEach(i => i.disabled = locked);

@@ -14,6 +14,8 @@ where that goes), with real columns instead of JSON blobs, so it can be asked th
                anywhere?" is an indexed lookup
   feeds, hosts, robots   per website: its feeds, the hosts it met, robots.txt files
   geocache     addresses looked up (PDOK, Nominatim), with when: answers expire
+  missed, missed_next   searches that found nothing or little, per day, and what was searched
+               next (missed.py)
   meta         small settings (config_imported, area_version)
 
 The search index stays in its own file (index.sqlite): it can always be built again from
@@ -65,6 +67,10 @@ CREATE TABLE IF NOT EXISTS hosts (scope TEXT NOT NULL, host TEXT NOT NULL, value
 CREATE TABLE IF NOT EXISTS robots (scope TEXT NOT NULL, origin TEXT NOT NULL, text TEXT, fetched REAL,
     etag TEXT, lm TEXT, value TEXT, PRIMARY KEY (scope, origin)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS geocache (key TEXT PRIMARY KEY, value TEXT, fetched REAL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS missed (day TEXT NOT NULL, query TEXT NOT NULL, n INTEGER NOT NULL,
+    zero INTEGER NOT NULL, PRIMARY KEY (day, query)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS missed_next (day TEXT NOT NULL, query TEXT NOT NULL, next TEXT NOT NULL,
+    n INTEGER NOT NULL, PRIMARY KEY (day, query, next)) WITHOUT ROWID;
 """
 
 _open: dict[str, "NodeDB"] = {}

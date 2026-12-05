@@ -39,6 +39,7 @@ from .domain import Domain
 from .federation import AGGREGATOR, CRAWL, ROLES, Peer, Registry, role_of
 from .geocode import GEOCODERS, PDOK, ReverseGeocoder
 from .geo import BBox, Region
+from .missed import FEW, MissedLog
 from .nodedb import NodeDB
 from .index import (BACKENDS, LINKS, PART, SPLIT_MIN_DF, STEM, LocalIndex, Stats, open_index, rescore, spelling_score,
                     split_candidates, split_compound, stem, tokenize)
@@ -338,6 +339,7 @@ class Node:
         self.places = PlaceList(self, os.path.join(cfg.data_dir, "places.json") if cfg.data_dir else None)
         self.sites = SiteManager(self, cfg.sites_file)
         self.sites.sync()  # the config's seeds into the list (once), and an entry for unclaimed documents
+        self.missed = MissedLog(self.sites.db)  # the searches here that found nothing or little (missed.py)
 
     @property
     def id(self) -> str:
@@ -761,10 +763,24 @@ class Node:
 
     async def search(self, q: str, bbox: BBox | None, circle, near, half_life_km: float,
                      k: int, timeout: float, kind: str | None = None, sort: str = "relevance",
-                     upcoming: bool = False, past_events: bool = False, if_none_match: str | None = None) -> dict:
+                     upcoming: bool = False, past_events: bool = False, if_none_match: str | None = None,
+                     prev: str | None = None) -> dict:
         """The search, answered from the result cache while no crawl node it reaches has changed.
         "etag" in the answer: its cache key (None: not cacheable); with if_none_match equal to
-        it, {"not_modified": True, "etag": …} instead, without searching."""
+        it, {"not_modified": True, "etag": …} instead, without searching. A search for words,
+        not limited to an area, goes into the missed log (prev: the missed search before it)."""
+        out = await self._cached_search(q, bbox, circle, near, half_life_km, k, timeout, kind, sort,
+                                        upcoming, past_events, if_none_match)
+        if q.strip() and not bbox and not circle and k >= FEW and not out.get("partial"):
+            hits = out.get("hits")
+            if hits is None:  # not modified: the answer the browser has is the cached one
+                hits = (self._results.get(out["etag"]) or (0, {}))[1].get("hits")
+            if hits is not None:
+                self.missed.record(q, len(hits), prev)
+        return out
+
+    async def _cached_search(self, q, bbox, circle, near, half_life_km, k, timeout, kind, sort,
+                             upcoming, past_events, if_none_match) -> dict:
         self._loop = asyncio.get_running_loop()
         t0 = time.perf_counter()
         terms = tokenize(q)
@@ -994,6 +1010,12 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     def reset_region():
         """Back to the original region (GEOFED_REGION), outline and name."""
         return node.area.reset()
+
+    @app.get("/admin/missed", dependencies=ADMIN)
+    def missed(days: int = Query(30, ge=1, le=30), limit: int = Query(100, ge=1, le=500)):
+        """The searches here that found nothing or little in the last days, and what people
+        searched next (counted per day, nothing about who searched; see missed.py)."""
+        return node.missed.top(days, limit)
 
     @app.get("/contact", response_class=HTMLResponse)
     def contact_page():
@@ -1264,6 +1286,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         sort: Literal["relevance", "newest", "soonest"] = "relevance",
         upcoming: bool = Query(False, description="events: only those that have not ended"),
         past_events: bool = Query(False, description="also return events that ended before today"),
+        prev: str | None = Query(None, max_length=200, description="the search just before this one, if it "
+                                 "found nothing or little (the missed log: what people searched next)"),
         request: Request = None, response: Response = None,
     ):
         try:
@@ -1280,7 +1304,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             raise HTTPException(400, "give q, kind, bbox or lat/lon/radius_km")
         res = await node.search(q, b, circle, near_pt, half_life_km, k, timeout or cfg.timeout,
                                 kind, sort, upcoming, past_events,
-                                if_none_match=request.headers.get("if-none-match") if request else None)
+                                if_none_match=request.headers.get("if-none-match") if request else None, prev=prev)
         # the ETag stands for the index versions of the crawl nodes asked: the same until one changes
         headers = {"ETag": f'"{res["etag"]}"', "Cache-Control": "no-cache"} if res.get("etag") else {}
         if res.get("not_modified"):
