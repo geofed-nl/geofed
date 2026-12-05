@@ -29,6 +29,7 @@ names of the sites in the crawl list, are preferred corrections for a misspelt q
 """
 from __future__ import annotations
 
+import math
 import json
 import re
 import time
@@ -124,7 +125,8 @@ class PlaceList:
                            "fetched": None}
         if self.path and self.path.exists():
             self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
-        self._known: tuple[float, frozenset[str]] = (0.0, frozenset())
+        # -inf: worked out on the first call (monotonic() counts from boot: 0 may be a moment ago)
+        self._known: tuple[float, frozenset[str]] = (-math.inf, frozenset())
 
     # ---- what is known
     def default_name(self) -> str:
@@ -179,7 +181,7 @@ class PlaceList:
         if not any(n["strength"] == "strong" for n in out):
             raise PlacesError("geef minstens één sterke naam, bijvoorbeeld de naam van de gemeente of plaats")
         self.data["names"] = out
-        self._known = (0.0, frozenset())
+        self._known = (-math.inf, frozenset())
         if postcodes is not None:
             pcs = sorted({p.strip()[:4] for p in postcodes if p.strip()[:4].isdigit()})
             self.data["postcodes"] = pcs
@@ -245,7 +247,7 @@ class PlaceList:
         streets = await self._streets(code)
         self.data.update(code=code, gemeente=gemeente, names=list(names.values()), postcodes=postcodes,
                          streets=self.data.get("streets") or [] if streets is None else streets, fetched=time.time())
-        self._known = (0.0, frozenset())
+        self._known = (-math.inf, frozenset())
         self._save()
         return self.public()
 

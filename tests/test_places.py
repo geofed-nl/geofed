@@ -1,5 +1,6 @@
 """Place names, and general websites that only give their articles about the region."""
 import asyncio
+import math
 from pathlib import Path
 
 import httpx
@@ -200,6 +201,6 @@ def test_street_names_come_from_the_locatieserver_page_by_page():
 
 def test_street_and_site_names_are_known_words(node):
     node.places.data["streets"] = ["Taalstraat", "Van Miertstraat"]
-    node.places._known = (0.0, frozenset())
+    node.places._known = (-math.inf, frozenset())
     words = node.places.known_words()
     assert {"taalstraat", "miertstraat"} <= words and "van" not in words
