@@ -12,6 +12,10 @@ which name, so the domain is the anchor of trust:
 * gossip is only taken from nodes whose address lies under the domain and whose first
   name label is their id (or the root, at the domain itself).
 
+The names also give the tree, so gossip stays near each node: a node knows (and is told
+about) itself, the nodes below it, its parent and its parent's other children. The root
+knows everyone. A gemeente does not carry the whole country in every gossip message.
+
 Without GEOFED_DOMAIN (a test setup on one machine) addresses come from gossip and
 from the child list, as before.
 """
@@ -65,6 +69,21 @@ class Domain:
         p = urlsplit(url or "")
         return (p.scheme == self.scheme and (p.hostname or "").lower() == f"{child_id}.{self.host}"
                 and p.port == self.port)
+
+    def in_scope(self, url: str, viewer: str | None = None) -> bool:
+        """Is the node at url one the node at viewer (default: this node) keeps track of: the
+        viewer itself, a node below it, its parent or a sibling? The root sees the whole tree;
+        without a domain every node sees every other, as before."""
+        if not self.enabled:
+            return True
+        me = (urlsplit(viewer).hostname or "").lower() if viewer else self.host
+        host = (urlsplit(url or "").hostname or "").lower()
+        if me == self.base:
+            return True  # the root
+        parent = me.split(".", 1)[1] if "." in me else ""
+        return (host == me or host.endswith("." + me)          # itself and its subtree
+                or host == parent                              # its parent
+                or (host.split(".", 1)[1] if "." in host else "") == parent)  # a sibling
 
     def accepts(self, entry: dict) -> bool:
         """Gossip about a node is believed only if its address fits the domain."""

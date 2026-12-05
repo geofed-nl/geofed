@@ -105,6 +105,8 @@ class Registry:
         self.peers: dict[str, Peer] = {me.id: me}
         self.fail_after = fail_after
         self.accept = lambda entry: True  # which gossip to believe (see domain.py)
+        # which nodes the node at viewer (None: this one) keeps track of (see domain.py)
+        self.scope = lambda url, viewer=None: True
         self.hidden = False  # a node that is not set up yet keeps itself out of gossip
 
     # ---- membership ---------------------------------------------------
@@ -117,7 +119,7 @@ class Registry:
         with the outline itself (older nodes, tests)."""
         now = time.monotonic()
         for e in entries:
-            if e["id"] == self.me.id or not self.accept(e):
+            if e["id"] == self.me.id or not self.accept(e) or not self.scope(e.get("url") or ""):
                 continue
             p = self.peers.get(e["id"])
             if p is None:
@@ -151,9 +153,11 @@ class Registry:
     def alive(self) -> list[Peer]:
         return [p for p in self.peers.values() if self.is_alive(p)]
 
-    def snapshot(self) -> list[dict]:
-        """What this node gossips: a digest of every peer it knows."""
-        return [p.to_digest() for p in self.peers.values() if not (self.hidden and p is self.me)]
+    def snapshot(self, to: str | None = None) -> list[dict]:
+        """What this node gossips: a digest of every peer it knows, or of those the node at
+        `to` keeps track of (so the root does not send the whole country to every province)."""
+        return [p.to_digest() for p in self.peers.values()
+                if not (self.hidden and p is self.me) and (to is None or self.scope(p.url, to))]
 
     def outdated(self) -> list[Peer]:
         """Peers whose current outline is not here yet, and may be fetched now."""

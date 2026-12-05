@@ -232,6 +232,7 @@ class Node:
         self.registry = Registry(Peer(cfg.node_id, cfg.url, cfg.region, role=cfg.role), cfg.fail_after)
         self._outlines: asyncio.Task | None = None  # fetching the outlines gossip says changed
         self.registry.accept = self.domain.accepts  # gossip only from names under the domain
+        self.registry.scope = self.domain.in_scope  # and only about itself, its subtree, parent and siblings
         self.area = AreaStore(self, cfg.region_override_file)  # may replace cfg.region
         self.children = ChildManager(self, cfg.children_file if cfg.role == "aggregator" else None,
                                      cfg.children if cfg.role == "aggregator" else [])
@@ -293,7 +294,8 @@ class Node:
     async def _gossip_with(self, url: str) -> None:
         try:
             r = await self.http.post(f"{url}/federation/gossip",
-                                     json={"peers": self.registry.snapshot(), "sender": self.cfg.url}, timeout=1.0)
+                                     json={"peers": self.registry.snapshot(to=url), "sender": self.cfg.url},
+                                     timeout=1.0)
             self.registry.merge(r.json()["peers"], source=url)
         except Exception:
             pass  # unreachable peers simply stop advancing their heartbeat
@@ -755,7 +757,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.post("/federation/gossip")
     def gossip(g: Gossip):
         node.registry.merge(g.peers, source=g.sender)
-        return {"peers": node.registry.snapshot()}
+        return {"peers": node.registry.snapshot(to=g.sender or None)}
 
     # -- the gemeente's place names (places.py): which articles of general websites count
     def leaf_only():
