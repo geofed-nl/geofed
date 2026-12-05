@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import hashlib
+import heapq
 import json
 import logging
 import os
@@ -102,6 +103,105 @@ class Fetched:
     last_modified: str | None = None
 
 
+class Frontier:
+    """The URLs still to fetch, per website, and the websites in the order they may next be
+    fetched (Mercator-style). A worker takes a website that is due and one URL of it, and gives
+    the website back when done: it is then due again after its delay. So a website is never
+    fetched by two workers at once, and no worker waits for one website while another is due.
+
+    Keyed by the Site object: a host and its aliases (vught.nl, www.vught.nl) share one."""
+
+    def __init__(self) -> None:
+        self.urls: dict[int, list] = {}         # per site: heap of (priority, n, url, depth)
+        self.sites: dict[int, Site] = {}
+        self.ready: list = []                   # heap of (due, n, site key): sites with URLs, not in use
+        self.busy: set[int] = set()
+        self.unfinished = 0                     # URLs put in and not yet done
+        self.idle = asyncio.Event()
+        self.idle.set()
+        self._wake = asyncio.Event()
+        self._n = 0
+
+    def _schedule(self, k: int) -> None:
+        site = self.sites[k]
+        self._n += 1
+        heapq.heappush(self.ready, (site.last_fetch + site.delay, self._n, k))
+
+    def put(self, priority: int, url: str, depth: int, site: Site) -> None:
+        k = id(site)
+        self.sites[k] = site
+        h = self.urls.setdefault(k, [])
+        if not h and k not in self.busy:
+            self._schedule(k)
+        self._n += 1
+        heapq.heappush(h, (priority, self._n, url, depth))
+        self.unfinished += 1
+        self.idle.clear()
+        self._wake.set()
+
+    async def get(self) -> tuple[str, int, Site]:
+        """The best URL of the website that is due first; waits until one is."""
+        while True:
+            self._wake.clear()
+            wait = None
+            if self.ready:
+                due, _, k = self.ready[0]
+                wait = due - time.monotonic()
+                if wait <= 0:
+                    heapq.heappop(self.ready)
+                    self.busy.add(k)
+                    _, _, url, depth = heapq.heappop(self.urls[k])
+                    return url, depth, self.sites[k]
+            try:
+                await asyncio.wait_for(self._wake.wait(), wait)
+            except TimeoutError:
+                pass
+
+    def done(self, site: Site) -> None:
+        """The URL taken with get() is processed: the website is due again after its delay."""
+        k = id(site)
+        self.busy.discard(k)
+        if self.urls.get(k):
+            self._schedule(k)
+        self.unfinished -= 1
+        if not self.unfinished:
+            self.idle.set()
+        self._wake.set()
+
+    def qsize(self) -> int:
+        return sum(len(h) for h in self.urls.values())
+
+
+def _decimal_crawl_delay(robots: str, ua: str) -> float | None:
+    """Crawl-delay with a fraction ("Crawl-delay: 0.5"), which urllib.robotparser ignores: from
+    the group for this crawler, else from the group for every crawler ("*")."""
+    token = ua.split("/")[0].lower()
+    found: dict[str, float] = {}
+    agents: list[str] = []
+    in_rules = False
+    for line in robots.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if ":" not in line:
+            continue
+        key, value = (x.strip() for x in line.split(":", 1))
+        key = key.lower()
+        if key == "user-agent":
+            if in_rules:  # a new group starts
+                agents, in_rules = [], False
+            agents.append(value.lower())
+        else:
+            in_rules = True
+            if key == "crawl-delay":
+                try:
+                    delay = float(value)
+                except ValueError:
+                    continue
+                for a in agents:
+                    found.setdefault(a, delay)
+    mine = next((d for a, d in found.items() if a != "*" and a in token), None)
+    return mine if mine is not None else found.get("*")
+
+
 def _norm_name(s: str) -> str:
     return " ".join(re.findall(r"\w+", s.lower()))
 
@@ -132,7 +232,7 @@ class Crawler:
         self.client.headers["User-Agent"] = self.ua  # also on a client handed in
         self.sites: dict[str, Site] = {}
         self.seen: set[str] = set()
-        self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
+        self.frontier = Frontier()
         self.batch: list[dict] = []
         self.stats = CrawlStats()
         self._n = 0
@@ -190,7 +290,7 @@ class Crawler:
         focus = self.c.get("focus")
         if priority is None and focus is not None and focus.search(url):
             prio -= 1
-        self.queue.put_nowait((prio, self._n, url, depth, site.host))
+        self.frontier.put(prio, url, depth, site)
 
     # ---- politeness ---------------------------------------------------
     async def _robots(self, site: Site, url: str) -> bool:
@@ -213,13 +313,16 @@ class Crawler:
                 rp.allow_all = True
             site.robots = rp
             cd = rp.crawl_delay(self.ua)
+            if cd is None and not rp.disallow_all and not rp.allow_all:
+                cd = _decimal_crawl_delay(r.text, self.ua)  # robotparser takes whole seconds only
             if cd:
                 site.delay = max(site.delay, float(cd))
         return site.robots.can_fetch(self.ua, url)
 
     async def _fetch(self, site: Site, url: str, validators: dict | None = None,
                      feed: bool = False) -> Fetched:
-        """One request at a time per host, spaced by the site's delay. Sends the
+        """One request at a time per host, spaced by the site's delay (the frontier hands a
+        website out only when due; this also covers a feed read while processing). Sends the
         validators from the last visit, so an unchanged page answers 304."""
         headers = {}
         if validators:
@@ -281,8 +384,8 @@ class Crawler:
                 self.enqueue(it.url, 1, site, priority=-1)
 
     # ---- processing ---------------------------------------------------
-    async def _process(self, url: str, depth: int, host: str) -> None:
-        site = self.sites[host]
+    async def _process(self, url: str, depth: int, site: Site) -> None:
+        host = site.host
         if site.fetched >= site.max_pages or host in self.redirects:  # an alias: one redirect says enough
             return
         entry = self.state.pages.get(url)
@@ -568,25 +671,25 @@ class Crawler:
 
         async def worker():
             while True:
-                _, _, url, depth, host = await self.queue.get()
+                url, depth, site = await self.frontier.get()
                 try:
-                    await self._process(url, depth, host)
+                    await self._process(url, depth, site)
                 except Exception:
                     self.stats.errors += 1
                     log.exception("processing %s", url)
                 finally:
-                    self.queue.task_done()
+                    self.frontier.done(site)
 
         async def progress():
             while True:
                 await asyncio.sleep(progress_every)
-                log.info("%s queued=%d", self.stats, self.queue.qsize())
+                log.info("%s queued=%d", self.stats, self.frontier.qsize())
                 self.state.save()
 
         tasks = [asyncio.create_task(worker()) for _ in range(self.c["concurrency"])]
         tasks.append(asyncio.create_task(progress()))
         try:
-            await self.queue.join()
+            await self.frontier.idle.wait()
         finally:
             for t in tasks:
                 t.cancel()
