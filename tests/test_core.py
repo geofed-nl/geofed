@@ -102,6 +102,7 @@ def test_query_expansion_typos_and_compounds():
     from geofed.node import expand_query
     idx = open_index()
     idx.put({"id": "advent", "title": "2e adventszondag viering", "body": "kerk Helvoirt"}, "vught")
+    idx.put({"id": "advent3", "title": "3e adventszondag", "body": "viering"}, "vught")
     idx.put({"id": "zondag", "title": "Zondag markt", "body": "markt op zondag"}, "vught")
     idx.put({"id": "other", "title": "Voetbal", "body": "uitslagen"}, "vught")
 
@@ -115,16 +116,46 @@ def test_query_expansion_typos_and_compounds():
 
     # typo / spelling variant: the word itself occurs nowhere
     ids, expanded = run("adventzondag")
-    assert ids == ["advent"] and expanded == {"adventzondag": ["adventszondag"]}
+    assert set(ids) == {"advent", "advent3"} and expanded == {"adventzondag": ["adventszondag"]}
     # part of a compound word: exact match first, compound after it
     ids, expanded = run("zondag")
-    assert ids == ["zondag", "advent"] and expanded == {"zondag": ["adventszondag"]}
+    assert ids[0] == "zondag" and set(ids[1:]) == {"advent", "advent3"} and expanded == {"zondag": ["adventszondag"]}
     ids, _ = run("advent")
-    assert ids == ["advent"]
+    assert set(ids) == {"advent", "advent3"}
     # an existing word is never "corrected" to a different one
     idx.put({"id": "markten", "title": "Markten", "body": "markten"}, "vught")
     _, expanded = run("markt")
     assert expanded == {}  # "markten" is 1 edit away, but "markt" exists, and it is no compound (+2 letters)
+
+
+def test_a_typo_that_is_on_a_page_too_is_corrected_and_a_word_seen_once_is_never_offered():
+    from geofed.node import FUZZY_RATIO, corrects, expand_query
+    idx = open_index()
+    for i in range(12):  # the common spelling
+        idx.put({"id": f"m{i}", "title": "Kerstmarkt", "body": f"kerstmarkt nummer {i}"}, "vught")
+    idx.put({"id": "typo", "title": "Kerstmrakt", "body": "de kerstmrakt op het plein"}, "vught")  # once
+    idx.put({"id": "stray", "title": "Kermsis", "body": "kermsis"}, "vught")                        # once
+    idx.put({"id": "kermis", "title": "Kermis", "body": "kermis in Vught"}, "vught")                # once too
+
+    def run(q):
+        terms = tokenize(q)
+        variants = idx.variants(terms, None)
+        stats = idx.stats(terms + [v for vs in variants.values() for v in vs], None)
+        groups, expanded, spelling = expand_query(terms, variants, stats)
+        return {h["id"] for h in idx.search(terms, stats, groups=groups, k=50)}, spelling
+
+    # the typo is on one page: still corrected, the common spelling is 12 times more common
+    ids, spelling = run("kerstmrakt")
+    assert spelling == {"kerstmrakt": ["kerstmarkt"]} and ids == {"typo"} | {f"m{i}" for i in range(12)}
+    # the common spelling is not "corrected" to the typo
+    assert run("kerstmarkt") == ({f"m{i}" for i in range(12)}, {})
+    # words seen once are never offered: "kermis" and "kermsis" stay what they are, found as typed
+    assert run("kermis") == ({"kermis"}, {})
+    assert run("kermsis") == ({"stray"}, {})
+    assert run("kermiss")[1] == {}
+    # the rule itself
+    assert corrects(0, 2) and not corrects(0, 1) and not corrects(3, 3 * FUZZY_RATIO - 1)
+    assert corrects(3, 3 * FUZZY_RATIO) and corrects(0, 1, min_df=1) and corrects(3, 3, min_df=1, ratio=1)
 
 
 def test_hierarchy_leaves_and_cycles():

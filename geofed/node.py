@@ -201,17 +201,32 @@ class Config:
 # ---------------------------------------------------------------- query expansion
 FUZZY_WEIGHT, COMPOUND_WEIGHT = 0.8, 0.5
 OVERSAMPLE = 3  # every level passes on its best 3·k: hits whose rank changes with the larger statistics
+# A spelling variant counts for a word when the word occurs nowhere, or FUZZY_RATIO times less
+# often than the variant: then it is most likely a typo, even one that made it onto a page.
+# A variant must itself be in at least FUZZY_MIN_DF documents: a word seen once is often a
+# typo too, and is never offered as a correction (it can still be searched for by itself).
+# Only the top knows the whole tree's counts: below it (LENIENT) a variant already counts when
+# it is in a document and at least as common as the word, and the top drops what does not
+# hold up. The word itself, rarer, still scores above such a variant, so its hits stay in.
+FUZZY_RATIO, FUZZY_MIN_DF = 10, 2
+LENIENT = {"min_df": 1, "ratio": 1}
+
+
+def corrects(df_word: int, df_variant: int, min_df: int = FUZZY_MIN_DF, ratio: float = FUZZY_RATIO) -> bool:
+    """Whether a spelling variant counts for a word, given their document frequencies."""
+    return df_variant >= min_df and (df_word == 0 or df_variant >= ratio * df_word)
 
 
 def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: Stats,
-                 max_fuzzy: int = 3, max_compound: int = 5):
+                 max_fuzzy: int = 3, max_compound: int = 5, rule: dict | None = None):
     """Turn each query term into a weighted group of alternatives.
 
-    * Spelling variants are used only for a word that occurs nowhere in the federation:
-      a typo or a different spelling (adventzondag → adventszondag).
+    * Spelling variants for a word that occurs nowhere, or far less often than the variant
+      (see corrects): a typo or a different spelling (adventzondag → adventszondag).
     * Compound words that start or end with the term are always added, at lower weight:
       "zondag" also finds "adventszondag", "kamp" also "kampvught".
-    Exact matches keep weight 1, so they still rank first.
+    Exact matches keep weight 1, so they still rank first. rule: corrects()'s thresholds (a
+    crawl node passes LENIENT: only the whole tree knows how often a word occurs).
     Returns (groups, {term: [all variants used]}, {term: [spelling variants used]}).
     """
     df = lambda w: stats.df.get(w, 0)
@@ -219,7 +234,7 @@ def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: S
     for t in terms:
         vs = variants.get(t, {})
         by_df = lambda kind: sorted((w for w, k in vs.items() if k == kind), key=lambda w: (-df(w), w))
-        fuzzy = by_df("fuzzy")[:max_fuzzy] if df(t) == 0 else []
+        fuzzy = [w for w in by_df("fuzzy") if corrects(df(t), df(w), **(rule or {}))][:max_fuzzy]
         compound = by_df("compound")[:max_compound]
         g = [(t, 1.0)] + [(w, FUZZY_WEIGHT) for w in fuzzy] + [(w, COMPOUND_WEIGHT) for w in compound]
         groups.append(g)
@@ -628,7 +643,8 @@ class Node:
         if not two_phase:
             variants = self.index.variants(q.terms, mine) if q.terms else {}
             stats = self.index.stats(list(q.terms) + [v for vs in variants.values() for v in vs], mine)
-            groups, expanded, fuzzy = expand_query(q.terms, variants, stats)
+            # leniently: a variant in one document here may be in more elsewhere (the top decides)
+            groups, expanded, fuzzy = expand_query(q.terms, variants, stats, rule=LENIENT)
         hits = self.index.search(
             q.terms, stats, owners=mine,
             bbox=BBox(*q.bbox) if q.bbox else None,
@@ -672,7 +688,8 @@ class Node:
             for key, into in (("expanded", expanded), ("fuzzy", fuzzy)):
                 for t, ws in (part.get(key) or {}).items():
                     into[t] = list(dict.fromkeys(into.get(t, []) + ws))
-        hits = rescored([h for part in parts for h in part["hits"]], q.terms, stats, fuzzy)
+        # leniently too: only the top has the whole tree's statistics
+        hits = rescored([h for part in parts for h in part["hits"]], q.terms, stats, fuzzy, rule=LENIENT)
         return {"hits": merge_hits(hits, q.sort, q.k * OVERSAMPLE), "nodes": nodes,
                 "stats": stats.to_dict(), "expanded": expanded, "fuzzy": fuzzy}
 
@@ -736,12 +753,14 @@ class Node:
 
 
 def rescored(hits: list[dict], terms: list[str], stats: Stats, fuzzy: dict[str, list[str]],
-             allow: dict[str, list[str]] | None = None) -> list[dict]:
-    """The hits scored again with these statistics. A spelling variant only counts for a word
-    that occurs nowhere in them: a crawl node without the word looked for its variants, but
-    where the word itself exists elsewhere, that is what the query meant. allow (at the top):
-    per word only the variants the whole tree settled on, as one expansion for all would."""
-    skip = [set(fuzzy.get(t, [])) if stats.df.get(t, 0) else set() for t in terms]
+             allow: dict[str, list[str]] | None = None, rule: dict | None = None) -> list[dict]:
+    """The hits scored again with these statistics. A spelling variant only counts where it
+    corrects the word in them (see corrects): a crawl node without the word looked for its
+    variants, but where the word itself is common elsewhere, that is what the query meant.
+    allow (at the top): per word only the variants the whole tree settled on, as one
+    expansion for all would."""
+    df = lambda w: stats.df.get(w, 0)
+    skip = [{v for v in fuzzy.get(t, []) if not corrects(df(t), df(v), **(rule or {}))} for t in terms]
     only = [{t, *allow.get(t, [])} for t in terms] if allow is not None else None
     out = []
     for h in hits:
@@ -757,11 +776,11 @@ def rescored(hits: list[dict], terms: list[str], stats: Stats, fuzzy: dict[str, 
 def summarize_expansion(terms: list[str], expanded: dict[str, list[str]], fuzzy: dict[str, list[str]],
                         stats: Stats, max_fuzzy: int = 3, max_compound: int = 5):
     """What the search says it also looked for, from what the crawl nodes used: spelling variants
-    only for a word that occurs nowhere, the most common first (as expand_query does)."""
+    where they correct the word (see corrects), the most common first (as expand_query does)."""
     df = lambda w: stats.df.get(w, 0)
     out, spelling = {}, {}
     for t in dict.fromkeys(terms):
-        fz = sorted((w for w in fuzzy.get(t, []) if df(w)), key=lambda w: (-df(w), w))[:max_fuzzy] if not df(t) else []
+        fz = sorted((w for w in fuzzy.get(t, []) if corrects(df(t), df(w))), key=lambda w: (-df(w), w))[:max_fuzzy]
         comp = sorted((w for w in expanded.get(t, []) if w not in set(fuzzy.get(t, []))), key=lambda w: (-df(w), w))[:max_compound]
         if fz or comp:
             out[t] = fz + comp
