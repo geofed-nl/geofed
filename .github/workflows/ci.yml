@@ -34,4 +34,4 @@ jobs:
             type=semver,pattern={{version}}
             type=sha
       - uses: docker/build-push-action@v6
-        with: { context: ., push: true, tags: "${{ steps.meta.outputs.tags }}" }
+        with: { context: ., push: true, tags: "${{ steps.meta.outputs.tags }}", build-args: "GEOFED_COMMIT=${{ github.sha }}" }

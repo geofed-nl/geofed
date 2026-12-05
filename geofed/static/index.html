@@ -129,6 +129,8 @@
   .setup { margin:0; padding:10px 28px; background:#2a2414; border-bottom:1px solid #5a4a1c; color:#f2d48a }
   .setup a { color:#ffe2a0; text-decoration:underline }
   .fed-state { margin:6px 0 } .fed-state b { color:var(--ink) }
+  #sys { margin-top:22px } #sys h4 { font-size:13px; color:var(--mute); font-weight:600; margin:14px 0 4px; text-transform:uppercase; letter-spacing:.04em }
+  #sys .ct { font-size:13.5px; grid-template-columns:130px minmax(0, 1fr) } #sys code { font-size:12.5px }
   .req { display:flex; gap:10px; align-items:center; padding:8px 0; border-top:1px solid var(--line) } .req .sbody { flex:1 } body:not(.locked) .lock-note { display:none }
   #login-modal { border:1px solid var(--line); border-radius:10px; background:var(--bg); color:inherit; padding:22px; width:min(380px, 92vw) }
   #login-modal::backdrop { background:rgba(0,0,0,.55) } #login-modal h3 { margin:0 0 6px } #login-modal input { width:100%; margin:12px 0 8px; display:block }
@@ -383,6 +385,11 @@
           <div class="hint">De bovenliggende node moet een aggregatie-node zijn. Zijn beheerder ziet de aanmelding op zijn statuspagina en voegt deze node toe.</div>
         </form>
         <div class="meta" id="fed-msg"></div>
+      </div>
+      <div id="sys" class="admin" hidden>
+        <h3>Systeem</h3>
+        <div class="hint">Alleen voor de beheerder: versies, opslag en hoe de node het doet sinds hij gestart is.</div>
+        <div id="sys-body"></div>
       </div>
     </section>
 
@@ -1731,9 +1738,55 @@ function showSettings(s) {
   loadPlaces(s.crawls);
   $("set-contact-link").href = "/contact";
 }
+// ---------------------------------------------------------------- system: versions, storage, metrics (operator only)
+const bytes = n => n == null ? "–" : n < 1e3 ? `${n} B` : n < 1e6 ? `${(n / 1e3).toFixed(0)} kB` : n < 1e9 ? `${(n / 1e6).toFixed(1).replace(".", ",")} MB` : `${(n / 1e9).toFixed(2).replace(".", ",")} GB`;
+const dur = s => s < 120 ? `${s} s` : s < 7200 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.round(s / 3600)} uur` : `${Math.round(s / 86400)} dagen`;
+const num = n => n == null ? "–" : Number(n).toLocaleString("nl-NL");
+const ms = v => v == null ? "–" : `${num(v)} ms`;
+let systemTimer = null;
+async function loadSystem() {
+  clearTimeout(systemTimer);
+  if (view !== "settings" || document.body.classList.contains("locked")) { $("sys").hidden = true; return; }
+  let x;
+  try { const res = await fetch("/admin/system"); if (!res.ok) { $("sys").hidden = true; return; } x = await res.json(); }
+  catch { return; }
+  $("sys").hidden = false;
+  const dl = rows => `<dl class="ct">${rows.filter(r => r[1] != null && r[1] !== "").map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+  const sw = x.software, st = x.storage, pr = x.process, se = x.search, fe = x.federation, cr = x.crawl;
+  const fromCache = se.searches ? ` (${Math.round(100 * (se.cached + se.not_modified) / se.searches)}% uit de cache)` : "";
+  $("sys-body").innerHTML =
+    `<h4>Software</h4>` + dl([
+      ["geofed", esc(sw.geofed) + (sw.commit ? ` · <code>${esc(sw.commit)}</code>` : "")],
+      ["Python", esc(sw.python)], ["SQLite", esc(sw.sqlite)], ["Platform", esc(sw.platform)],
+      ["Bibliotheken", Object.entries(sw.libraries).map(([k, v]) => `${esc(k)} ${esc(v || "?")}`).join(", ")]]) +
+    `<h4>Opslag</h4>` + dl([
+      ["Index", st.index === "sqlite" ? "SQLite (index.sqlite)" : st.index === "memory" ? "in het geheugen (docs.jsonl op schijf)" : "geen: deze node bewaart zelf niets"],
+      ["Documenten", x.node.role === "aggregator" ? null : num(st.documents)],
+      ["Map", st.data_dir ? `<code>${esc(st.data_dir)}</code> · ${bytes(st.bytes)}` : "geen: alles in het geheugen"],
+      ["Bestanden", st.files.length ? st.files.map(f => `${esc(f.name)} ${bytes(f.bytes)}`).join(", ") : null]]) +
+    `<h4>Proces</h4>` + dl([
+      ["Draait", dur(pr.uptime_s)], ["Geheugen", pr.memory_mb == null ? null : `${num(pr.memory_mb)} MB`],
+      ["Processortijd", `${num(pr.cpu_s)} s`], ["Threads", num(pr.threads)]]) +
+    `<h4>Zoeken sinds de start</h4>` + dl([
+      ["Zoekopdrachten", num(se.searches) + fromCache],
+      ["Antwoordtijd", se.measured ? `mediaan ${ms(se.median_ms)}, p95 ${ms(se.p95_ms)} (laatste ${num(se.measured)} zonder cache)` : "nog niet gemeten"],
+      ["Onvolledig", se.partial ? `${num(se.partial)} keer gaf een node geen antwoord` : null],
+      ["Cache", `${num(se.cache.entries)} van ${num(se.cache.size)} antwoorden, elk hooguit ${dur(se.cache.ttl_s)}`]]) +
+    `<h4>Federatie</h4>` + dl([
+      ["Rol", x.node.role === "aggregator" ? "aggregatie-node" : "node met een eigen index"],
+      ["Nodes bekend", `${num(fe.peers)}, waarvan ${num(fe.alive)} online`],
+      ["Onderliggend", fe.children.length ? fe.children.map(c => `${esc(c.id)}${c.p95_ms != null ? ` (p95 ${ms(c.p95_ms)})` : ""}`).join(", ") : null],
+      ["Gossip, time-out", `elke ${num(fe.gossip_interval_s)} s, ${num(fe.timeout_s)} s`]]) +
+    (cr ? `<h4>Crawlen</h4>` + dl([
+      ["Websites", num(cr.sites)], ["Pagina’s bekend", num(cr.pages)],
+      ["Nu bezig", cr.running.length ? cr.running.map(esc).join(", ") : "niets"],
+      ["User-Agent", `<code>${esc(cr.user_agent)}</code>`]]) : "");
+  systemTimer = setTimeout(loadSystem, 10_000);
+}
+
 async function loadSettings() {
   $("set-title").textContent = `Instellingen${selfName ? " · " + selfName : ""}`;
-  loadRegion(); loadParent();
+  loadRegion(); loadParent(); loadSystem();
   try {
     const s = await (await fetch("/settings")).json();
     SET_FIELDS.forEach(k => $("set-" + k).value = s[k] || "");
@@ -2027,6 +2080,7 @@ function applyAdmin() {
   const locked = admin.required && !admin.logged_in;
   document.body.classList.toggle("locked", locked);
   statusNav();
+  if (view === "settings") loadSystem();
   $("nav-login").hidden = !admin.required;
   $("nav-login").textContent = admin.logged_in ? "Uitloggen" : "Inloggen";
   $("set-form").querySelectorAll("input").forEach(i => i.disabled = locked);
