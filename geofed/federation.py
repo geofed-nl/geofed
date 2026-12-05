@@ -45,6 +45,17 @@ class Peer:
     label: str = ""  # the region's name as gossip says, until the outline is here
     source: str = ""  # a node that told us about this peer: a second place to fetch the outline
     retry_at: float = 0.0  # fetching the outline failed: not again before this (monotonic)
+    # a gemeente's index version: (when it started, in ms; writes since). It only goes up, also
+    # over a restart; (0, 0) = not known. Result caches use it (see Node.search)
+    index_v: tuple[int, int] = (0, 0)
+
+    def newer_index(self, v) -> bool:
+        """Take an index version from gossip or a push, if it is newer than the one known."""
+        v = tuple(v or (0, 0))
+        if len(v) == 2 and v > self.index_v:
+            self.index_v = (int(v[0]), int(v[1]))
+            return True
+        return False
 
     def __post_init__(self) -> None:
         self.role = self.role or ("aggregator" if self.children else "gemeente")
@@ -78,7 +89,8 @@ class Peer:
         return {"id": self.id, "url": self.url, "heartbeat": self.heartbeat, "doc_count": self.doc_count,
                 "extent": self.extent.to_list() if self.extent else None,
                 "children": self.children, "role": self.role, "parent": self.parent,
-                "name": self.name, "region_v": self.region_v, "bbox": self.region.bbox.to_list()}
+                "name": self.name, "region_v": self.region_v, "bbox": self.region.bbox.to_list(),
+                "index_v": list(self.index_v)}
 
     def to_dict(self) -> dict:
         return {**self.to_digest(), "region": self.region.geojson}
@@ -146,6 +158,7 @@ class Registry:
             p.children = list(e.get("children") or [])
             p.role = e.get("role") or ("aggregator" if p.children else "gemeente")
             p.parent = e.get("parent") or ""
+            p.newer_index(e.get("index_v"))
 
     def is_alive(self, p: Peer) -> bool:
         return p.id == self.me.id or time.monotonic() - p.updated_at < self.fail_after

@@ -483,6 +483,8 @@ class LocalIndex:
         self.vocab = _Vocabulary()                # for query expansion
         self.extents: dict[str, _Extent] = defaultdict(_Extent)  # per owner, for gossip
         self.prune = True  # top-k pruning (pruned_rank); off: score every candidate
+        self.version = 0  # goes up with every write (see _changed)
+        self.on_change = None  # called with the new version after a write, in the writer's thread
         self._impact: OrderedDict[str, _Impact] = OrderedDict()  # common words' postings by key
         self._impact_lock = threading.Lock()  # searches side by side build them
         self._dated: dict[str, _Dated] = {}  # per kind its documents by date (news, events)
@@ -550,6 +552,8 @@ class LocalIndex:
                 self._put(doc, owner)
                 self._append({"op": "put", "owner": owner, "doc": doc})
             self.vocab.settle()
+            if docs:
+                self._changed()
 
     def delete(self, doc_id: str) -> bool:
         with self._lock.write():
@@ -557,7 +561,15 @@ class LocalIndex:
             self.vocab.settle()
             if ok:
                 self._append({"op": "del", "id": doc_id})
+                self._changed()
             return ok
+
+    def _changed(self) -> None:
+        """A write went through (holding the write lock): the version goes up, and whoever
+        listens (the node: its result cache, its parents) hears it."""
+        self.version += 1
+        if self.on_change:
+            self.on_change(self.version)
 
     def _put(self, doc: dict, owner: str) -> None:
         self._delete(doc["id"])
