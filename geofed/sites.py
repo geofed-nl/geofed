@@ -682,9 +682,21 @@ class SiteManager:
                     await self._delete_ids(sorted(legacy - state.doc_ids()))
                 if main:
                     # another entry in the list is this website (bezoekvught.nl → visitvught.nl): it
-                    # keeps what this one found, so removing this entry removes nothing from the index
+                    # keeps what its own crawl also finds, so removing this entry removes nothing from
+                    # the index; the rest is out of date (an older extractor, a page since gone) and goes
+                    produced = CrawlState(data=main.get("crawl_state") or {}).doc_ids()
+                    stale = []
                     for doc_id in list(s.get("doc_ids", [])):
-                        self._attach(main, doc_id)
+                        if doc_id in produced:
+                            self._attach(main, doc_id)
+                        else:
+                            stale.append(doc_id)
+                    if stale:
+                        await self._delete_ids(stale)
+                        s["doc_ids"] = [d for d in s.get("doc_ids", []) if d not in set(stale)]
+                        for doc_id in stale:
+                            if self.doc_site.get(doc_id) == s["id"]:
+                                self.doc_site.pop(doc_id)
                     s["state"] = "alias"
                 elif not local:
                     s["state"] = "done"  # no new articles about the gemeente is a normal outcome
