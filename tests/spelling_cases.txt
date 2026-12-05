@@ -1,0 +1,61 @@
+# Spelling cases: misspelling -> intended, one per line. "woord -> woord": a correct word
+# that must not be corrected (a wrong correction there costs precision).
+# test_spelling_cases.py searches each misspelling on a crawl node whose pages hold the
+# intended words, and reports precision and recall of the suggestions.
+#
+# Add the pairs the missed log shows (Status → Gemist: a search that found nothing and the
+# search made next). The first ones below are made up, as typical Dutch typos.
+
+# letters swapped, left out, doubled
+kerstmakrt -> kerstmarkt
+kermiss -> kermis
+evenemeten -> evenementen
+afvalkalnder -> afvalkalender
+openingstijde -> openingstijden
+rommelmart -> rommelmarkt
+begraafplaas -> begraafplaats
+schouburg -> schouwburg
+brandwer -> brandweer
+bibliotheeck -> bibliotheek
+zwemless -> zwemles
+huissarts -> huisarts
+vergunig -> vergunning
+musem -> museum
+sinterklas -> sinterklaas
+gemeentehius -> gemeentehuis
+wandleing -> wandeling
+speeltuinn -> speeltuin
+
+# sounds the same: d/t, ij/ei, c/k/s, ou/au, ie/i
+zwembat -> zwembad
+paspord -> paspoort
+reibewijs -> rijbewijs
+karnaval -> carnaval
+consert -> concert
+apoteek -> apotheek
+teater -> theater
+millieustraat -> milieustraat
+polietie -> politie
+voedbal -> voetbal
+hokey -> hockey
+fietspat -> fietspad
+
+# place names in the region
+vugt -> vught
+helvoort -> helvoirt
+cromvoort -> cromvoirt
+boxtl -> boxtel
+
+# correct words, some close to a more common one
+markt -> markt
+kerk -> kerk
+bank -> bank
+band -> band
+wijk -> wijk
+park -> park
+school -> school
+molen -> molen
+haven -> haven
+plein -> plein
+kermis -> kermis
+koor -> koor
