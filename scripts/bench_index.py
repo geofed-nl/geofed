@@ -1,6 +1,6 @@
 """Benchmark the index backends: python scripts/bench_index.py [n ...] [--backend memory|sqlite]
 
-Synthetic documents spread over a gemeente (Zipf-like words, a few compounds, 80% with a
+Synthetic documents spread over a crawl node's region (Zipf-like words, a few compounds, 80% with a
 position, a third events or news). Reports build time, startup time (opening the stored
 index again), memory (resident set) and the time per query for the usual kinds of search.
 """

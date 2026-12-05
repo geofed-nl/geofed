@@ -626,7 +626,7 @@ class LocalIndex:
 
     # ---- introspection -----------------------------------------------
     def _covers(self, owners: set[str] | None) -> bool:
-        """Do these owners hold every document here? (On a gemeente: always.)"""
+        """Do these owners hold every document here? (On a crawl node: always.)"""
         return owners is None or all(o in owners for o in self.n_docs)
 
     def _df(self, t: str, owners: set[str] | None, every: bool) -> int:
@@ -1014,7 +1014,7 @@ BACKENDS = ("memory", "sqlite")
 
 def open_index(data_dir: str | None = None, backend: str | None = None):
     """The index for a node: "memory" (LocalIndex, the default) or "sqlite" (SqliteIndex, for
-    large gemeenten). backend None: GEOFED_INDEX, else memory. Either takes over the other's
+    large crawl nodes). backend None: GEOFED_INDEX, else memory. Either takes over the other's
     stored documents the first time it opens a data directory."""
     backend = backend or os.environ.get("GEOFED_INDEX") or "memory"
     if backend == "memory":

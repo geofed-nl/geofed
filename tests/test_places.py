@@ -1,4 +1,4 @@
-"""Place names, and general websites that only give their articles about the gemeente."""
+"""Place names, and general websites that only give their articles about the region."""
 import asyncio
 from pathlib import Path
 
@@ -24,7 +24,7 @@ def test_cbs_wording_becomes_place_names():
     assert clean_names("Centrum") == [] and clean_names("Villapark") == []
 
 
-def test_when_a_page_is_about_the_gemeente():
+def test_when_a_page_is_about_the_region():
     m = Matcher(NAMES, ["5261", "5268"])
     assert m.about("Brand in woning Helvoirt", "De brandweer rukte uit.")[0]
     assert m.about("Nieuwe bakker", "In het centrum van Vught opent een bakker.")[0]            # in the opening
@@ -33,7 +33,7 @@ def test_when_a_page_is_about_the_gemeente():
     passing = "Bakkerij verhuist. " + "x " * 400 + "Een collega uit Vught. Ook in Vught. En Vught."
     assert not m.about("Worstenbroodjes naar Den Bosch", passing)[0]                             # three passing mentions
     assert m.about("Worstenbroodjes", passing + " Vught.")[0]                                    # four: it is about Vught
-    assert m.about("Feest", "Aan de Kerkstraat.", ["5268AB"])[0]                                 # a postcode of the gemeente
+    assert m.about("Feest", "Aan de Kerkstraat.", ["5268AB"])[0]                                 # a postcode of the region
     assert not m.about("Laar viert feest", "")[0]                                                # weak alone: Laar is elsewhere too
     assert m.about("Laar viert feest", "x " * 400 + "Het buurtschap bij Helvoirt.")[0]           # weak + strong
     assert not m.about("Centrum", "")[0]
@@ -104,7 +104,7 @@ def node(tmp_path, monkeypatch):
     return n
 
 
-def test_a_general_website_gives_only_its_articles_about_the_gemeente(node):
+def test_a_general_website_gives_only_its_articles_about_the_region(node):
     node.places.update(NAMES, ["5261"])
 
     async def go():
@@ -117,7 +117,7 @@ def test_a_general_website_gives_only_its_articles_about_the_gemeente(node):
     docs = {node.index.docs[i].data["url"]: node.index.docs[i] for i in s["doc_ids"]}
     assert set(docs) == {"https://nieuws.example/artikel/1-brand-helvoirt", "https://nieuws.example/artikel/4-vught-noemt",
                          "https://nieuws.example/artikel/5-cromvoirt", "https://nieuws.example/artikel/6-markt"}
-    assert all(d.data.get("location") is None for d in docs.values())   # gemeente level: about the whole area
+    assert all(d.data.get("location") is None for d in docs.values())   # region level: about the whole area
     fetched = {u for u in node.asked}
     assert "https://nieuws.example/artikel/2-kabinet" not in fetched      # not a candidate: never fetched
     assert "https://nieuws.example/artikel/3-vughterstraat" not in fetched

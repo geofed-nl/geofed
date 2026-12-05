@@ -96,7 +96,7 @@ def test_pruning_finds_what_scoring_everything_finds(ix, q):
 
 
 def test_pruning_with_the_federations_statistics(ix):
-    """A gemeente scores with statistics from elsewhere: larger documents on average, other df."""
+    """A crawl node scores with statistics from elsewhere: larger documents on average, other df."""
     stats = ix.stats(["kermis", "markt"], None)
     stats.n_docs, stats.total_len = stats.n_docs * 40, stats.total_len * 400  # avgdl ×10
     stats.df["kermis"] = 3

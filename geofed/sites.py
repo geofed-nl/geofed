@@ -1,4 +1,4 @@
-"""The crawl list of a gemeente node: one list of websites, crawled by the node itself.
+"""The crawl list of a crawl node: one list of websites, crawled by the node itself.
 
 Every entry is the same kind of thing, however it got there: added on the Sites page,
 imported once from the crawl config's seeds (GEOFED_CRAWL_CONFIG and its .seeds.json,
@@ -8,11 +8,11 @@ is not read again, and every entry can be edited, crawled and removed in the sam
 
 An entry is either
 * local (default, "Lokale website"): the whole website is crawled and every page
-  belongs to this gemeente, placed at the site's pin or address, else the whole gemeente;
+  belongs to this node's region, placed at the site's pin or address, else the whole region;
 * general (local false, "Algemene website", e.g. nos.nl): the website is not crawled.
-  Only articles found for the gemeente's place names in its news sitemap, its feeds and
+  Only articles found for the region's place names in its news sitemap, its feeds and
   an optional section page (the entry's scope) are fetched (crawler/lookup.py), and kept
-  if they are about the gemeente (places.py), at gemeente level.
+  if they are about the region (places.py), at region level.
 
 No crawl ever leaves its website. Links from local websites to other websites are
 collected as suggestions, which the operator can add to the list or dismiss.
@@ -63,7 +63,7 @@ DEFAULT_CRAWL = {
 }
 
 
-# links to these are everywhere and never a website of the gemeente: not suggested
+# links to these are everywhere and never a website of the region: not suggested
 NOT_SUGGESTED = ("facebook.com", "instagram.com", "twitter.com", "x.com", "linkedin.com", "youtube.com",
                  "youtu.be", "tiktok.com", "pinterest.com", "whatsapp.com", "google.com", "goo.gl", "apple.com",
                  "microsoft.com", "wikipedia.org", "wikimedia.org", "openstreetmap.org", "list-manage.com",
@@ -78,7 +78,7 @@ class SiteIn(BaseModel):
     lon: float | None = Field(None, ge=-180, le=180)
     max_pages: int | None = Field(None, ge=1, le=5000)
     scope: str | None = None   # only crawl paths under this prefix, e.g. /nieuws
-    local: bool = True         # False: a general website (nos.nl): only articles about this gemeente
+    local: bool = True         # False: a general website (nos.nl): only articles about this region
     types: list[str] = []      # overheid, bedrijf, vereniging, nieuws, evenementen, persoonlijk (sitetypes.py)
     crawl: bool = True         # start crawling right away
 
@@ -137,12 +137,12 @@ def venue_gazetteer(region, node_id: str | None = None) -> Gazetteer | None:
 
 
 def name_gazetteer(node) -> Gazetteer:
-    """Without a crawl config for this gemeente: its own name as the only place name,
-    so a page about the gemeente can still be told from one that is not."""
+    """Without a crawl config for this node: its region's own name (without "Gemeente ") as the
+    only place name, so a page about the region can still be told from one that is not."""
     name = node.registry.me.name
     for prefix in ("Gemeente ", "gemeente "):
         name = name.removeprefix(prefix)
-    # recognised by name only: a page that names the gemeente is about it, but that gives no position
+    # recognised by name only: a page that names the region is about it, but that gives no position
     return Gazetteer({"places": {name: None}}, node.cfg.region)
 
 
@@ -382,7 +382,7 @@ class SiteManager:
     def _new_site(self, url: str, name: str = "", local: bool = True,
                   lat: float | None = None, lon: float | None = None, scope: str | None = None,
                   max_pages: int | None = None, state: str = "new", types: list[str] | None = None) -> dict:
-        # no position unless one is known: then the site is about the whole gemeente
+        # no position unless one is known: then the site is about the whole region
         pinned = lat is not None and lon is not None
         s = {"id": uuid.uuid4().hex[:10], "url": url, "host": host_of(url), "name": name,
              "local": local, "lat": round(lat, 6) if pinned else None, "lon": round(lon, 6) if pinned else None,
@@ -424,7 +424,7 @@ class SiteManager:
         document in the index that no entry claims an entry for its website."""
         if not self.node.is_leaf:
             return
-        # the config's seeds, if the config is for this gemeente (its "name" is this node's id);
+        # the config's seeds, if the config is for this node (its "name" is this node's id);
         # like the crawler, a seed is regional unless it says "local"
         if not self.config_imported and _crawl_config().get("name") == self.node.id:
             for seed in config_seeds():
@@ -452,7 +452,7 @@ class SiteManager:
     def _locate(self, s: dict, docs: list | None = None) -> None:
         """An entry without a pin gets a position only if its own pages clearly say where the
         website is: the same coordinates or postcode on its home page, or on several pages.
-        Otherwise it has none: the website is about the whole gemeente. docs: its documents,
+        Otherwise it has none: the website is about the whole region. docs: its documents,
         already looked up (in a worker thread, by a crawl)."""
         if s.get("address") and s.get("lat") is not None:  # its own postal address, found and looked up
             s["located"] = True
@@ -474,7 +474,7 @@ class SiteManager:
 
     def _to_area(self) -> None:
         """Once, for data from before: pages that were put at a position only for lack of one
-        (the gemeente's centre, or an unpinned site's spot) become about the whole gemeente."""
+        (the region's centre, or an unpinned site's spot) become about the whole region."""
         centre = tuple(round(c, 6) for c in self.node.cfg.region.centroid())
         unpinned = {s["id"] for s in self.sites.values() if not s.get("pinned")}
         changed = 0
@@ -492,21 +492,21 @@ class SiteManager:
             if not s.get("pinned"):
                 s["located"] = False
         if changed:
-            log.info("%d documents without a clear position are now about the whole gemeente", changed)
+            log.info("%d documents without a clear position are now about the whole region", changed)
         self.area_version = AREA_VERSION
 
     # ---- editing ------------------------------------------------------
     def _owns(self, lat: float, lon: float) -> bool:
-        # inside our own polygon, and not inside a smaller overlapping gemeente (that one would own it)
+        # inside our own polygon, and not inside a smaller overlapping crawl node's region (that one would own it)
         owner = self.node.registry.owner_for_point(lat, lon)
         return self.node.cfg.region.contains(lat, lon) and owner is not None and owner.id == self.node.id
 
-    def _gemeente_only(self) -> None:
+    def _crawl_node_only(self) -> None:
         if not self.node.is_leaf:
-            raise SiteError(f"{self.node.id!r} is an aggregator: crawls run on the gemeente's own node")
+            raise SiteError(f"{self.node.id!r} is an aggregator: crawls run on the crawl node for that region")
 
     def add(self, body: SiteIn) -> dict:
-        self._gemeente_only()
+        self._crawl_node_only()
         raw = body.url.strip()
         url = normalize_url(raw if "://" in raw else "https://" + raw)
         if not url:
@@ -540,7 +540,7 @@ class SiteManager:
 
     def edit(self, site_id: str, body: SiteEdit) -> dict:
         """Change an entry's settings; they apply from its next crawl."""
-        self._gemeente_only()
+        self._crawl_node_only()
         s = self.get(site_id)
         given = body.model_fields_set
         if "name" in given:
@@ -559,7 +559,7 @@ class SiteManager:
             if body.lat is not None:
                 s.update(lat=round(body.lat, 6), lon=round(body.lon, 6), pinned=True, located=True)
                 s.pop("address", None)  # a pin set by hand replaces an address found by crawling
-            else:  # no pin: the website's own address if its pages give one, else the whole gemeente
+            else:  # no pin: the website's own address if its pages give one, else the whole region
                 s.update(pinned=False)
                 self._locate(s)
         if (s.get("local", True), s.get("pinned"), s.get("lat"), s.get("lon")) != before:
@@ -747,7 +747,7 @@ class SiteManager:
     def start(self, site_id: str, force: bool = True) -> dict:
         """force: check every known page now. Still incremental: unchanged pages answer
         304 or hash the same and are not re-indexed; gone pages are removed."""
-        self._gemeente_only()
+        self._crawl_node_only()
         self._ready()
         s = self.get(site_id)
         if site_id in self.tasks and not self.tasks[site_id].done():
@@ -763,7 +763,7 @@ class SiteManager:
 
     def start_all(self) -> dict:
         """Crawl every entry of the list (a few at a time); entries already running are left alone."""
-        self._gemeente_only()
+        self._crawl_node_only()
         self._ready()
         started = [sid for sid in list(self.sites)
                    if not (sid in self.tasks and not self.tasks[sid].done()) and not self.alias_of(self.sites[sid])
@@ -787,7 +787,7 @@ class SiteManager:
                                                   | {e["host"] for e in self.excluded if not e.get("scope")})}}
             if getattr(self.node, "settings", None):
                 cfg["crawl"]["user_agent"] = self.node.settings.user_agent()  # as the node's owner set it
-            # local: pages default to the site's location; regional: only pages about the gemeente
+            # local: pages default to the site's location; regional: only pages about the region
             # (a site with no known position has none: the crawler may find its address on the home page)
             # its types decide how deep, how many pages, which links first and how often pages are revisited
             prof = self._profile(s)
@@ -802,7 +802,7 @@ class SiteManager:
                                   scope=s["scope"], max_pages=s["max_pages"] or prof["max_pages"])]
                 placer = PinnedPlacer((s["lat"], s["lon"]) if s.get("pinned") else None, self._owns)
             else:
-                # a general website: only the articles found for this gemeente's names, no links followed
+                # a general website: only the articles found for this region's names, no links followed
                 matcher = self.node.places.matcher()
                 ua = cfg["crawl"].get("user_agent") or self.crawl_cfg["user_agent"]
                 probe = client or httpx.AsyncClient(timeout=self.crawl_cfg["timeout_s"], headers={"User-Agent": ua})
@@ -880,7 +880,7 @@ class SiteManager:
                                 self.doc_site.pop(doc_id)
                     s["state"] = "alias"
                 elif not local:
-                    s["state"] = "done"  # no new articles about the gemeente is a normal outcome
+                    s["state"] = "done"  # no new articles about the region is a normal outcome
                 elif stats.sites == 0:  # not a single request: the website itself is on the skip list
                     s["state"] = "error"
                     s["error"] = ("Niet gecrawld: deze website valt onder een uitgesloten of overgeslagen "

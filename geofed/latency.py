@@ -4,9 +4,9 @@ An aggregator remembers the answer times of each child's recent searches. When a
 not answered after its usual time (its p95, at least HEDGE_FLOOR), the aggregator asks it
 once more: that helps when a request was lost or stuck behind a slow one. When neither
 answer has come after twice that time (at least SLOW_FLOOR), it answers without the child
-and marks it `slow`. One slow gemeente out of hundreds then no longer sets the latency of
-every search. (Only for gemeenten: an aggregator answers in time by itself, since it
-stops waiting for its own slow gemeenten.)
+and marks it `slow`. One slow crawl node out of hundreds then no longer sets the latency of
+every search. (Only for crawl nodes: an aggregator answers in time by itself, since it
+stops waiting for its own slow crawl nodes.)
 
 A child that answered too late counts with the time it was given. So a child that is
 always slow (a large index) earns more time with each search, until its answers fit again;

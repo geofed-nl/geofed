@@ -54,12 +54,12 @@ async def gossip_round(*nodes):
 
 def test_a_new_node_waits_for_its_region(tmp_path, monkeypatch):
     router = Router()
-    node, c = start(monkeypatch, tmp_path, router, "vught", "vught.test", "gemeente")
+    node, c = start(monkeypatch, tmp_path, router, "vught", "vught.test", "crawl")
 
     async def go():
         async with c:
             s = (await c.get("/settings")).json()
-            assert s["node"] == {"id": "vught", "role": "gemeente", "ready": False, "url": "http://vught.test"}
+            assert s["node"] == {"id": "vught", "role": "crawl", "ready": False, "url": "http://vught.test"}
             assert (await c.get("/region")).json()["configured"] is False
             # nothing gets in, nothing gets crawled, and it stays out of gossip
             r = (await c.post("/documents", json={"title": "x", "body": "y"})).json()
@@ -87,7 +87,8 @@ def test_joining_an_aggregator(tmp_path, monkeypatch):
                     str(ROOT / "regions" / "noord-brabant.geojson"))
     nl, nlc = start(monkeypatch, tmp_path, router, "nederland", "nl.test", "aggregator",
                     str(ROOT / "regions" / "nederland.geojson"))
-    vu, vuc = start(monkeypatch, tmp_path, router, "vught", "vught.test", "gemeente", region)
+    vu, vuc = start(monkeypatch, tmp_path, router, "vught", "vught.test", "crawl", region)
+    # boxtel still says "gemeente", the crawl node's role before: read as "crawl"
     other, oc = start(monkeypatch, tmp_path, router, "boxtel", "boxtel.test", "gemeente", region)
 
     async def go():
@@ -106,7 +107,7 @@ def test_joining_an_aggregator(tmp_path, monkeypatch):
         await gossip_round(vu, nb, nl)
         assert (await vuc.get("/federation/parent")).json()["state"] == "requested"
         req = (await nbc.get("/children")).json()["requests"]
-        assert [x["id"] for x in req] == ["vught"] and req[0]["role"] == "gemeente"
+        assert [x["id"] for x in req] == ["vught"] and req[0]["role"] == "crawl"
         assert [x["id"] for x in (await nlc.get("/children")).json()["requests"]] == ["noord-brabant"]
 
         # without a domain the parent's operator decides
@@ -117,7 +118,7 @@ def test_joining_an_aggregator(tmp_path, monkeypatch):
         assert p["state"] == "member" and p["parent"]["id"] == "noord-brabant"
         assert (await nbc.get("/children")).json()["requests"] == []
 
-        # searching from the top reaches the new gemeente
+        # searching from the top reaches the new crawl node
         await vuc.post("/documents", json={"title": "Kerstmarkt Vught", "body": "kerstmarkt op het Marktveld",
                                           "location": {"lat": 51.655, "lon": 5.29}})
         hits = (await nlc.get("/search", params={"q": "kerstmarkt"})).json()["hits"]
@@ -137,7 +138,7 @@ def test_under_a_domain_the_name_is_the_permission(tmp_path, monkeypatch):
     d = "geofed.test"
     nb, nbc = start(monkeypatch, tmp_path, router, None, f"noord-brabant.{d}", "aggregator",
                     str(ROOT / "regions" / "noord-brabant.geojson"), domain=d)
-    vu, vuc = start(monkeypatch, tmp_path, router, None, f"vught.noord-brabant.{d}", "gemeente",
+    vu, vuc = start(monkeypatch, tmp_path, router, None, f"vught.noord-brabant.{d}", "crawl",
                     str(ROOT / "regions" / "vught.geojson"), domain=d)
 
     async def go():
@@ -157,7 +158,7 @@ def test_a_restarted_node_is_believed_again(tmp_path, monkeypatch):
     router = Router()
     nb, _ = start(monkeypatch, tmp_path, router, "noord-brabant", "nb.test", "aggregator",
                   str(ROOT / "regions" / "noord-brabant.geojson"))
-    vu, _ = start(monkeypatch, tmp_path, router, "vught", "vught.test", "gemeente",
+    vu, _ = start(monkeypatch, tmp_path, router, "vught", "vught.test", "crawl",
                   str(ROOT / "regions" / "vught.geojson"))
 
     async def go():
@@ -166,7 +167,7 @@ def test_a_restarted_node_is_believed_again(tmp_path, monkeypatch):
         await vu._gossip_with("http://nb.test")
         before = nb.registry.peers["vught"].heartbeat
         # restart: a new process with the same data dir
-        vu2, _ = start(monkeypatch, tmp_path, router, "vught", "vught.test", "gemeente",
+        vu2, _ = start(monkeypatch, tmp_path, router, "vught", "vught.test", "crawl",
                        str(ROOT / "regions" / "vught.geojson"))
         vu2.registry.tick()
         nb.registry.peers["vught"].updated_at -= 100      # long silent: down

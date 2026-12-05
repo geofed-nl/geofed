@@ -591,7 +591,7 @@ class SqliteIndex:
                 box = "(d.cell_lat BETWEEN ? AND ? AND d.cell_lon BETWEEN ? AND ?)"
                 where.append(f"({box} OR d.lat IS NULL)" if area_in else box)
                 args += [lat0, lat1, lon0, lon1]
-            if not self._covers(owners):  # on a gemeente the owners hold everything: no condition
+            if not self._covers(owners):  # on a crawl node the owners hold everything: no condition
                 own = sorted(owners)
                 where.append(f"d.owner IN ({_marks(len(own))})")
                 args += own

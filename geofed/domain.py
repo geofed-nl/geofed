@@ -2,19 +2,19 @@
 
     geofed.nl                        the root (Nederland)
     noord-brabant.geofed.nl          a region below it
-    vught.noord-brabant.geofed.nl    a gemeente below that
+    vught.noord-brabant.geofed.nl    a crawl node below that (the gemeente Vught)
 
 GEOFED_DOMAIN is the federation's domain. Whoever controls its DNS decides who runs
 which name, so the domain is the anchor of trust:
 
 * a parent calls each child at <child id>.<its own name>, never at an address that
-  gossip or anyone else supplies, so nobody can take over a gemeente by claiming its id;
+  gossip or anyone else supplies, so nobody can take over a crawl node by claiming its id;
 * gossip is only taken from nodes whose address lies under the domain and whose first
   name label is their id (or the root, at the domain itself).
 
 The names also give the tree, so gossip stays near each node: a node knows (and is told
 about) itself, the nodes below it, its parent and its parent's other children. The root
-knows everyone. A gemeente does not carry the whole country in every gossip message.
+knows everyone. A crawl node does not carry the whole country in every gossip message.
 
 Without GEOFED_DOMAIN (a test setup on one machine) addresses come from gossip and
 from the child list, as before.

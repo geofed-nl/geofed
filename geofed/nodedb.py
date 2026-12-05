@@ -3,7 +3,7 @@
 One SQLite file (node.sqlite in the data dir, next to sites.json when GEOFED_SITES_FILE says
 where that goes), with real columns instead of JSON blobs, so it can be asked things:
 
-  sites        the websites of this gemeente (their settings and crawl status as JSON in
+  sites        the websites of this crawl node (their settings and crawl status as JSON in
                value, the fields lists and lookups need as columns)
   site_docs    which documents each website produced (was a list per website in sites.json)
   excluded     removed websites, in order

@@ -92,7 +92,7 @@ def test_registry_failure_detection():
     reg.merge([Peer("s-hertogenbosch", "http://b", region("s-hertogenbosch"), heartbeat=1).to_dict(),
                Peer("noord-brabant", "http://nb", region("noord-brabant"), heartbeat=1,
                     children=["vught", "s-hertogenbosch"]).to_dict()])
-    assert [p.id for p in reg.leaves()] == ["s-hertogenbosch", "vught"]   # the province is no gemeente
+    assert [p.id for p in reg.leaves()] == ["s-hertogenbosch", "vught"]   # the province is no crawl node
     assert reg.peers["noord-brabant"].role == "aggregator"
     time.sleep(0.25)
     assert [p.id for p in reg.alive()] == ["vught"]
@@ -134,3 +134,15 @@ def test_hierarchy_leaves_and_cycles():
                Peer("vught", "http://v", region("vught"), heartbeat=1).to_dict()])
     assert reg.leaves_under(reg.me) == ["vught"]      # 's-Hertogenbosch not known yet; the cycle is ignored
     assert [p.id for p in reg.leaves()] == ["vught"]
+
+
+def test_the_crawl_node_role_and_its_old_name():
+    from geofed.federation import Peer, Registry, role_of
+    assert role_of("crawl") == role_of("gemeente") == role_of("") == role_of(None) == "crawl"
+    assert role_of("", has_children=True) == role_of("aggregator") == "aggregator"
+    # a peer on an older version still says "gemeente": it is a crawl node all the same
+    reg = Registry(Peer("nb", "http://nb", region("noord-brabant"), children=["vught"]))
+    old = Peer("vught", "http://vught", region("vught")).to_dict()
+    old["role"], old["heartbeat"] = "gemeente", 1
+    reg.merge([old])
+    assert reg.peers["vught"].role == "crawl" and reg.peers["vught"].is_leaf

@@ -174,7 +174,7 @@ def test_a_public_node_without_password_refuses_changes(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------- gossip stays near each node
-BIG = {  # id: (region, children, host): Nederland → two provinces → gemeenten
+BIG = {  # id: (region, children, host): Nederland → two provinces → crawl nodes
     "nederland": (str(ROOT / "regions" / "nederland.geojson"), "noord-brabant,limburg", D),
     "noord-brabant": (str(ROOT / "regions" / "noord-brabant.geojson"), "vught,boxtel,oss", f"noord-brabant.{D}"),
     "limburg": ("5.6,50.75,6.25,51.75", "venlo,roermond", f"limburg.{D}"),
@@ -235,7 +235,7 @@ def test_gossip_stays_with_the_parent_the_siblings_and_the_subtree(monkeypatch, 
     # what a province is sent by the root: only what it keeps track of, not the other subtree
     assert max(sent[f"noord-brabant.{D}"]) <= len(known["noord-brabant"])
 
-    # searches still reach every gemeente from the root, and a province finds its own
+    # searches still reach every crawl node from the root, and a province finds its own
     async def search(host, q):
         async with httpx.AsyncClient(transport=router, base_url=f"http://{host}") as c:
             return (await c.get("/search", params={"q": q})).json()
@@ -250,7 +250,7 @@ def test_gossip_stays_with_the_parent_the_siblings_and_the_subtree(monkeypatch, 
     assert {h["title"] for h in asyncio.run(search(D, "kermis"))["hits"]} == {"Kermis Venlo", "Kermis Vught"}
     assert {h["title"] for h in asyncio.run(search(f"noord-brabant.{D}", "kermis"))["hits"]} == {"Kermis Vught"}
 
-    # a gemeente that joins under a province shows up at the root
+    # a crawl node that joins under a province shows up at the root
     more = big_federation(monkeypatch, tmp_path, {"cuijk": ("5.85,51.68,5.95,51.75", "", f"cuijk.noord-brabant.{D}")})
     router.t.update({h: httpx.ASGITransport(app=a) for h, a in more.items()})
     cuijk = next(iter(more.values())).state.node

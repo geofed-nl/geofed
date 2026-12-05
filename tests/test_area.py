@@ -58,7 +58,7 @@ def test_rename_edit_upload_and_reset(tmp_path, monkeypatch):
             # documents follow the new outline
             res = (await c.post("/documents/bulk", json=[{"title": "binnen", "location": INSIDE},
                                                          {"title": "erbuiten", "location": OUTSIDE}])).json()
-            assert res["stored"] == {"vught": 1} and list(res["rejected"].values()) == ["outside every gemeente"]
+            assert res["stored"] == {"vught": 1} and list(res["rejected"].values()) == ["outside every crawl node"]
 
         # saved: a restart keeps outline and name
         again = Node(Config())

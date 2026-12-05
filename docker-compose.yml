@@ -1,6 +1,6 @@
-# The Dutch hierarchy on one machine. Gemeente nodes hold an index; aggregator nodes
+# The Dutch hierarchy on one machine. Crawl nodes hold an index; aggregator nodes
 # (GEOFED_CHILDREN) hold nothing and ask the regions below them on every search.
-# In production each gemeente runs wherever it likes and GEOFED_URL is its public URL.
+# In production each crawl node runs wherever it likes and GEOFED_URL is its public URL.
 x-node: &node
   build: .
   restart: unless-stopped

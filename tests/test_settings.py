@@ -114,7 +114,7 @@ def test_address_lookup_is_cached_and_sends_the_node_user_agent(tmp_path, monkey
     asyncio.run(go())
 
 
-def test_address_search_returns_spots_in_this_gemeente(tmp_path, monkeypatch):
+def test_address_search_returns_spots_in_this_region(tmp_path, monkeypatch):
     monkeypatch.setenv("GEOFED_GEOCODER", "nominatim")  # only Nominatim, as before PDOK
     app, c = make(tmp_path, monkeypatch)
     asked = []
