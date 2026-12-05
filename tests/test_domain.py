@@ -1,5 +1,6 @@
 """One domain for the federation (nested names) and the admin login."""
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -170,3 +171,106 @@ def test_a_public_node_without_password_refuses_changes(tmp_path, monkeypatch):
             assert r.status_code == 401 and "set-password" in r.json()["detail"]
 
     asyncio.run(go())
+
+
+# ---------------------------------------------------------------- gossip stays near each node
+BIG = {  # id: (region, children, host): Nederland → two provinces → gemeenten
+    "nederland": (str(ROOT / "regions" / "nederland.geojson"), "noord-brabant,limburg", D),
+    "noord-brabant": (str(ROOT / "regions" / "noord-brabant.geojson"), "vught,boxtel,oss", f"noord-brabant.{D}"),
+    "limburg": ("5.6,50.75,6.25,51.75", "venlo,roermond", f"limburg.{D}"),
+    "vught": (str(ROOT / "regions" / "vught.geojson"), "", f"vught.noord-brabant.{D}"),
+    "boxtel": ("5.27,51.56,5.37,51.62", "", f"boxtel.noord-brabant.{D}"),
+    "oss": ("5.4,51.7,5.6,51.82", "", f"oss.noord-brabant.{D}"),
+    "venlo": ("6.08,51.32,6.25,51.45", "", f"venlo.limburg.{D}"),
+    "roermond": ("5.9,51.15,6.05,51.25", "", f"roermond.limburg.{D}"),
+}
+
+
+def big_federation(monkeypatch, tmp_path, tree):
+    apps = {}
+    for nid, (region, children, host) in tree.items():
+        for k, v in {"GEOFED_NODE_ID": nid, "GEOFED_URL": f"http://{host}", "GEOFED_CHILDREN": children,
+                     "GEOFED_REGION": region, "GEOFED_DOMAIN": D, "GEOFED_DATA_DIR": str(tmp_path / nid),
+                     "GEOFED_ADMIN_PASSWORD": "beheer wachtwoord"}.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.delenv("GEOFED_CRAWL_CONFIG", raising=False)
+        apps[host] = create_app(Config())
+    return apps
+
+
+def test_gossip_stays_with_the_parent_the_siblings_and_the_subtree(monkeypatch, tmp_path):
+    apps = big_federation(monkeypatch, tmp_path, BIG)
+    router = Router(apps)
+    nodes = {a.state.node.id: a.state.node for a in apps.values()}
+    sent: dict[str, list[int]] = {}
+    real = router.handle_async_request
+
+    async def spy(request):
+        if request.url.path == "/federation/gossip":
+            sent.setdefault(request.url.host, []).append(len(json.loads(request.content)["peers"]))
+        return await real(request)
+    router.handle_async_request = spy
+    for n in nodes.values():
+        n.http = httpx.AsyncClient(transport=router)
+
+    async def rounds(k):
+        for _ in range(k):
+            for node in list(nodes.values()):
+                node.registry.tick()
+                node._refresh_self()
+                targets = {p.url for p in node.registry.gossip_targets(fanout=10)}
+                if node.membership.parent_url:
+                    targets.add(node.membership.parent_url)
+                for url in targets - {node.cfg.url}:
+                    await node._gossip_with(url)
+                if not node.is_leaf:
+                    node.children.admit_by_name()
+
+    asyncio.run(rounds(4))
+    known = {nid: set(n.registry.peers) for nid, n in nodes.items()}
+    assert known["vught"] == {"vught", "boxtel", "oss", "noord-brabant"}         # itself, siblings, parent
+    assert known["venlo"] == {"venlo", "roermond", "limburg"}
+    assert known["noord-brabant"] == {"noord-brabant", "vught", "boxtel", "oss", "nederland", "limburg"}
+    assert known["nederland"] == set(BIG)                                         # the root: everyone
+    # what a province is sent by the root: only what it keeps track of, not the other subtree
+    assert max(sent[f"noord-brabant.{D}"]) <= len(known["noord-brabant"])
+
+    # searches still reach every gemeente from the root, and a province finds its own
+    async def search(host, q):
+        async with httpx.AsyncClient(transport=router, base_url=f"http://{host}") as c:
+            return (await c.get("/search", params={"q": q})).json()
+    pw = {"authorization": "Bearer beheer wachtwoord"}
+
+    async def put():
+        for host, doc in ((f"venlo.limburg.{D}", {"title": "Kermis Venlo", "body": "kermis", "location": {"lat": 51.37, "lon": 6.17}}),
+                          (f"vught.noord-brabant.{D}", {"title": "Kermis Vught", "body": "kermis", "location": {"lat": 51.655, "lon": 5.29}})):
+            async with httpx.AsyncClient(transport=router, base_url=f"http://{host}") as c:
+                assert (await c.post("/documents", json=doc, headers=pw)).status_code in (200, 201)
+    asyncio.run(put())
+    assert {h["title"] for h in asyncio.run(search(D, "kermis"))["hits"]} == {"Kermis Venlo", "Kermis Vught"}
+    assert {h["title"] for h in asyncio.run(search(f"noord-brabant.{D}", "kermis"))["hits"]} == {"Kermis Vught"}
+
+    # a gemeente that joins under a province shows up at the root
+    more = big_federation(monkeypatch, tmp_path, {"cuijk": ("5.85,51.68,5.95,51.75", "", f"cuijk.noord-brabant.{D}")})
+    router.t.update({h: httpx.ASGITransport(app=a) for h, a in more.items()})
+    cuijk = next(iter(more.values())).state.node
+    cuijk.http = httpx.AsyncClient(transport=router)
+    nodes["cuijk"] = cuijk
+    asyncio.run(rounds(4))
+    assert "cuijk" in nodes["noord-brabant"].children.ids and "cuijk" in nodes["nederland"].registry.peers
+    assert "cuijk" not in nodes["venlo"].registry.peers and "cuijk" in nodes["vught"].registry.peers
+
+
+def test_which_nodes_a_node_keeps_track_of():
+    vught = Domain(D, f"https://vught.noord-brabant.{D}", "vught")
+    at = lambda name: f"https://{name}"
+    for name, seen in ((f"vught.noord-brabant.{D}", True), (f"boxtel.noord-brabant.{D}", True),  # itself, a sibling
+                       (f"noord-brabant.{D}", True), (D, False),                                  # its parent, not the root
+                       (f"limburg.{D}", False), (f"venlo.limburg.{D}", False)):                   # another subtree
+        assert vught.in_scope(at(name)) is seen, name
+    province = Domain(D, f"https://noord-brabant.{D}", "noord-brabant")
+    assert all(province.in_scope(at(n)) for n in (D, f"limburg.{D}", f"vught.noord-brabant.{D}"))
+    assert not province.in_scope(at(f"venlo.limburg.{D}"))
+    root = Domain(D, f"https://{D}", "nederland")
+    assert root.in_scope(at(f"venlo.limburg.{D}")) and not root.in_scope(at(f"venlo.limburg.{D}"), viewer=at(f"vught.noord-brabant.{D}"))
+    assert Domain(None, "http://127.0.0.1:8004", "vught").in_scope("http://127.0.0.1:8001")  # no domain: everyone
