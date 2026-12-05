@@ -145,6 +145,19 @@ def test_links_to_other_websites_become_suggestions(node):
         node.sites.undismiss("sponsor.example")
 
 
+def test_links_to_a_dismissed_website_are_still_counted(node):
+    """Dismissed before its links were kept (an older version threw them away): the next crawl
+    of a site linking to it fills them in again, and it is still not suggested."""
+    node.sites.dismissed.add("sponsor.example")
+    assert node.sites.dismissed_list() == [{"host": "sponsor.example", "url": "https://sponsor.example",
+                                            "links": 0, "from": []}]
+    s = node.sites.add(SiteIn(url="club.example", crawl=False))
+    node.sites._collect(node.sites.get(s["id"]), {"sponsor.example": {"url": "https://www.sponsor.example/", "n": 2}})
+    assert node.sites.dismissed_list() == [{"host": "sponsor.example", "url": "https://www.sponsor.example/",
+                                            "links": 2, "from": ["club.example"]}]
+    assert node.sites.suggestion_list() == []
+
+
 def test_every_suggestion_is_listed(node):
     """Not only the first 100: the page shows them in pages, and its count is the real one."""
     for i in range(150):
