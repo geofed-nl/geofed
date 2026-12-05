@@ -1459,7 +1459,8 @@ function suggRow(x) {
   </div>`;
 }
 function disRow(x) {
-  const from = x.from.join(", ");
+  // dismissed before the links were kept: known again after the next crawl of the sites linking to it
+  const from = x.from.join(", ") || (x.links ? "" : "nog onbekend: volgt na de volgende crawl");
   return `<div class="srow site">
     <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.host)}</a></div></div>
     <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>

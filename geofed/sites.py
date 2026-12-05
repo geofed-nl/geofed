@@ -548,7 +548,9 @@ class SiteManager:
 
     def _collect(self, s: dict, found: dict[str, dict]) -> None:
         for host, f in found.items():
-            if self._known_host(host):
+            # a dismissed website is not suggested, but which sites link to it is still kept up
+            # to date (the Genegeerd tab shows it, and Terugzetten brings it back as it is now)
+            if self._known_host(host) and host not in self.dismissed:
                 continue
             e = self.suggestions.setdefault(host, {"url": f["url"], "n": 0, "from": [], "at": time.time()})
             e["n"] += f["n"]
