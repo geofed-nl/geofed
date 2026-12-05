@@ -174,6 +174,54 @@ class _Vocabulary:
         return {w for w in found if len(w) >= len(t) + extra and w in self.words}
 
 
+class _Extent:
+    """The bounding box of one owner's located documents, kept up to date as they come and go.
+
+    Four heaps (lowest and highest latitude and longitude) with a count of the positions still
+    there: a removed position is dropped from a heap only once it reaches the top. Reading the
+    box costs a few heap pops at most, never a walk over all documents."""
+
+    def __init__(self) -> None:
+        self.live: Counter[tuple[float, float]] = Counter()
+        self.lats: Counter[float] = Counter()
+        self.lons: Counter[float] = Counter()
+        self.heaps: tuple[list, list, list, list] = ([], [], [], [])  # min lat, -max lat, min lon, -max lon
+        self._mu = threading.Lock()  # readers share the index's read lock; this guards the pops
+
+    def add(self, lat: float, lon: float) -> None:
+        self.live[lat, lon] += 1
+        self.lats[lat] += 1
+        self.lons[lon] += 1
+        for h, v in zip(self.heaps, (lat, -lat, lon, -lon)):
+            heapq.heappush(h, v)
+
+    def remove(self, lat: float, lon: float) -> None:
+        for c, k in ((self.live, (lat, lon)), (self.lats, lat), (self.lons, lon)):
+            c[k] -= 1
+            if not c[k]:
+                del c[k]
+        if sum(map(len, self.heaps)) > 8 * len(self.live) + 256:  # mostly removed: start afresh
+            self.heaps = ([], [], [], [])
+            for (la, lo), n in self.live.items():
+                for _ in range(n):
+                    for h, v in zip(self.heaps, (la, -la, lo, -lo)):
+                        h.append(v)
+            for h in self.heaps:
+                heapq.heapify(h)
+
+    def box(self) -> BBox | None:
+        if not self.live:
+            return None
+        with self._mu:
+            out = []
+            for h, c, sign in zip(self.heaps, (self.lats, self.lats, self.lons, self.lons), (1, -1, 1, -1)):
+                while h[0] * sign not in c:
+                    heapq.heappop(h)
+                out.append(h[0] * sign)
+        min_lat, max_lat, min_lon, max_lon = out
+        return BBox(min_lon, min_lat, max_lon, max_lat)
+
+
 def tokenize(text: str) -> list[str]:
     text = unicodedata.normalize("NFKD", text.lower())
     text = "".join(c for c in text if not unicodedata.combining(c))
@@ -275,6 +323,7 @@ class LocalIndex:
         self.n_docs: Counter[str] = Counter()     # per owner, kept up to date by _put and _delete,
         self.total_len: Counter[str] = Counter()  # so statistics never walk all documents
         self.vocab = _Vocabulary()                # for query expansion
+        self.extents: dict[str, _Extent] = defaultdict(_Extent)  # per owner, for gossip
         self._lock = RWLock()
         self._log = None
         if data_dir:
@@ -350,6 +399,7 @@ class LocalIndex:
             self.postings[t].add(d.id)
         if d.has_location:
             self.grid[_cell(lat, lon)].add(d.id)
+            self.extents[owner].add(lat, lon)
 
     def _delete(self, doc_id: str) -> bool:
         d = self.docs.pop(doc_id, None)
@@ -368,6 +418,7 @@ class LocalIndex:
                     self.vocab.remove(t)
         if d.has_location:
             self.grid[_cell(d.lat, d.lon)].discard(doc_id)
+            self.extents[d.owner].remove(d.lat, d.lon)
         return True
 
     # ---- introspection -----------------------------------------------
@@ -386,8 +437,8 @@ class LocalIndex:
     def extent(self, owner: str) -> BBox | None:
         """Bounding box of located docs this node owns (advertised via gossip)."""
         with self._lock.read():
-            pts = [(d.lon, d.lat) for d in self.docs.values() if d.owner == owner and d.has_location]
-        return BBox.of_points(pts) if pts else None
+            e = self.extents.get(owner)
+            return e.box() if e else None
 
     def stats(self, terms: Iterable[str], owners: set[str] | None) -> Stats:
         with self._lock.read():
