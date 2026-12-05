@@ -7,6 +7,7 @@ small node and a big node are not comparable.
 """
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import heapq
 import json
@@ -69,6 +70,108 @@ def _within_edits(a: str, b: str, maxd: int) -> bool:
             return False
         prev = cur
     return prev[-1] <= maxd
+
+
+def _deletes(w: str) -> list[str]:
+    """w with one letter left out, never the first (fuzzy variants keep their first letter)."""
+    return [w[:i] + w[i + 1:] for i in range(1, len(w))]
+
+
+class _Vocabulary:
+    """The indexed words, arranged so query expansion never walks all of them.
+
+    * fuzzy: every word is filed under each of its one-letter deletions (SymSpell). Two
+      words one edit apart share a key, so distance 1 is a few lookups; for distance 2
+      the query side first makes one edit of its own.
+    * compound: a sorted list of the words and one of the words reversed, for prefix and
+      suffix ranges with bisect. Words added since the last sort wait in a small set and
+      are merged in by settle(), on the write path; words gone are skipped until then.
+    """
+
+    def __init__(self) -> None:
+        self.words: set[str] = set()
+        self.by_delete: dict[str, str | set[str]] = {}
+        self.alphabet: set[str] = set()
+        self.sorted: list[str] = []
+        self.backwards: list[str] = []
+        self.fresh: set[str] = set()
+        self.gone = 0
+
+    def add(self, w: str) -> None:
+        self.words.add(w)
+        self.alphabet.update(w)
+        for k in _deletes(w):
+            v = self.by_delete.get(k)
+            if v is None:
+                self.by_delete[k] = w
+            elif isinstance(v, str):
+                if v != w:
+                    self.by_delete[k] = {v, w}
+            else:
+                v.add(w)
+        self.fresh.add(w)
+
+    def remove(self, w: str) -> None:
+        self.words.discard(w)
+        for k in _deletes(w):
+            v = self.by_delete.get(k)
+            if v == w:
+                del self.by_delete[k]
+            elif isinstance(v, set):
+                v.discard(w)
+                if len(v) == 1:
+                    self.by_delete[k] = next(iter(v))
+        if w in self.fresh:
+            self.fresh.discard(w)
+        else:
+            self.gone += 1
+
+    def settle(self, force: bool = False) -> None:
+        """Merge the waiting words into the sorted lists once there are enough of them."""
+        if force or len(self.fresh) + self.gone > max(256, len(self.sorted) // 20):
+            self.sorted = sorted(self.words)
+            self.backwards = sorted(w[::-1] for w in self.words)
+            self.fresh.clear()
+            self.gone = 0
+
+    def _filed(self, k: str) -> Iterable[str]:
+        v = self.by_delete.get(k)
+        return () if v is None else (v,) if isinstance(v, str) else v
+
+    def _near1(self, t: str, out: set[str]) -> None:
+        """Words within one edit of t, with t's first letter (found by key, then checked)."""
+        for k in [t, *_deletes(t)]:
+            if k in self.words:
+                out.add(k)
+            out.update(self._filed(k))
+
+    def near(self, t: str, maxd: int) -> set[str]:
+        """Words within maxd (1 or 2) edits of t that start with t's first letter."""
+        cands: set[str] = set()
+        self._near1(t, cands)
+        if maxd >= 2:
+            letters = self.alphabet
+            for i in range(1, len(t) + 1):
+                head, tail = t[:i], t[i:]
+                for c in letters:
+                    self._near1(head + c + tail, cands)            # a letter put in
+                    if tail and c != tail[0]:
+                        self._near1(head + c + tail[1:], cands)    # a letter changed
+                if tail:
+                    self._near1(head + tail[1:], cands)            # a letter left out
+        return {w for w in cands if w != t and w[0] == t[0] and _within_edits(t, w, maxd)}
+
+    def _range(self, words: list[str], prefix: str) -> list[str]:
+        lo = bisect.bisect_left(words, prefix)
+        hi = bisect.bisect_left(words, prefix + "\U0010ffff")
+        return words[lo:hi]
+
+    def longer(self, t: str, extra: int) -> set[str]:
+        """Words at least `extra` letters longer that start or end with t."""
+        found = set(self._range(self.sorted, t))
+        found.update(w[::-1] for w in self._range(self.backwards, t[::-1]))
+        found.update(w for w in self.fresh if w.startswith(t) or w.endswith(t))
+        return {w for w in found if len(w) >= len(t) + extra and w in self.words}
 
 
 def tokenize(text: str) -> list[str]:
@@ -171,6 +274,7 @@ class LocalIndex:
         self.grid: dict[tuple[int, int], set[str]] = defaultdict(set)
         self.n_docs: Counter[str] = Counter()     # per owner, kept up to date by _put and _delete,
         self.total_len: Counter[str] = Counter()  # so statistics never walk all documents
+        self.vocab = _Vocabulary()                # for query expansion
         self._lock = RWLock()
         self._log = None
         if data_dir:
@@ -179,6 +283,7 @@ class LocalIndex:
             if os.path.exists(path):
                 self._replay(path)
                 self._compact(path)
+            self.vocab.settle(force=True)
             self._log = open(path, "a", encoding="utf-8")
 
     # ---- persistence -------------------------------------------------
@@ -218,10 +323,12 @@ class LocalIndex:
             for doc in docs:
                 self._put(doc, owner)
                 self._append({"op": "put", "owner": owner, "doc": doc})
+            self.vocab.settle()
 
     def delete(self, doc_id: str) -> bool:
         with self._lock.write():
             ok = self._delete(doc_id)
+            self.vocab.settle()
             if ok:
                 self._append({"op": "del", "id": doc_id})
             return ok
@@ -238,6 +345,8 @@ class LocalIndex:
         self.n_docs[owner] += 1
         self.total_len[owner] += d.length
         for t in d.tf:
+            if t not in self.postings:
+                self.vocab.add(t)
             self.postings[t].add(d.id)
         if d.has_location:
             self.grid[_cell(lat, lon)].add(d.id)
@@ -256,6 +365,7 @@ class LocalIndex:
                 s.discard(doc_id)
                 if not s:
                     del self.postings[t]
+                    self.vocab.remove(t)
         if d.has_location:
             self.grid[_cell(d.lat, d.lon)].discard(doc_id)
         return True
@@ -313,14 +423,8 @@ class LocalIndex:
                 if len(t) < 4 or t.isdigit():
                     continue
                 maxd = 2 if len(t) >= 8 else 1
-                fuzzy, compound = [], []
-                for w in self.postings:
-                    if w == t:
-                        continue
-                    if len(w) >= len(t) + 3 and (w.startswith(t) or w.endswith(t)):
-                        compound.append(w)
-                    elif w[0] == t[0] and _within_edits(t, w, maxd):
-                        fuzzy.append(w)
+                compound = self.vocab.longer(t, 3)
+                fuzzy = self.vocab.near(t, maxd) - compound
                 found = {}
                 for kind, words in (("fuzzy", fuzzy), ("compound", compound)):
                     ranked = sorted(((df(w), w) for w in words), reverse=True)
