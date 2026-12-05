@@ -235,10 +235,14 @@ class SiteManager:
             return []
         out = []
         for o in self.sites.values():
-            if o["id"] == s["id"] or o.get("scope") or o.get("local") is False or not hosts(s) & hosts(o):
+            if o["id"] == s["id"] or o.get("scope") or o.get("local") is False:
                 continue
-            how = ("redirects" if o["host"] in s.get("aliases", []) else
-                   "redirected" if s["host"] in o.get("aliases", []) else "same")
+            # this one redirects there: by its own crawl, or as the other one remembers
+            to = o["host"] in s.get("aliases", []) or s["host"] in o.get("redirected_from", [])
+            back = s["host"] in o.get("aliases", []) or o["host"] in s.get("redirected_from", [])
+            if not (to or back or hosts(s) & hosts(o)):
+                continue
+            how = "redirects" if to else "redirected" if back else "same"
             out.append({"id": o["id"], "name": o.get("name") or o["host"], "host": o["host"], "how": how})
         return out
 
@@ -391,8 +395,10 @@ class SiteManager:
         types = self._types(body.types)
         s = self._new_site(url, body.name.strip(), body.local, body.lat, body.lon,
                            _scope(body.scope), body.max_pages, types=types)
+        if self.alias_of(s):  # an address another entry is known to be reachable at: not indexed
+            s["state"] = "alias"
         self._save()
-        if body.crawl and self.node.ready:  # not set up yet: the list waits for the region
+        if body.crawl and self.node.ready and s["state"] != "alias":  # not set up yet: the list waits for the region
             self.start(s["id"])
         return self.public(s)
 
@@ -505,7 +511,8 @@ class SiteManager:
 
     # ---- suggestions: other websites that local websites link to
     def _known_host(self, host: str) -> bool:
-        return (any(x["host"] == host for x in self.sites.values()) or any(e["host"] == host for e in self.excluded)
+        return (any(x["host"] == host or host in x.get("redirected_from", []) for x in self.sites.values())
+                or any(e["host"] == host for e in self.excluded)
                 or host in self.dismissed or any(host == h or host.endswith("." + h) for h in NOT_SUGGESTED))
 
     def _collect(self, s: dict, found: dict[str, dict]) -> None:
@@ -516,6 +523,34 @@ class SiteManager:
             e["n"] += f["n"]
             if s["id"] not in e["from"]:
                 e["from"].append(s["id"])
+
+    async def _probe_suggestions(self, user_agent: str, limit: int = 10) -> None:
+        """A suggested website that only redirects to an entry in the list (bezoekvught.nl →
+        visitvught.nl) is that entry under another name: one HEAD request per suggestion, once,
+        and it becomes a remembered alias of the entry instead of a suggestion."""
+        todo = [h for h, e in sorted(self.suggestions.items(), key=lambda kv: -kv[1].get("n", 0))
+                if not e.get("probed") and not self._known_host(h)][:limit]
+        if not todo:
+            return
+        client = self.client_factory() if self.client_factory else httpx.AsyncClient(
+            timeout=self.crawl_cfg["timeout_s"], headers={"User-Agent": user_agent})
+        try:
+            for host in todo:
+                e = self.suggestions[host]
+                e["probed"] = time.time()
+                try:
+                    r = await client.head(e["url"], follow_redirects=True)
+                except httpx.HTTPError:
+                    continue
+                final = host_of(str(r.url))
+                main = next((x for x in self.sites.values() if final != host and not x.get("scope")
+                             and x.get("local", True) and (x["host"] == final or final in x.get("aliases", []))), None)
+                if main:
+                    main.setdefault("redirected_from", []).append(host)
+                    self.suggestions.pop(host, None)
+                    log.info("suggested %s redirects to %s: remembered as its alias", host, main["host"])
+        finally:
+            await client.aclose()
 
     def suggestion_list(self) -> list[dict]:
         out = []
@@ -672,6 +707,7 @@ class SiteManager:
                 s["last_stats"] = {**stats.__dict__, **({"lookup": lookup} if lookup else {})}
                 if local:
                     self._collect(s, crawler.suggested)
+                    await self._probe_suggestions(cfg["crawl"].get("user_agent") or self.crawl_cfg["user_agent"])
                     if stats.fetched or crawler.redirects:  # the other hosts its pages redirected to
                         mine = crawler.sites.get(s["host"])
                         s["aliases"] = sorted({h for h, x in crawler.sites.items()
@@ -684,6 +720,9 @@ class SiteManager:
                     # another entry in the list is this website (bezoekvught.nl → visitvught.nl): it
                     # keeps what its own crawl also finds, so removing this entry removes nothing from
                     # the index; the rest is out of date (an older extractor, a page since gone) and goes
+                    # the real website remembers this address, also once this entry is removed
+                    if s["host"] not in main.setdefault("redirected_from", []):
+                        main["redirected_from"].append(s["host"])
                     produced = CrawlState(data=main.get("crawl_state") or {}).doc_ids()
                     stale = []
                     for doc_id in list(s.get("doc_ids", [])):

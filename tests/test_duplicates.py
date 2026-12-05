@@ -142,10 +142,16 @@ def test_a_website_that_redirects_to_another_in_the_list_is_an_alias_and_not_ind
     node.sites.get(b["id"])["last_crawl"] = 0
     assert b["id"] not in node.sites.due()
 
+    assert node.sites.get(a["id"])["redirected_from"] == ["bezoek.example"]  # the real website remembers it
+
     async def remove():
         await node.sites.remove(b["id"])
     asyncio.run(remove())
     assert held in node.index.docs                            # removing the alias removes nothing
+    node.sites.forget("https://bezoek.example/")              # also permanently: still not suggested
+    node.sites._collect(node.sites.get(a["id"]), {"bezoek.example": {"url": "https://bezoek.example/", "n": 3}})
+    assert node.sites.suggestion_list() == []
+    assert next(s for s in node.sites.list() if s["host"] == "visit.example")["redirected_from"] == ["bezoek.example"]
 
 
 def test_a_subdomain_with_its_own_entry_is_crawled(node):
@@ -172,3 +178,34 @@ def test_a_website_under_an_excluded_domain_says_why_it_is_not_crawled(node):
 
     k = asyncio.run(go())
     assert k["state"] == "error" and "uitgesloten of overgeslagen" in k["error"]
+
+
+def test_a_suggested_website_that_redirects_to_an_entry_becomes_its_alias(node):
+    """bezoekvught.nl, removed before it was ever recognised, is linked from a local website."""
+    asked = []
+
+    def redirecting(request: httpx.Request) -> httpx.Response:
+        asked.append(f"{request.method} {request.url.host}{request.url.path}")
+        if request.url.host == "bezoek.example":
+            return httpx.Response(301, headers={"location": "https://www.visit.example/"})
+        if request.url.host == "elders.example":
+            return httpx.Response(200, text="<html></html>", headers={"content-type": "text/html"})
+        return handler(request)
+    node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(redirecting),
+                                                          follow_redirects=True)
+
+    async def go():
+        node.http = httpx.AsyncClient()
+        a = node.sites.add(SiteIn(url="visit.example", name="Visit", crawl=False))
+        node.sites._collect(node.sites.get(a["id"]), {"bezoek.example": {"url": "https://bezoek.example/", "n": 3},
+                                                     "elders.example": {"url": "https://elders.example/", "n": 1}})
+        await node.sites._probe_suggestions("test")
+        await node.sites._probe_suggestions("test")       # once per suggestion
+        b = node.sites.add(SiteIn(url="bezoek.example"))   # added again anyway: an alias, not crawled
+        return a, b
+
+    a, b = asyncio.run(go())
+    assert [x["host"] for x in node.sites.suggestion_list()] == ["elders.example"]
+    assert node.sites.get(a["id"])["redirected_from"] == ["bezoek.example"]
+    assert asked.count("HEAD bezoek.example/") == 1 and asked.count("HEAD elders.example/") == 1
+    assert b["state"] == "alias" and b["alias_of"]["id"] == a["id"] and b["id"] not in node.sites.tasks
