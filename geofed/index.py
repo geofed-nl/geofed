@@ -456,6 +456,18 @@ class _Impact:
         return cls(lists, ref)
 
 
+class _Dated:
+    """The documents of one kind in date order (for dated_rank), as the index was when built,
+    and those with an end date; dirty: documents changed since (considered apart)."""
+
+    def __init__(self, ix: "LocalIndex", kind: str):
+        rows = sorted((d.data["date"], i) for i, d in ix.docs.items()
+                      if d.data.get("kind", "page") == kind and d.data.get("date"))
+        self.dates, self.ids = [r[0] for r in rows], [r[1] for r in rows]
+        self.ending = [(ix.docs[i].data["ends"], date, i) for date, i in rows if ix.docs[i].data.get("ends")]
+        self.dirty: set[str] = set()
+
+
 class LocalIndex:
     """In-memory index with an append-only JSONL log for durability. Safe to use from several
     threads: searches run side by side (a read lock), a change waits for them (the write lock).
@@ -473,6 +485,7 @@ class LocalIndex:
         self.prune = True  # top-k pruning (pruned_rank); off: score every candidate
         self._impact: OrderedDict[str, _Impact] = OrderedDict()  # common words' postings by key
         self._impact_lock = threading.Lock()  # searches side by side build them
+        self._dated: dict[str, _Dated] = {}  # per kind its documents by date (news, events)
         self._lock = RWLock()
         self._log = None
         if data_dir:
@@ -553,6 +566,8 @@ class LocalIndex:
         lat, lon = (loc["lat"], loc["lon"]) if loc else (None, None)
         d = Doc(doc["id"], owner, doc, len(tokens), Counter(tokens), lat, lon, bucket_of(doc))
         self.docs[d.id] = d
+        if (c := self._dated.get(doc.get("kind", "page"))) is not None:
+            c.dirty.add(d.id)
         self.n_docs[owner] += 1
         self.total_len[owner] += d.length
         for t in d.tf:
@@ -571,6 +586,8 @@ class LocalIndex:
         d = self.docs.pop(doc_id, None)
         if not d:
             return False
+        if (c := self._dated.get(d.data.get("kind", "page"))) is not None:
+            c.dirty.add(doc_id)
         self.n_docs[d.owner] -= 1
         self.total_len[d.owner] -= d.length
         if not self.n_docs[d.owner]:
@@ -705,6 +722,11 @@ class LocalIndex:
                 top = pruned_rank(streams, lambda ids: [self.docs[i] for i in ids], terms, groups, stats,
                                   k=k, today=today, extra=extra, **filters)
                 return [as_hit(x, groups, explain) for x in top]
+            if self.prune and not terms and kind and sort in ("soonest", "newest"):
+                today = today or dt.date.today()
+                batches, extra = self._by_date(kind, sort, date_low(kind, today.isoformat(), date_from, past_events))
+                top = dated_rank(batches, extra, [], groups, Stats(), k=k, sort=sort, today=today, **filters)
+                return [as_hit(x, groups, explain) for x in top]
             if terms:
                 cand: set[str] = set()
                 for t in terms:
@@ -740,6 +762,32 @@ class LocalIndex:
                     total -= self._impact.popitem(last=False)[1].size
             self._impact.move_to_end(t)
             return c
+
+    def _by_date(self, kind: str, sort: str, low: str | None):
+        """The documents of this kind from the day low on, in date order (earliest first for
+        soonest), in batches; and those to consider apart (begun before low and still running,
+        or changed since the order was built)."""
+        with self._impact_lock:
+            c = self._dated.get(kind)
+            if c is None or len(c.dirty) > max(256, len(c.ids) // 50):
+                c = self._dated[kind] = _Dated(self, kind)
+            dirty = frozenset(c.dirty)
+        start = bisect.bisect_left(c.dates, low) if low else 0
+        extra = [self.docs[i] for i in dirty if i in self.docs and self.docs[i].data.get("kind", "page") == kind
+                 and self.docs[i].data.get("date")]
+        if low:
+            extra += [self.docs[i] for ends, date, i in c.ending if ends >= low and date < low and i not in dirty]
+
+        def batches():
+            size, pos, end = 64, start, len(c.ids)
+            while (pos < end) if sort == "soonest" else (end > pos):
+                if sort == "soonest":
+                    part, pos = c.ids[pos:pos + size], pos + size
+                else:
+                    part, end = c.ids[max(pos, end - size):end][::-1], max(pos, end - size)
+                yield [self.docs[i] for i in part if i not in dirty]
+                size = min(size * 2, 4096)
+        return batches(), extra
 
     def _streams(self, terms: list[str], kind: str | None):
         """Streams per bucket and word, and the documents whose keys may be stale."""
@@ -881,6 +929,38 @@ def pruned_rank(streams: dict[str, dict[str, Stream]], fetch, terms: list[str], 
             return best
         ss = streams[top]
         score(ss[max(ss, key=lambda t: weight[t] * ss[t].peek() * ss[t].scale)].take())
+
+
+def date_low(kind: str | None, today_s: str, date_from: str | None, past_events: bool) -> str | None:
+    """The first day a document of this kind can end on and still pass rank()'s filters (None:
+    any day): today for events (unless past events are asked for), and date_from."""
+    lows = [d for d in ((today_s if kind == "event" and not past_events else None), date_from) if d]
+    return max(lows) if lows else None
+
+
+def dated_rank(batches: Iterable[list[Doc]], extra: Iterable[Doc], terms: list[str], groups, stats: Stats,
+               *, k: int, sort: str, today=None, **filters) -> list[tuple]:
+    """What rank() returns for sort="soonest" or "newest", from documents handed over in date
+    order (batches: earliest first for soonest, latest first for newest) instead of all of them.
+    extra: documents to consider in any case (those that started before the first day but still
+    run, and ones whose place in the order may be stale). It stops once it has k and a batch ends
+    past the k-th's date: every document of that date has then been seen, so ties are settled
+    by score as rank() settles them."""
+    if k <= 0:
+        return []
+    soonest = sort == "soonest"
+    key = (lambda x: (x[2].data["date"], -x[0])) if soonest else (lambda x: (x[2].data["date"], x[0]))
+    pick = heapq.nsmallest if soonest else heapq.nlargest
+    best = rank(extra, terms, groups, stats, k=k, sort=sort, today=today, **filters)
+    for batch in batches:
+        if not batch:
+            continue
+        best = pick(k, best + rank(batch, terms, groups, stats, k=k, sort=sort, today=today, **filters), key=key)
+        if len(best) >= k:
+            last, kth = batch[-1].data.get("date") or "", best[-1][2].data["date"]
+            if (last > kth) if soonest else (last < kth):
+                break
+    return best
 
 
 def as_hit(top: tuple, groups, explain: bool, data: dict | None = None) -> dict:
