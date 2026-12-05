@@ -305,6 +305,36 @@ def test_spelling_variants_only_for_a_word_that_occurs_nowhere(monkeypatch, tmp_
     assert {h["id"] for h in res["hits"]} == {"v0", "b0"} and res["spelling"] == {"concrt": ["concert"]}
 
 
+def test_spelling_is_decided_with_the_whole_trees_counts(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    vught, bosch = nodes["vught"].index, nodes["s-hertogenbosch"].index
+    # "fietstocht" once in each crawl node: once locally, twice in the tree
+    vught.put({"id": "vf", "title": "Fietstocht", "body": "fietstocht", "location": VUGHT}, "vught")
+    bosch.put({"id": "bf", "title": "Fietstocht", "body": "fietstocht", "location": BOSCH}, "s-hertogenbosch")
+    # "zwemles" once in the whole tree
+    vught.put({"id": "vz", "title": "Zwemles", "body": "zwemles", "location": VUGHT}, "vught")
+    # "kerstmarkt" 4 + 7 times, its typo "kerstmrakt" on one page in Vught
+    for i in range(4):
+        vught.put({"id": f"vk{i}", "title": "Kerstmarkt", "body": "kerstmarkt", "location": VUGHT}, "vught")
+    for i in range(7):
+        bosch.put({"id": f"bk{i}", "title": "Kerstmarkt", "body": "kerstmarkt", "location": BOSCH}, "s-hertogenbosch")
+    vught.put({"id": "vt", "title": "Kerstmrakt", "body": "kerstmrakt", "location": VUGHT}, "vught")
+
+    async def search(q):
+        async with client("nederland") as c:
+            return (await c.get("/search", params={"q": q, "k": 50})).json()
+
+    res = asyncio.run(search("fietstoct"))  # in two documents of the tree: a correction
+    assert res["spelling"] == {"fietstoct": ["fietstocht"]} and {h["id"] for h in res["hits"]} == {"vf", "bf"}
+    res = asyncio.run(search("zwemlas"))    # in one document only: never offered
+    assert res["spelling"] == {} and res["hits"] == []
+    assert {h["id"] for h in asyncio.run(search("zwemles"))["hits"]} == {"vz"}  # found as typed
+    # the typo is 11 times rarer than the common spelling in the tree (4 times in Vught alone)
+    res = asyncio.run(search("kerstmrakt"))
+    assert res["spelling"] == {"kerstmrakt": ["kerstmarkt"]} and len(res["hits"]) == 12
+    assert res["hits"][0]["id"] == "vt"  # the word as typed still ranks first
+
+
 def test_a_search_does_not_wait_for_a_slow_crawl_node(monkeypatch, tmp_path):
     nodes, router, client = federation(monkeypatch, tmp_path, cache=False)  # the same search, every time asked
     _fill(nodes)
