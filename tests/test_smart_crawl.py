@@ -3,6 +3,7 @@ against fictitious websites served from memory (no network)."""
 import asyncio
 import datetime as dt
 import json
+import time
 from pathlib import Path
 
 import httpx
@@ -349,3 +350,37 @@ def test_frame_makes_existing_site_local(tmp_path):
     state.pages["https://agenda.example/"] = {"docs": ["x"], "fetched": 1, "v": 0}  # known, not local yet
     _, _, crawler, _ = crawl(state, follow_external=False, max_sites=1, seeds=seeds)
     assert crawler.sites["agenda.example"].local and state.sites["agenda.example"]["local"]
+
+
+def test_which_pages_produce_a_document_stays_right_without_walking_all_pages():
+    import random
+    rnd = random.Random(2)
+    state = CrawlState(data={"pages": {f"u{i}": {"docs": [f"d{i}"]} for i in range(50)}})
+
+    def scan(doc):  # what _orphans used to do for every document
+        return any(doc in e.get("docs", ()) for e in state.pages.values())
+
+    assert state.claimed("d3") and not state.claimed("nergens")  # built from what was there
+    for step in range(3000):
+        url, docs = f"u{rnd.randrange(80)}", [f"d{rnd.randrange(120)}" for _ in range(rnd.randrange(0, 4))]
+        op = rnd.random()
+        if op < 0.4:
+            state.put_page(url, {"docs": docs, "fetched": step})
+        elif op < 0.6:
+            state.drop_page(url)
+        elif url in state.pages:
+            state.set_docs(url, docs)
+        if step % 50 == 0:
+            assert all(state.claimed(f"d{i}") == scan(f"d{i}") for i in range(120)), step
+
+    def per_check(n):
+        big = CrawlState(data={"pages": {f"u{i}": {"docs": [f"d{i}", "agenda"]} for i in range(n)}})
+        big.claimed("x")  # the map is built once
+        t0 = time.perf_counter()
+        for i in range(2000):
+            big.set_docs(f"u{i}", [f"d{i}"])
+            big.claimed(f"d{i}")
+        return (time.perf_counter() - t0) / 2000
+
+    small, large = per_check(2_000), per_check(50_000)
+    assert large < 3 * small + 0.00005  # 25 times the pages; scanning them was 25 times the time

@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import time
+from collections import defaultdict
 from pathlib import Path
 
 from .dates import to_date
@@ -47,6 +48,7 @@ class CrawlState:
         self.feeds: dict[str, dict] = data.get("feeds", {})   # feed url -> {host, local, fetched, etag, lm}
         self.sites: dict[str, dict] = data.get("sites", {})   # host -> {local, lat, lon}
         self.revisit = {**DEFAULT_REVISIT_HOURS, **(revisit_hours or {})}
+        self._claims: dict[str, set[str]] | None = None  # doc id -> pages that produce it (built when asked)
 
     def to_dict(self) -> dict:
         return {"pages": self.pages, "feeds": self.feeds, "sites": self.sites}
@@ -58,6 +60,50 @@ class CrawlState:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.to_dict(), ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.path)
+
+    # ---- which pages produce a document ---------------------------------
+    # The crawler changes pages through these, so the reverse map stays right and asking
+    # whether a document is still produced anywhere is a lookup, not a walk over all pages.
+    def _index(self) -> dict[str, set[str]]:
+        if self._claims is None:
+            self._claims = defaultdict(set)
+            for url, e in self.pages.items():
+                for d in e.get("docs", ()):
+                    self._claims[d].add(url)
+        return self._claims
+
+    def _claim(self, url: str, entry: dict | None, on: bool) -> None:
+        if self._claims is None or not entry:
+            return
+        for d in entry.get("docs", ()):
+            if on:
+                self._claims[d].add(url)
+            else:
+                urls = self._claims.get(d)
+                if urls is not None:
+                    urls.discard(url)
+                    if not urls:
+                        del self._claims[d]
+
+    def put_page(self, url: str, entry: dict) -> None:
+        self._claim(url, self.pages.get(url), False)
+        self.pages[url] = entry
+        self._claim(url, entry, True)
+
+    def drop_page(self, url: str) -> dict | None:
+        entry = self.pages.pop(url, None)
+        self._claim(url, entry, False)
+        return entry
+
+    def set_docs(self, url: str, ids: list[str]) -> None:
+        entry = self.pages[url]
+        self._claim(url, entry, False)
+        entry["docs"] = ids
+        self._claim(url, entry, True)
+
+    def claimed(self, doc_id: str) -> bool:
+        """Does any page still produce this document?"""
+        return bool(self._index().get(doc_id))
 
     def doc_ids(self) -> set[str]:
         return {d for p in self.pages.values() for d in p.get("docs", [])}

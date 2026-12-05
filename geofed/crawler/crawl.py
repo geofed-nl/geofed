@@ -490,7 +490,7 @@ class Crawler:
             return
         if res.status in (404, 410):
             if entry:  # the page is gone: so are its documents (unless another page has them too)
-                del self.state.pages[url]
+                self.state.drop_page(url)
                 await self._delete(self._orphans(entry.get("docs", [])))
             return
         if res.status != 200 or res.body is None:
@@ -541,9 +541,9 @@ class Crawler:
                      "kind": page.kind, "published": page.published, "hash": digest,
                      "last_event": max(events) if events else None,
                      "docs": entry.get("docs", []) if entry else [], "sim": entry.get("sim") if entry else None}
-        self.state.pages[url] = new_entry
+        self.state.put_page(url, new_entry)
         if final_url != url:
-            self.state.pages.pop(final_url, None)
+            self.state.drop_page(final_url)
         if current and entry.get("hash") == digest:
             self.stats.unchanged += 1
             return
@@ -705,7 +705,7 @@ class Crawler:
                 self.stats.indexed += 1
                 self.batch.append(doc)
             if url in self.state.pages:
-                self.state.pages[url]["docs"] = ids
+                self.state.set_docs(url, ids)
             await self._delete(self._orphans([d for d in old_ids if d not in ids]))
         if len(self.batch) >= 50:
             await self.flush()
@@ -716,8 +716,7 @@ class Crawler:
         ids = [d for d in ids if d not in self.emitted]
         if not ids:
             return []
-        claimed = {d for e in self.state.pages.values() for d in e.get("docs", ())}
-        return [d for d in ids if d not in claimed]
+        return [d for d in ids if not self.state.claimed(d)]
 
     async def _delete(self, ids: list[str]) -> None:
         if ids and self.deleter:

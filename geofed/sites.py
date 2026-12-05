@@ -691,7 +691,7 @@ class SiteManager:
                 # from before crawls stayed on their website: pages of other listed websites that a
                 # followed link brought in (those websites are crawled, and found, by their own entry)
                 for u in [u for u in state.pages if host_of(u) in others]:
-                    state.pages.pop(u)
+                    state.drop_page(u)
                 legacy |= {d for d in s.get("doc_ids", []) if (x := self.node.index.docs.get(d))
                            and host_of(x.data.get("url")) in others}
             if not local:
