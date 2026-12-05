@@ -17,7 +17,7 @@ import re
 import threading
 from contextlib import contextmanager
 import unicodedata
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import Iterable
 
@@ -54,6 +54,79 @@ def freshness(data: dict, today: dt.date) -> float:
         if start:
             return 1 + FRESH_BOOST * 0.5 ** (max((start - today).days, 0) / FRESH_HALF_LIFE_DAYS)
     return 1.0
+
+
+# ---- top-k pruning ----------------------------------------------------
+# A search for a common word should not score every document that has it. Every posting
+# gets a key that bounds what the word can add to a document's score, and documents are
+# filed by how much freshness can raise their score (a bucket). A search walks each word's
+# postings per bucket from the highest key down, and stops as soon as no document it has
+# not seen can still beat the k-th best (see pruned_rank). The hits and scores stay those
+# of scoring every candidate.
+
+PRUNE_MIN = 2000    # fewer postings than this: scoring them all is cheaper than pruning
+
+
+def impact(tf: int, length: int, ref: float) -> float:
+    """BM25's term part, f·(k1+1)/(f+norm), with ref as the average document length. With the
+    real average length A it is at most impact · max(1, A/ref): a longer average only shrinks
+    norm, at most by ref/A. So a key computed when a document is indexed (ref: the average
+    length then) holds whatever statistics a search brings, and is tight when they are alike."""
+    return tf * (K1 + 1) / (tf + K1 * (1 - B + B * length / ref))
+
+
+def bucket_of(data: dict) -> str:
+    """Which freshness bucket a document is in: "p" (never above 1), "nYYYY-MM" (news of
+    that month) or "eYYYY-MM" (events starting that month)."""
+    kind = data.get("kind")
+    if kind in ("news", "event"):
+        d = _day(data.get("date"))
+        if d:
+            return f"{kind[0]}{d.year:04d}-{d.month:02d}"
+    return "p"
+
+
+def bucket_bound(bucket: str, today: dt.date) -> float:
+    """The highest freshness() of any document in the bucket, on this day. News is freshest
+    on the month's last day, an event on its first (events that ended score less, not more)."""
+    if bucket == "p":
+        return 1.0
+    y, m = int(bucket[1:5]), int(bucket[6:8])
+    first = dt.date(y, m, 1)
+    if bucket[0] == "n":
+        last = dt.date(y + (m == 12), m % 12 + 1, 1) - dt.timedelta(days=1)
+        days = max((today - last).days, 0)
+    else:
+        days = max((first - today).days, 0)
+    return 1 + FRESH_BOOST * 0.5 ** (days / FRESH_HALF_LIFE_DAYS)
+
+
+class Stream:
+    """One word's postings in one bucket, highest key first (for pruned_rank). Hands them
+    out in growing batches; skip: ids whose stored key may be stale (the caller scores them
+    anyway)."""
+    FIRST, MOST = 64, 4096
+
+    def __init__(self, keys, ids, ref: float, skip=frozenset()):
+        self.keys, self.ids, self.ref, self.skip = keys, ids, ref, skip  # ref: the keys' average length
+        self.pos, self.batch = 0, self.FIRST
+
+    def _fill(self, n: int) -> None:
+        """Have at least n keys loaded, if there are that many (all are, here)."""
+
+    def peek(self) -> float:
+        """The highest key not handed out yet (0 when there is none)."""
+        self._fill(self.pos + 1)
+        return self.keys[self.pos] if self.pos < len(self.keys) else 0.0
+
+    def take(self) -> list[str]:
+        self._fill(self.pos + self.batch)
+        out = self.ids[self.pos:self.pos + self.batch]
+        self.pos += self.batch
+        self.batch = min(self.batch * 2, self.MOST)
+        return [i for i in out if i not in self.skip] if self.skip else out
+
+
 GRID_DEG = 0.01  # spatial grid cell size in degrees: about 1.1 x 0.7 km here
 
 
@@ -307,6 +380,7 @@ class Doc:
     tf: Counter
     lat: float | None
     lon: float | None
+    bucket: str = "p"  # see bucket_of
 
     @property
     def has_location(self) -> bool:
@@ -357,6 +431,31 @@ class RWLock:
                 self._cond.notify_all()
 
 
+class _Impact:
+    """One word's postings per bucket, highest impact() first, as the index was when built;
+    dirty: documents changed since (scored apart, their entries here skipped)."""
+
+    def __init__(self, lists: dict[str, tuple[list[float], list[str]]], ref: float):
+        self.lists, self.ref = lists, ref
+        self.dirty: set[str] = set()
+        self.size = sum(len(ids) for _, ids in lists.values())
+
+    @classmethod
+    def build(cls, t: str, ix: "LocalIndex") -> "_Impact":
+        n = sum(ix.n_docs.values())
+        ref = sum(ix.total_len.values()) / n if n else 1.0  # this index's average length
+        ref = ref or 1.0
+        rows: dict[str, list[tuple[float, str]]] = defaultdict(list)
+        for i in ix.postings.get(t, ()):
+            d = ix.docs[i]
+            rows[d.bucket].append((impact(d.tf[t], d.length, ref), i))
+        lists = {}
+        for b, r in rows.items():
+            r.sort(reverse=True)
+            lists[b] = ([x[0] for x in r], [x[1] for x in r])
+        return cls(lists, ref)
+
+
 class LocalIndex:
     """In-memory index with an append-only JSONL log for durability. Safe to use from several
     threads: searches run side by side (a read lock), a change waits for them (the write lock).
@@ -371,6 +470,9 @@ class LocalIndex:
         self.total_len: Counter[str] = Counter()  # so statistics never walk all documents
         self.vocab = _Vocabulary()                # for query expansion
         self.extents: dict[str, _Extent] = defaultdict(_Extent)  # per owner, for gossip
+        self.prune = True  # top-k pruning (pruned_rank); off: score every candidate
+        self._impact: OrderedDict[str, _Impact] = OrderedDict()  # common words' postings by key
+        self._impact_lock = threading.Lock()  # searches side by side build them
         self._lock = RWLock()
         self._log = None
         if data_dir:
@@ -449,7 +551,7 @@ class LocalIndex:
         tokens = doc_tokens(doc)
         loc = doc.get("location")
         lat, lon = (loc["lat"], loc["lon"]) if loc else (None, None)
-        d = Doc(doc["id"], owner, doc, len(tokens), Counter(tokens), lat, lon)
+        d = Doc(doc["id"], owner, doc, len(tokens), Counter(tokens), lat, lon, bucket_of(doc))
         self.docs[d.id] = d
         self.n_docs[owner] += 1
         self.total_len[owner] += d.length
@@ -457,6 +559,8 @@ class LocalIndex:
             if t not in self.postings:
                 self.vocab.add(t)
             self.postings[t].add(d.id)
+            if t in self._impact:
+                self._impact[t].dirty.add(d.id)
         if d.has_location:
             self.grid[_cell(lat, lon)].add(d.id)
             self.extents[owner].add(lat, lon)
@@ -472,6 +576,8 @@ class LocalIndex:
         if not self.n_docs[d.owner]:
             del self.n_docs[d.owner], self.total_len[d.owner]
         for t in d.tf:
+            if t in self._impact:
+                self._impact[t].dirty.add(doc_id)
             s = self.postings.get(t)
             if s:
                 s.discard(doc_id)
@@ -587,6 +693,17 @@ class LocalIndex:
         with self._lock.read():
             if circle and not bbox:
                 bbox = BBox.around(*circle)
+            filters = dict(owners=owners, bbox=bbox, circle=circle, near=near, half_life_km=half_life_km,
+                           kind=kind, date_from=date_from, past_events=past_events, area_in=area_in)
+            if (self.prune and terms and sort == "relevance"
+                    and sum(len(self.postings.get(t, ())) for t in terms) >= PRUNE_MIN
+                    and not (bbox and self._geo_candidates(bbox, limit=PRUNE_MIN) is not None)):
+                # many documents have the words, and the place (if any) does not narrow them down much
+                stats = stats or self._stats(terms, owners)
+                streams, extra = self._streams(terms, kind)
+                top = pruned_rank(streams, lambda ids: [self.docs[i] for i in ids], terms, groups, stats,
+                                  k=k, today=today, extra=extra, **filters)
+                return [as_hit(x, groups, explain) for x in top]
             if terms:
                 cand: set[str] = set()
                 for t in terms:
@@ -600,10 +717,42 @@ class LocalIndex:
             else:
                 cand = set(self.docs)
             stats = stats or self._stats(terms, owners)  # already holding the read lock
-            top = rank((self.docs[i] for i in cand), terms, groups, stats, owners=owners, bbox=bbox,
-                       circle=circle, near=near, half_life_km=half_life_km, k=k, kind=kind,
-                       date_from=date_from, sort=sort, today=today, past_events=past_events, area_in=area_in)
+            top = rank((self.docs[i] for i in cand), terms, groups, stats, k=k, sort=sort, today=today, **filters)
             return [as_hit(x, groups, explain) for x in top]
+
+    # ---- postings by key, for pruned_rank -------------------------------
+    IMPACT_CACHED = 20_000_000  # postings kept sorted at most (the least recently searched go)
+
+    def _impact_of(self, t: str) -> "_Impact":
+        """t's postings per bucket, highest key first. Built when first searched (only for a word
+        with PRUNE_MIN postings or more; a rarer one is sorted on the spot) and kept; documents
+        that changed since are marked dirty, and once that is a fiftieth, it is built again."""
+        n = len(self.postings.get(t, ()))
+        if n < PRUNE_MIN:
+            return _Impact.build(t, self)
+        with self._impact_lock:
+            c = self._impact.get(t)
+            if c is None or len(c.dirty) > max(256, n // 50):
+                c = self._impact[t] = _Impact.build(t, self)
+                total = sum(x.size for x in self._impact.values())
+                while total > self.IMPACT_CACHED and len(self._impact) > 1:
+                    total -= self._impact.popitem(last=False)[1].size
+            self._impact.move_to_end(t)
+            return c
+
+    def _streams(self, terms: list[str], kind: str | None):
+        """Streams per bucket and word, and the documents whose keys may be stale."""
+        streams: dict[str, dict[str, Stream]] = defaultdict(dict)
+        extra: set[str] = set()
+        for t in terms:
+            c = self._impact_of(t)
+            dirty = frozenset(c.dirty)  # a copy: changes wait for the read lock, but to be sure
+            extra |= {i for i in dirty if i in self.docs and t in self.docs[i].tf}
+            for b, (keys, ids) in c.lists.items():
+                if kind and b != "p" and b[0] != kind[0]:
+                    continue  # a bucket of news or events, and only the other kind is asked for
+                streams[b][t] = Stream(keys, ids, c.ref, dirty)
+        return streams, extra
 
 
 def query_groups(terms: list[str], groups: list[list[tuple[str, float]]] | None):
@@ -675,6 +824,62 @@ def rank(docs: Iterable[Doc], terms: list[str], groups, stats: Stats, *, owners=
     if sort == "soonest":
         return heapq.nsmallest(k, scored(), key=lambda x: (x[2].data["date"], -x[0]))
     return heapq.nlargest(k, scored(), key=lambda x: x[0])
+
+
+def pruned_rank(streams: dict[str, dict[str, Stream]], fetch, terms: list[str], groups, stats: Stats,
+                *, k: int, today=None, extra: Iterable[str] = (), **filters) -> list[tuple]:
+    """What rank() returns for sort="relevance", without scoring every candidate.
+
+    streams: per bucket, per word, its postings by key (Stream); fetch(ids): those documents
+    as Doc (tf: at least the query's words); extra: ids to score in any case (their keys may
+    be stale). The threshold algorithm: take the next batch from the word and bucket that can
+    still add the most, score its new documents exactly (rank), and stop when the k-th best
+    beats what any document not seen yet could reach. In a bucket that is at most
+
+        bucket_bound · Σ_groups max_(word, weight) weight·idf·next key·max(1, avgdl/ref)
+
+    (a document not seen yet has every word's posting still ahead, at most the next key; ref:
+    the average length the keys were computed with, see impact(); distance only lowers a score). It stops
+    when the k-th best reaches that, so of documents that tie with it, it may keep others
+    than rank() would; rank() keeps whichever it met first, too. A word in nearly every
+    document, without fresh news or events, stops after the first batches."""
+    if k <= 0:
+        return []
+    today = today or dt.date.today()
+    idf = {t: math.log(1 + (stats.n_docs - stats.df.get(t, 0) + 0.5) / (stats.df.get(t, 0) + 0.5))
+           for t in set(terms)}
+    weight: dict[str, float] = {}  # per word its highest weight, times idf
+    for g in groups:
+        for t, w in g:
+            weight[t] = max(weight.get(t, 0.0), w * idf[t])
+    avgdl = stats.avgdl
+    for ss in streams.values():
+        for s in ss.values():
+            s.scale = max(1.0, avgdl / s.ref)
+    bound = {b: bucket_bound(b, today) for b in streams}
+    best: list[tuple] = []
+    seen: set[str] = set()
+
+    def score(ids: Iterable[str]) -> None:
+        nonlocal best
+        ids = [i for i in ids if i not in seen]
+        if ids:
+            seen.update(ids)
+            new = rank(fetch(ids), terms, groups, stats, k=k, today=today, sort="relevance", **filters)
+            best = heapq.nlargest(k, best + new, key=lambda x: x[0])
+
+    score(extra)
+    while True:
+        top, reach = None, 0.0
+        for b, ss in streams.items():
+            r = bound[b] * sum(max((w * idf[t] * ss[t].peek() * ss[t].scale for t, w in g if t in ss),
+                                   default=0.0) for g in groups)
+            if r > reach:
+                top, reach = b, r
+        if top is None or (len(best) >= k and best[-1][0] >= reach):
+            return best
+        ss = streams[top]
+        score(ss[max(ss, key=lambda t: weight[t] * ss[t].peek() * ss[t].scale)].take())
 
 
 def as_hit(top: tuple, groups, explain: bool, data: dict | None = None) -> dict:
