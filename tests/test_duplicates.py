@@ -128,8 +128,9 @@ def test_a_website_that_redirects_to_another_in_the_list_is_an_alias_and_not_ind
         return a, b, held
 
     a, b, held = asyncio.run(go())
-    # the alias's crawl stops at the redirect (which the client follows once, as a browser would)
-    assert fetched == ["bezoek.example/robots.txt", "bezoek.example/", "www.visit.example/"]
+    # the alias's crawl stops at the redirect (which the client follows once, as a browser would):
+    # here already its sitemap's, read first
+    assert fetched == ["bezoek.example/robots.txt", "bezoek.example/sitemap.xml", "www.visit.example/sitemap.xml"]
     same = {s["host"]: s for s in node.sites.list()}
     assert same["bezoek.example"]["same_as"] == [{"id": a["id"], "name": "Visit", "host": "visit.example", "how": "redirects"}]
     assert same["visit.example"]["same_as"] == [{"id": b["id"], "name": "bezoek.example", "host": "bezoek.example", "how": "redirected"}]

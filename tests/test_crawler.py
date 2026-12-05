@@ -1,5 +1,6 @@
 """Crawler tests against fictitious websites served from memory (no network)."""
 import asyncio
+import datetime as dt
 import json
 import time
 from pathlib import Path
@@ -187,6 +188,8 @@ def test_websites_are_crawled_side_by_side_each_at_its_own_pace():
         if request.url.path == "/robots.txt":
             slow = "User-agent: *\nCrawl-delay: 0.4\n" if h == "site3.example" else ""
             return httpx.Response(200, text=slow, headers={"content-type": "text/plain"})
+        if request.url.path == "/sitemap.xml":
+            return httpx.Response(404)
         started[h].append(time.monotonic())
         active[h] += 1
         overlap.append(active[h] > 1)
@@ -238,3 +241,77 @@ Crawl-delay: 0.5
     assert _decimal_crawl_delay(robots, "someone-else/1.0") == 0.5
     assert _decimal_crawl_delay("User-agent: *\nDisallow: /x\n", "geofed-crawler/0.1") is None
     assert _decimal_crawl_delay("User-agent: *\nCrawl-delay: soon\n", "geofed-crawler/0.1") is None
+
+
+def test_a_local_websites_sitemap_finds_pages_and_spares_requests_for_unchanged_ones():
+    from geofed.crawler.state import CrawlState
+    lastmod = {"/": "2026-12-01", "/vereniging": "2026-11-20T10:00:00+01:00",
+               "/geschiedenis": "2026-10-01T08:00:00Z", "/verborgen": "2026-11-02"}
+    asked = []
+
+    def sitemap(paths):
+        urls = "".join(f"<url><loc>https://club.example{p}</loc><lastmod>{lastmod[p]}</lastmod></url>" for p in paths)
+        return f'<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        asked.append(path)
+        xml = {"content-type": "application/xml"}
+        if path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nSitemap: https://club.example/sitemap_index.xml\n",
+                                  headers={"content-type": "text/plain"})
+        if path == "/sitemap_index.xml":
+            return httpx.Response(200, headers=xml, text=(
+                '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                '<sitemap><loc>https://club.example/page-sitemap.xml</loc></sitemap>'
+                '<sitemap><loc>https://club.example/more-sitemap.xml</loc></sitemap></sitemapindex>'))
+        if path == "/page-sitemap.xml":
+            return httpx.Response(200, headers=xml, text=sitemap(["/", "/vereniging", "/geschiedenis"]))
+        if path == "/more-sitemap.xml":
+            return httpx.Response(200, headers=xml, text=sitemap(["/verborgen"]))  # no link leads here
+        pages = {"/": html("Tennisclub Vught", "Welkom bij de club in Vught. " * 5, ["/vereniging", "/geschiedenis"]),
+                 "/vereniging": html("Vereniging", "Over de vereniging in Vught. " * 10),
+                 "/geschiedenis": html("Geschiedenis", "Opgericht in 1930 in Vught. " * 10),
+                 "/verborgen": html("Ledenvergadering", "De ledenvergadering in Vught. " * 10)}
+        if path in pages:
+            return httpx.Response(200, text=pages[path], headers={"content-type": "text/html"})
+        return httpx.Response(404)
+
+    cfg = json.loads(json.dumps(CFG))
+    cfg["crawl"].update(per_host_delay_s=0, concurrency=2)
+    state = CrawlState()
+
+    def crawl():
+        async def sink(batch):
+            pass
+        asked.clear()
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        crawler = Crawler(cfg, Gazetteer(cfg["gazetteer"], VUGHT), sink, client, state=state)
+        stats = asyncio.run(crawler.run([SiteSeed("https://club.example/", source="config", local=True)]))
+        return stats, [p for p in asked if not p.endswith(".xml") and p != "/robots.txt"]
+
+    stats, pages = crawl()
+    assert sorted(pages) == ["/", "/geschiedenis", "/verborgen", "/vereniging"]  # also the page no link reaches
+    assert stats.sitemap_urls >= 1 and "https://club.example/verborgen" in state.pages
+
+    week = 8 * 24 * 3600  # a week later: every page is due again
+    for e in state.pages.values():
+        e["fetched"] -= week
+    stats, pages = crawl()
+    # only what the sitemap cannot vouch for is asked: the homepage, an overview, if it is one
+    assert [p for p in pages if p != "/"] == [] and stats.sitemap_unchanged == 3
+
+    lastmod["/vereniging"] = dt.datetime.now(dt.timezone.utc).isoformat()  # changed since
+    for e in state.pages.values():
+        e["fetched"] = time.time() - 3600  # an hour ago: by the revisit policy not due yet
+    stats, pages = crawl()
+    assert "/vereniging" in pages and "/geschiedenis" not in pages  # the changed page at once
+
+
+def test_lastmod_in_a_sitemap_is_read_as_a_moment():
+    from geofed.crawler.crawl import _lastmod
+    end_of_day = dt.datetime(2026, 12, 6, tzinfo=dt.timezone.utc).timestamp()
+    assert _lastmod("2026-12-05") == end_of_day                    # a date: the end of that day
+    assert _lastmod("2026-12-05T10:00:00Z") == dt.datetime(2026, 12, 5, 10, tzinfo=dt.timezone.utc).timestamp()
+    assert _lastmod("2026-12-05T11:00:00+01:00") == _lastmod("2026-12-05T10:00:00Z")
+    assert _lastmod("gisteren") is None and _lastmod(None) is None
