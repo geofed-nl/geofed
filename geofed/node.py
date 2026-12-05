@@ -19,7 +19,7 @@ import os
 import re
 import time
 import uuid
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -40,6 +40,7 @@ from .federation import AGGREGATOR, CRAWL, ROLES, Peer, Registry, role_of
 from .geocode import GEOCODERS, PDOK, ReverseGeocoder
 from .geo import BBox, Region
 from .missed import FEW, MissedLog
+from .system import info as system_info
 from .nodedb import NodeDB
 from .index import (BACKENDS, LINKS, PART, SPLIT_MIN_DF, STEM, LocalIndex, Stats, open_index, rescore, spelling_score,
                     split_candidates, split_compound, stem, tokenize)
@@ -340,6 +341,10 @@ class Node:
         self.sites = SiteManager(self, cfg.sites_file)
         self.sites.sync()  # the config's seeds into the list (once), and an entry for unclaimed documents
         self.missed = MissedLog(self.sites.db)  # the searches here that found nothing or little (missed.py)
+        # for the operator (system.py): since when, how many searches, their recent answer times
+        self.started = time.time()
+        self.counts: Counter[str] = Counter()
+        self.took: deque[float] = deque(maxlen=1000)
 
     @property
     def id(self) -> str:
@@ -771,6 +776,14 @@ class Node:
         not limited to an area, goes into the missed log (prev: the missed search before it)."""
         out = await self._cached_search(q, bbox, circle, near, half_life_km, k, timeout, kind, sort,
                                         upcoming, past_events, if_none_match)
+        self.counts["searches"] += 1
+        if out.get("not_modified"):
+            self.counts["not_modified"] += 1
+        elif out.get("cached"):
+            self.counts["cached"] += 1
+        else:
+            self.took.append(out["took_ms"])
+            self.counts["partial"] += bool(out.get("partial"))
         if q.strip() and not bbox and not circle and k >= FEW and not out.get("partial"):
             hits = out.get("hits")
             if hits is None:  # not modified: the answer the browser has is the cached one
@@ -1010,6 +1023,12 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     def reset_region():
         """Back to the original region (GEOFED_REGION), outline and name."""
         return node.area.reset()
+
+    @app.get("/admin/system", dependencies=ADMIN)
+    def system():
+        """Versions, storage, the process, searches since the start, the federation and the
+        crawls: for the operator (system.py)."""
+        return system_info(node)
 
     @app.get("/admin/missed", dependencies=ADMIN)
     def missed(days: int = Query(30, ge=1, le=30), limit: int = Query(100, ge=1, le=500)):

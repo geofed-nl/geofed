@@ -192,6 +192,7 @@ The boundary, OSM and Wikidata data are © OpenStreetMap contributors (ODbL) and
 | `GET /settings` / `PUT /settings` | the owner's contact details `{name, organisation, email, phone, website}` and the crawler's `user_agent` (empty: generated); `GET` also returns the `effective_user_agent` and where it comes from |
 | `GET /region` / `PUT /region` / `DELETE /region` | this node's own region: `{name, geojson, custom, vertices, polygons}`. `PUT {name?, geojson?}` renames and/or replaces the outline, checked first (polygons only, valid coordinates, at most 100 000 corners); `DELETE` returns to `GEOFED_REGION` |
 | `GET /contact` | public page: who runs this node, the User-Agent it crawls with, how to block it, and what the missed-search log counts |
+| `GET /admin/system` | for the operator (shown on **Instellingen → Systeem**): versions (geofed and the commit it was built from, Python, SQLite, libraries), storage (index backend, data dir and its files, documents), the process (uptime, memory, CPU time), searches since the start (how many from the result cache or `304`, median and p95 answer time), the federation (peers alive, children's p95) and, on a crawl node, websites, pages and running crawls |
 | `GET /admin/missed?days=30&limit=100` | the searches here that found fewer than 3 results in the last days: `{days, since, few, queries: [{query, searches, zero, next: [{query, times}]}]}`, those that found nothing most often first |
 | `GET /geo/reverse?lat=&lon=` | the street address at a spot, for showing where a site is. Looked up once (see `GEOFED_GEOCODER`: PDOK's Locatieserver in the Netherlands, else OpenStreetMap's Nominatim with the node's User-Agent, at most one request per second) and cached in the node database (an address for a year, "not found" for a week) |
 | `GET /geo/search?q=` | an address typed on the Sites page → matching spots inside this node's region (same services, rules and cache; also used for addresses found while crawling) |
@@ -261,6 +262,7 @@ Each node type has a ready-made repository with Docker Compose and automatic HTT
 | `GEOFED_NODE_PASSWORD` | – | for the command-line crawler: the password of the node it sends pages to |
 | `GEOFED_GOSSIP_INTERVAL` / `GEOFED_FAIL_AFTER` / `GEOFED_TIMEOUT` | 1 / 5 / 2 s | |
 | `GEOFED_RESULT_CACHE` | `256` | search answers kept in memory (see Result cache); `0` turns the cache off |
+| `GEOFED_COMMIT` | (set when the image is built) | the commit shown under Systeem; without it, asked of git in a checkout |
 
 ## Known limits and next steps
 
