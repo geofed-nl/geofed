@@ -40,7 +40,8 @@ from .federation import AGGREGATOR, CRAWL, ROLES, Peer, Registry, role_of
 from .geocode import GEOCODERS, PDOK, ReverseGeocoder
 from .geo import BBox, Region
 from .nodedb import NodeDB
-from .index import BACKENDS, LocalIndex, Stats, open_index, rescore, spelling_score, tokenize
+from .index import (BACKENDS, LINKS, PART, SPLIT_MIN_DF, STEM, LocalIndex, Stats, open_index, rescore, spelling_score,
+                    split_candidates, split_compound, stem, tokenize)
 from .latency import Latency
 from .membership import Membership, MembershipError
 from .places import PlaceList, PlacesError
@@ -218,6 +219,44 @@ def corrects(df_word: int, df_variant: int, min_df: int = FUZZY_MIN_DF, ratio: f
     return df_variant >= min_df and (df_word == 0 or df_variant >= ratio * df_word)
 
 
+# ---- word forms (see index.index_terms): what a query word also matches, at most at this weight
+STEM_WEIGHT = 0.9  # the same stem: markt ↔ markten, fiets ↔ fietsen
+JOIN_WEIGHT = 0.8  # two query words written as one: "kerst markt" → kerstmarkt
+PART_WEIGHT = 0.6  # inside a compound (markt in kerstmarkt), or a part of a query compound (kerstmarkt → kerst, markt)
+
+
+def form_candidates(terms: list[str]) -> set[str]:
+    """Every term word_forms may ask the document frequency of."""
+    out: set[str] = set()
+    for t in terms:
+        s = stem(t)
+        out |= {s, STEM + s, PART + s} | split_candidates(t)
+    for a, b in zip(terms, terms[1:]):
+        out |= {a + link + b for link in LINKS}
+    return out
+
+
+def word_forms(terms: list[str], df) -> dict[str, list[tuple[str, float]]]:
+    """Per query word the other forms it matches, with their weight: its stem as a word and as
+    a stem of other words, the compounds it is part of, the compound it makes with the next or
+    previous query word, and the parts of a query compound. Only forms that occur (df(term))."""
+    out: dict[str, dict[str, float]] = {t: {} for t in terms}
+    for t in out:
+        s = stem(t)
+        forms = {s: STEM_WEIGHT, STEM + s: STEM_WEIGHT, PART + s: PART_WEIGHT}
+        for p in split_compound(t, lambda x: df(x) >= SPLIT_MIN_DF) or ():
+            forms.setdefault(p, PART_WEIGHT)
+            forms.setdefault(STEM + stem(p), PART_WEIGHT)
+        out[t].update({f: w for f, w in forms.items() if f != t and df(f)})
+    for a, b in zip(terms, terms[1:]):
+        for link in LINKS:
+            if df(joined := a + link + b):
+                for t in (a, b):
+                    out[t][joined] = max(out[t].get(joined, 0.0), JOIN_WEIGHT)
+                break
+    return {t: sorted(fs.items()) for t, fs in out.items() if fs}
+
+
 KNOWN_BONUS = 2.3  # a spelling variant that is a name in the region (places, streets, sites): as if 10 times more common
 
 
@@ -229,7 +268,7 @@ def likely_first(word: str, variants: Iterable[str], df, known: Collection[str] 
 
 def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: Stats,
                  max_fuzzy: int = 3, max_compound: int = 5, rule: dict | None = None,
-                 known: Collection[str] = ()):
+                 known: Collection[str] = (), forms: dict[str, list[tuple[str, float]]] | None = None):
     """Turn each query term into a weighted group of alternatives.
 
     * Spelling variants for a word that occurs nowhere, or far less often than the variant
@@ -238,7 +277,8 @@ def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: S
       "zondag" also finds "adventszondag", "kamp" also "kampvught".
     Exact matches keep weight 1, so they still rank first. rule: corrects()'s thresholds (a
     crawl node passes LENIENT: only the whole tree knows how often a word occurs); known: the
-    region's names, preferred spelling variants (see likely_first).
+    region's names, preferred spelling variants (see likely_first); forms: other forms of the
+    word (word_forms). Scoring keeps every alternative below the word (index.weighted).
     Returns (groups, {term: [all variants used]}, {term: [spelling variants used]}).
     """
     df = lambda w: stats.df.get(w, 0)
@@ -250,6 +290,8 @@ def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: S
                              df, known)[:max_fuzzy]
         compound = by_df("compound")[:max_compound]
         g = [(t, 1.0)] + [(w, FUZZY_WEIGHT) for w in fuzzy] + [(w, COMPOUND_WEIGHT) for w in compound]
+        have = {w for w, _ in g}
+        g += [(f, w) for f, w in (forms or {}).get(t, ()) if f not in have]
         groups.append(g)
         if len(g) > 1:
             expanded[t] = [w for w, _ in g[1:]]
@@ -622,7 +664,7 @@ class Node:
         t0 = time.perf_counter()
         mine = {self.id}
         variants = self.index.variants(q.terms, mine) if q.expand else {}
-        extra = [v for vs in variants.values() for v in vs]
+        extra = [v for vs in variants.values() for v in vs] + (sorted(form_candidates(q.terms)) if q.expand else [])
         out = self.index.stats(list(q.terms) + extra, mine).to_dict()
         out["variants"] = variants
         out["nodes"] = {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1)}}
@@ -654,13 +696,16 @@ class Node:
         mine = {self.id}
         stats, groups, expanded, fuzzy = (Stats.from_dict(q.stats) if q.stats else None), q.groups, {}, {}
         known: list[str] = []
+        forms: dict[str, list[tuple[str, float]]] = {}
         if not two_phase:
             variants = self.index.variants(q.terms, mine) if q.terms else {}
-            stats = self.index.stats(list(q.terms) + [v for vs in variants.values() for v in vs], mine)
+            stats = self.index.stats(list(q.terms) + [v for vs in variants.values() for v in vs]
+                                     + sorted(form_candidates(q.terms)), mine)
+            forms = word_forms(q.terms, lambda w: stats.df.get(w, 0))  # stems, compounds and their parts
             names = self.places.known_words()  # place, street and site names: preferred corrections
             known = sorted({w for vs in variants.values() for w, kind in vs.items() if kind == "fuzzy" and w in names})
             # leniently: a variant in one document here may be in more elsewhere (the top decides)
-            groups, expanded, fuzzy = expand_query(q.terms, variants, stats, rule=LENIENT, known=known)
+            groups, expanded, fuzzy = expand_query(q.terms, variants, stats, rule=LENIENT, known=known, forms=forms)
         hits = self.index.search(
             q.terms, stats, owners=mine,
             bbox=BBox(*q.bbox) if q.bbox else None,
@@ -680,7 +725,9 @@ class Node:
                "nodes": {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1),
                                    "hits": len(hits)}}}
         if not two_phase:
-            out.update(stats=stats.to_dict(), expanded=expanded, fuzzy=fuzzy, known=known)
+            stats = Stats(stats.n_docs, stats.total_len, {t: n for t, n in stats.df.items() if n})  # what occurs
+            out.update(stats=stats.to_dict(), expanded=expanded, fuzzy=fuzzy, known=known,
+                       forms={t: [f for f, _ in fs] for t, fs in forms.items()})
         return out
 
     async def tree_search(self, q: InternalQuery) -> dict:
@@ -698,17 +745,17 @@ class Node:
         parts, nodes = await self._fan_out(q, "/internal/search")
         if two_phase:
             return {"hits": merge_hits([h for part in parts for h in part["hits"]], q.sort, q.k), "nodes": nodes}
-        stats, expanded, fuzzy, known = Stats(), {}, {}, set()
+        stats, expanded, fuzzy, forms, known = Stats(), {}, {}, {}, set()
         for part in parts:
             stats.merge(Stats.from_dict(part.get("stats") or {"n_docs": 0, "total_len": 0, "df": {}}))
             known.update(part.get("known") or [])
-            for key, into in (("expanded", expanded), ("fuzzy", fuzzy)):
+            for key, into in (("expanded", expanded), ("fuzzy", fuzzy), ("forms", forms)):
                 for t, ws in (part.get(key) or {}).items():
                     into[t] = list(dict.fromkeys(into.get(t, []) + ws))
         # leniently too: only the top has the whole tree's statistics
-        hits = rescored([h for part in parts for h in part["hits"]], q.terms, stats, fuzzy, rule=LENIENT)
+        hits = rescored([h for part in parts for h in part["hits"]], q.terms, stats, fuzzy, rule=LENIENT, forms=forms)
         return {"hits": merge_hits(hits, q.sort, q.k * OVERSAMPLE), "nodes": nodes,
-                "stats": stats.to_dict(), "expanded": expanded, "fuzzy": fuzzy, "known": sorted(known)}
+                "stats": stats.to_dict(), "expanded": expanded, "fuzzy": fuzzy, "forms": forms, "known": sorted(known)}
 
     RESULT_TTL = 300.0  # seconds: a cached answer is not kept longer than this in any case
 
@@ -756,7 +803,9 @@ class Node:
         expanded, spelling = summarize_expansion(terms, res.get("expanded", {}), res.get("fuzzy", {}), stats,
                                                  known=set(res.get("known") or []))
         # the last scoring: only the variants the whole tree settled on (its most common ones)
-        hits = merge_hits(rescored(res["hits"], terms, stats, res.get("fuzzy", {}), allow=expanded), sort, k)
+        forms = res.get("forms") or {}  # stems and compounds: always counted, never listed as "also looked for"
+        allow = {t: expanded.get(t, []) + forms.get(t, []) for t in terms}
+        hits = merge_hits(rescored(res["hits"], terms, stats, res.get("fuzzy", {}), allow=allow, forms=forms), sort, k)
         for h in hits:
             h.pop("_m", None)
         return {
@@ -771,21 +820,24 @@ class Node:
 
 
 def rescored(hits: list[dict], terms: list[str], stats: Stats, fuzzy: dict[str, list[str]],
-             allow: dict[str, list[str]] | None = None, rule: dict | None = None) -> list[dict]:
+             allow: dict[str, list[str]] | None = None, rule: dict | None = None,
+             forms: dict[str, list[str]] | None = None) -> list[dict]:
     """The hits scored again with these statistics. A spelling variant only counts where it
     corrects the word in them (see corrects): a crawl node without the word looked for its
     variants, but where the word itself is common elsewhere, that is what the query meant.
     allow (at the top): per word only the variants the whole tree settled on, as one
-    expansion for all would."""
+    expansion for all would; forms: the word forms used (word_forms), never skipped."""
     df = lambda w: stats.df.get(w, 0)
-    skip = [{v for v in fuzzy.get(t, []) if not corrects(df(t), df(v), **(rule or {}))} for t in terms]
+    forms = forms or {}
+    skip = [{v for v in fuzzy.get(t, []) if not corrects(df(t), df(v), **(rule or {}))} - set(forms.get(t, ()))
+            for t in terms]
     only = [{t, *allow.get(t, [])} for t in terms] if allow is not None else None
     out = []
     for h in hits:
         if "_m" not in h:
             out.append(h)
             continue
-        h["score"] = round(rescore(h, stats, skip, only), 6)
+        h["score"] = round(rescore(h, stats, skip, only, heads=terms), 6)
         if h["score"] > 0 or not terms:
             out.append(h)
     return out

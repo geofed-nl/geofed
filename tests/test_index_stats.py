@@ -50,8 +50,8 @@ def test_stats_do_not_depend_on_the_number_of_documents():
 
 def brute_variants(ix, terms, per_kind=10):
     """variants() the slow way: every indexed word, for every term."""
-    from geofed.index import _within_edits, sound_key, spelling_score
-    vocab = Counter(t for d in ix.docs.values() for t in d.tf)  # word: number of documents
+    from geofed.index import _within_edits, derived, sound_key, spelling_score
+    vocab = Counter(t for d in ix.docs.values() for t in d.tf if not derived(t))  # word: number of documents
     out = {}
     for t in set(terms):
         if len(t) < 4 or t.isdigit():

@@ -129,3 +129,18 @@ def test_an_sqlite_index_from_before_sound_keys_is_filed_under_them(tmp_path):
     assert ix.variants(["kagel"], None) == {}   # no deletion in common with "kachel": only its sound finds it
     db.close()
     assert SqliteIndex(str(tmp_path)).variants(["kagel"], None) == {"kagel": {"kachel": "fuzzy"}}
+
+
+def test_an_sqlite_index_from_before_word_forms_is_indexed_again(tmp_path):
+    from geofed.index_sqlite import SqliteIndex
+    ix = SqliteIndex(str(tmp_path))
+    ix.put_many([{"id": "m", "title": "Markten", "body": "markten"}], "vught")
+    assert ix.stats(["=markt"], None).df == {"=markt": 1}
+    db = ix._db()  # as an index of before: no stems, no flag
+    db.execute("DELETE FROM postings WHERE term IN (SELECT id FROM terms WHERE term LIKE '=%' OR term LIKE '+%')")
+    db.execute("DELETE FROM terms WHERE term LIKE '=%' OR term LIKE '+%'")
+    db.execute("DELETE FROM meta WHERE key = 'word_forms'")
+    db.close()
+    again = SqliteIndex(str(tmp_path))
+    assert again.stats(["=markt", "markten"], None).df == {"=markt": 1, "markten": 1}
+    assert set(again.docs) == {"m"}
