@@ -116,6 +116,7 @@ class RegionIn(BaseModel):
 
 class Gossip(BaseModel):
     peers: list[dict]
+    sender: str = ""  # the address of the node gossiping: it holds the outlines it tells about
 
 
 # ---------------------------------------------------------------- config
@@ -219,6 +220,7 @@ class Node:
         self.domain = Domain(cfg.domain, cfg.url, cfg.node_id)
         self.admin = Admin(cfg.admin_file, public=self.domain.enabled, env_password=os.environ.get("GEOFED_ADMIN_PASSWORD"))
         self.registry = Registry(Peer(cfg.node_id, cfg.url, cfg.region, role=cfg.role), cfg.fail_after)
+        self._outlines: asyncio.Task | None = None  # fetching the outlines gossip says changed
         self.registry.accept = self.domain.accepts  # gossip only from names under the domain
         self.area = AreaStore(self, cfg.region_override_file)  # may replace cfg.region
         self.children = ChildManager(self, cfg.children_file if cfg.role == "aggregator" else None,
@@ -269,6 +271,8 @@ class Node:
                     if parent and parent not in targets:
                         targets.append(parent)  # keep the parent informed, so it sees the request
                     await asyncio.gather(*(self._gossip_with(u) for u in targets if u != self.cfg.url))
+                    if not (self._outlines and not self._outlines.done()):
+                        self._outlines = asyncio.create_task(self._fetch_outlines())
                     if not self.is_leaf:
                         self.children.admit_by_name()
             except Exception:  # never let the loop die
@@ -278,10 +282,25 @@ class Node:
     async def _gossip_with(self, url: str) -> None:
         try:
             r = await self.http.post(f"{url}/federation/gossip",
-                                     json={"peers": self.registry.snapshot()}, timeout=1.0)
-            self.registry.merge(r.json()["peers"])
+                                     json={"peers": self.registry.snapshot(), "sender": self.cfg.url}, timeout=1.0)
+            self.registry.merge(r.json()["peers"], source=url)
         except Exception:
             pass  # unreachable peers simply stop advancing their heartbeat
+
+    async def _fetch_outlines(self, at_once: int = 5) -> None:
+        """The outlines gossip says have changed (or never arrived): from the peer itself, else
+        from the node that told us about it. A failure waits a while before the next try."""
+        async def one(p) -> None:
+            for base in dict.fromkeys(u for u in (p.url, p.source) if u and u != self.cfg.url):
+                try:
+                    r = await self.http.get(f"{base}/federation/region/{p.id}", timeout=3.0)
+                    if r.status_code == 200 and r.json().get("region_v") == p.region_v:
+                        p.set_region(Region(r.json()["region"]))
+                        return
+                except Exception:
+                    continue
+            p.retry_at = time.monotonic() + 30
+        await asyncio.gather(*(one(p) for p in self.registry.outdated()[:at_once]))
 
     # ---- writes -------------------------------------------------------
     # A gemeente node indexes only what lies in its own gemeente; it does not pass documents on
@@ -638,14 +657,24 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     # -- federation
     @app.get("/federation/peers")
-    def peers():
+    def peers(outlines: bool = True):
+        """Every known peer; outlines=false leaves out the outlines (each has region_v: fetch one
+        from /federation/region/{id} when it changes)."""
         return {"self": node.id, "peers": [
-            {**p.to_dict(), "alive": node.registry.is_alive(p)}
+            {**(p.to_dict() if outlines else p.to_digest()), "alive": node.registry.is_alive(p)}
             for p in node.registry.peers.values()]}
+
+    @app.get("/federation/region/{pid}")
+    def peer_region(pid: str):
+        """The outline of a peer, as held here (this node's own, or one fetched before)."""
+        p = node.registry.peers.get(pid)
+        if p is None or not p.outline_v:
+            raise HTTPException(404, f"no outline of {pid!r} here")
+        return {"id": p.id, "region_v": p.outline_v, "region": p.region.geojson}
 
     @app.post("/federation/gossip")
     def gossip(g: Gossip):
-        node.registry.merge(g.peers)
+        node.registry.merge(g.peers, source=g.sender)
         return {"peers": node.registry.snapshot()}
 
     # -- the gemeente's place names (places.py): which articles of general websites count

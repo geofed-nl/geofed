@@ -114,7 +114,7 @@ class AreaStore:
 
     def _apply(self, region: Region) -> None:
         self.node.cfg.region = region
-        self.node.registry.me.region = region  # gossip passes it on
+        self.node.registry.me.set_region(region)  # a new version: gossip tells, the others fetch it
 
     def info(self) -> dict:
         r = self.node.cfg.region
