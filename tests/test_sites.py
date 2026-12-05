@@ -513,3 +513,57 @@ def test_a_certificate_for_the_other_name_crawls_that_name(node):
     site = _crawl_with(node, neither, "https://repair.example/")
     assert site["state"] == "error" and "hoort niet bij repair.example" in site["error"]
     assert "Ook www.repair.example lukt niet" in site["error"] and "notice" not in site
+
+
+def test_visitors_propose_websites_and_the_operator_decides(tmp_path, monkeypatch):
+    from geofed import sites as sites_module
+    from geofed.node import create_app
+    for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_URL": "http://vught",
+                 "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"), "GEOFED_DATA_DIR": str(tmp_path)}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(sites_module, "PROPOSALS_PER_HOUR", 3)
+    app = create_app(Config())
+    node = app.state.node
+    asked = []
+    node.sites.client_factory = lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: asked.append(str(r.url)) or httpx.Response(404)))
+
+    async def go():
+        node.http = httpx.AsyncClient()
+        out = {}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://vught") as c:
+            node.admin.set_password("geheim wachtwoord")
+            op = {"Authorization": "Bearer geheim wachtwoord"}
+            add = lambda body: c.post("/regions/vught/sites/proposals", json=body)
+            out["first"] = (await add({"url": "Repaircafevught.nl", "name": "Repair Café",
+                                       "note": "elke eerste zaterdag in de bieb"})).json()
+            out["again"] = (await add({"url": "https://repaircafevught.nl/agenda", "note": "ook op de markt"})).json()
+            out["bot"] = (await add({"url": "spam.example", "website": "http://spam.example"})).json()
+            out["bad"] = [(await add({"url": u})).status_code for u in ("localhost", "http://10.0.0.1/", "geen adres")]
+            await c.post("/regions/vught/sites", json={"url": "www.bieb.example", "crawl": False}, headers=op)
+            out["listed"] = (await add({"url": "bieb.example"})).json()
+            await c.post("/regions/vught/sites/suggestions/dismiss", json={"host": "nee.example"}, headers=op)
+            out["dismissed"] = (await add({"url": "nee.example"})).json()
+            out["more"] = [(await add({"url": f"site{i}.example"})).status_code for i in range(3)]
+            out["public"] = (await c.get("/regions/vught/sites")).json()["suggestions"]
+            out["operator"] = (await c.get("/regions/vught/sites", headers=op)).json()["suggestions"]
+            await c.post("/regions/vught/sites", json={"url": "repaircafevught.nl", "crawl": False}, headers=op)
+            out["after"] = [x["host"] for x in (await c.get("/regions/vught/sites", headers=op)).json()["suggestions"]]
+        await node.http.aclose()
+        return out
+
+    out = asyncio.run(go())
+    assert out["first"] == {"status": "received", "host": "repaircafevught.nl"} and out["again"]["status"] == "received"
+    assert out["bot"]["status"] == "received" and out["bad"] == [400, 400, 400]
+    assert out["listed"]["status"] == "listed" and out["dismissed"]["status"] == "received"
+    assert out["more"] == [200, 200, 429]       # 3 an hour: repaircafe, site0, site1, then busy
+    rc = next(x for x in out["operator"] if x["host"] == "repaircafevught.nl")
+    assert out["operator"][0]["host"] == "repaircafevught.nl"   # proposed by visitors: first
+    assert rc["visitor"]["times"] == 2 and rc["visitor"]["name"] == "Repair Café"
+    assert rc["visitor"]["notes"] == ["elke eerste zaterdag in de bieb", "ook op de markt"]
+    pub = next(x for x in out["public"] if x["host"] == "repaircafevught.nl")
+    assert "notes" not in pub["visitor"]                          # notes only for the operator
+    hosts = {x["host"] for x in out["operator"]}
+    assert not hosts & {"spam.example", "nee.example", "bieb.example", "site2.example"}
+    assert "repaircafevught.nl" not in out["after"]               # added: no longer a suggestion
+    assert not asked                                               # nothing fetched on a visitor's word
