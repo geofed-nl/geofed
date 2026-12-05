@@ -159,3 +159,47 @@ def test_a_gossip_tick_does_not_walk_all_documents():
 
     small, large = per_tick(2_000), per_tick(50_000)
     assert large < 3 * small + 0.0002  # 25 times the documents; before, also 25 times the time
+
+
+def test_a_small_box_only_touches_documents_near_it():
+    from geofed.geo import BBox, haversine_km
+    rnd = random.Random(11)
+    ix = LocalIndex()
+    words = ["kermis", "markt", "koor", "fiets", "molen"]
+    for i in range(20_000):  # spread over a gemeente of about 15 x 10 km; some without a position
+        doc = {"id": str(i), "title": rnd.choice(words), "body": rnd.choice(words)}
+        if i % 10:
+            doc["location"] = {"lat": rnd.uniform(51.60, 51.70), "lon": rnd.uniform(5.20, 5.40)}
+        ix.put(doc, "vught")
+    for i in range(0, 20_000, 7):
+        ix.delete(str(i))
+    assert ix.unlocated == {i for i, d in ix.docs.items() if not d.has_location}
+
+    small = BBox(5.30, 51.650, 5.31, 51.656)  # about 700 x 650 m
+    touched = ix._geo_candidates(small)
+    assert len(touched) < len(ix.docs) / 50 and touched >= {
+        i for i, d in ix.docs.items() if d.has_location and small.contains(d.lon, d.lat)}
+
+    def brute(terms, bbox, circle, area_in):
+        out = set()
+        for i, d in ix.docs.items():
+            if terms and not any(t in d.tf for t in terms):
+                continue
+            if not d.has_location:
+                if area_in:
+                    out.add(i)
+                continue
+            if bbox and not bbox.contains(d.lon, d.lat):
+                continue
+            if circle and haversine_km(circle[0], circle[1], d.lat, d.lon) > circle[2]:
+                continue
+            out.add(i)
+        return out
+
+    big = BBox(4.0, 51.0, 6.0, 52.0)
+    for terms in ([], ["kermis"], ["kermis", "koor"]):
+        for bbox, circle in ((small, None), (big, None), (None, (51.65, 5.3, 0.5)), (None, (51.65, 5.3, 30))):
+            for area_in in (False, True):
+                got = {h["id"] for h in ix.search(terms, None, bbox=bbox, circle=circle, k=100_000,
+                                                  area_in=area_in, past_events=True)}
+                assert got == brute(terms, bbox, circle, area_in), (terms, bbox, circle, area_in)

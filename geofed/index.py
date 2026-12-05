@@ -54,7 +54,7 @@ def freshness(data: dict, today: dt.date) -> float:
         if start:
             return 1 + FRESH_BOOST * 0.5 ** (max((start - today).days, 0) / FRESH_HALF_LIFE_DAYS)
     return 1.0
-GRID_DEG = 1.0  # spatial grid cell size in degrees
+GRID_DEG = 0.01  # spatial grid cell size in degrees: about 1.1 x 0.7 km here
 
 
 def _within_edits(a: str, b: str, maxd: int) -> bool:
@@ -319,7 +319,8 @@ class LocalIndex:
     def __init__(self, data_dir: str | None = None):
         self.docs: dict[str, Doc] = {}
         self.postings: dict[str, set[str]] = defaultdict(set)
-        self.grid: dict[tuple[int, int], set[str]] = defaultdict(set)
+        self.grid: dict[tuple[int, int], set[str]] = defaultdict(set)  # only cells with documents
+        self.unlocated: set[str] = set()  # documents about the owner's whole area
         self.n_docs: Counter[str] = Counter()     # per owner, kept up to date by _put and _delete,
         self.total_len: Counter[str] = Counter()  # so statistics never walk all documents
         self.vocab = _Vocabulary()                # for query expansion
@@ -400,6 +401,8 @@ class LocalIndex:
         if d.has_location:
             self.grid[_cell(lat, lon)].add(d.id)
             self.extents[owner].add(lat, lon)
+        else:
+            self.unlocated.add(d.id)
 
     def _delete(self, doc_id: str) -> bool:
         d = self.docs.pop(doc_id, None)
@@ -417,8 +420,14 @@ class LocalIndex:
                     del self.postings[t]
                     self.vocab.remove(t)
         if d.has_location:
-            self.grid[_cell(d.lat, d.lon)].discard(doc_id)
+            cell = self.grid.get(_cell(d.lat, d.lon))
+            if cell is not None:
+                cell.discard(doc_id)
+                if not cell:
+                    del self.grid[_cell(d.lat, d.lon)]
             self.extents[d.owner].remove(d.lat, d.lon)
+        else:
+            self.unlocated.discard(doc_id)
         return True
 
     # ---- introspection -----------------------------------------------
@@ -485,21 +494,22 @@ class LocalIndex:
             return out
 
     # ---- search ------------------------------------------------------
-    def _unlocated(self) -> set[str]:
-        return {i for i, d in self.docs.items() if not d.has_location}
-
-    def _geo_candidates(self, bbox: BBox) -> set[str]:
+    def _geo_candidates(self, bbox: BBox, limit: int | None = None) -> set[str] | None:
+        """Located documents in the grid cells the box touches (search checks the exact box).
+        With a limit: None as soon as there would be more than that, then the caller's own
+        (smaller) candidates are cheaper to check one by one."""
         lat0, lon0 = _cell(bbox.min_lat, bbox.min_lon)
         lat1, lon1 = _cell(bbox.max_lat, bbox.max_lon)
-        if (lat1 - lat0 + 1) * (lon1 - lon0 + 1) > len(self.grid):
-            ids: set[str] = set()
-            for s in self.grid.values():
-                ids |= s
-            return ids
+        if (lat1 - lat0 + 1) * (lon1 - lon0 + 1) > len(self.grid):  # a big box: walk the filled cells
+            cells = (s for (a, o), s in self.grid.items() if lat0 <= a <= lat1 and lon0 <= o <= lon1)
+        else:
+            cells = (self.grid[c] for c in ((a, o) for a in range(lat0, lat1 + 1)
+                                             for o in range(lon0, lon1 + 1)) if c in self.grid)
         out: set[str] = set()
-        for a in range(lat0, lat1 + 1):
-            for o in range(lon0, lon1 + 1):
-                out |= self.grid.get((a, o), set())
+        for s in cells:
+            out |= s
+            if limit is not None and len(out) > limit:
+                return None
         return out
 
     def search(self, terms: list[str], stats: Stats | None, *, owners: set[str] | None = None,
@@ -539,9 +549,11 @@ class LocalIndex:
                 for t in terms:
                     cand |= self.postings.get(t, set())
                 if bbox:
-                    cand &= self._geo_candidates(bbox) | (self._unlocated() if area_in else set())
+                    near_box = self._geo_candidates(bbox, limit=len(cand))
+                    if near_box is not None:  # else fewer to check by word than by place
+                        cand &= near_box | (self.unlocated if area_in else set())
             elif bbox:
-                cand = self._geo_candidates(bbox) | (self._unlocated() if area_in else set())
+                cand = self._geo_candidates(bbox) | (self.unlocated if area_in else set())
             else:
                 cand = set(self.docs)
 
