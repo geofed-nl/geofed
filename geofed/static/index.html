@@ -140,7 +140,7 @@
     main, body.v-sites main, body.v-contact main { grid-template-columns:minmax(0, 1fr); padding:14px 16px 48px; margin-left:0 !important }
     .top { padding-left:16px; padding-right:16px } .nav { flex-wrap:wrap }
     body.home .nav { position:static; justify-content:center }
-    .side, .onmap, .admin, .manage, .lock-note, .setup, #nav-settings, #nav-login { display:none !important }
+    #s-tabs, .side, .onmap, .admin, .manage, .lock-note, .setup, #nav-settings, #nav-login { display:none !important }
     .s-layout { grid-template-columns:minmax(0, 1fr) }
   }
   .s-main { container-type:inline-size; min-width:0 }
@@ -151,6 +151,11 @@
   .stable { display:grid; column-gap:16px;
     grid-template-columns:minmax(180px, 2.2fr) max-content max-content max-content minmax(120px, 1.6fr) max-content }
   .stable-head, .srow.site { grid-column:1 / -1; display:grid; grid-template-columns:subgrid; row-gap:2px; align-items:center }
+  .stabs .n { color:var(--mute); font-size:12px; margin-left:3px } .stabs .n:empty { display:none }
+  .stable.t-sugg, .stable.t-ex { grid-template-columns:minmax(160px, 1.2fr) minmax(0, 2fr) max-content max-content }
+  .stable-head .th { background:none; border:0; padding:0; color:inherit; font:inherit; letter-spacing:inherit; text-transform:inherit; cursor:pointer; text-align:left }
+  .stable-head .th:hover, .stable-head .th.on { color:var(--ink) }
+  .c-clip { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
   .stable-head { font-size:10.5px; text-transform:uppercase; letter-spacing:.05em; color:var(--mute); padding:8px 6px; border-bottom:1px solid var(--line) }
   .srow.site { padding:7px 6px; border-top:0; border-bottom:1px solid var(--line); font-size:13px }
   .srow.site:hover { background:rgba(255,255,255,.025) }
@@ -407,6 +412,7 @@
       <div class="meta" id="s-msg" style="margin-top:12px"></div>
       </div>
       <div class="s-main">
+        <nav class="types stabs" id="s-tabs" hidden><a data-tab="sites" class="on">Crawllijst <span class="n" id="t-sites"></span></a><a data-tab="sugg" class="manage">Voorgestelde websites <span class="n" id="t-sugg"></span></a><a data-tab="ex" class="manage">Uitgesloten <span class="n" id="t-ex"></span></a></nav>
         <div class="slist-head" id="s-head" hidden>
           <h3 id="s-count"></h3>
           <button class="sec admin" id="s-all">Alles indexeren</button>
@@ -1353,22 +1359,75 @@ function siteRow(s) {
   </div>`;
 }
 
-// paging: the filter first, then pages of sitePageSize; the page survives the refreshes during a crawl
-let sitePage = 0, sitePageSize = +(localStorage.getItem("sitePageSize") || 10), lastSites = [], lastExcluded = [], lastSuggestions = [];
-$("s-filter").addEventListener("input", () => { sitePage = 0; editing = null; renderSites(lastSites, lastExcluded, true); });
-function pager(page, pages, from, to, total) {
+// three lists in tabs (the crawl list, suggested and excluded websites), each sorted by a column
+// and in pages; the filter works on all three. Page and sort survive the refreshes during a crawl.
+let lastSites = [], lastExcluded = [], lastSuggestions = [], siteTab = "sites";
+const SIZE_KEY = { sites: "sitePageSize", sugg: "suggPageSize", ex: "exPageSize" };
+const LISTS = {
+  sites: { page: 0, sort: "name", dir: 1 },
+  sugg: { page: 0, sort: "links", dir: -1 },
+  ex: { page: 0, sort: "at", dir: -1 },
+};
+for (const n in LISTS) LISTS[n].size = +(localStorage.getItem(SIZE_KEY[n]) || 10);
+const SORT_KEYS = {
+  sites: { name: s => (s.name || s.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), state: s => STATE_NL[s.state] || s.state,
+           pages: s => s.doc_count || 0, crawled: s => s.last_crawl || 0,
+           settings: s => `${s.local === false ? 1 : 0} ${(s.types || []).join(",")}` },
+  sugg: { host: x => x.host, from: x => x.from.length, links: x => x.links },
+  ex: { name: e => (e.name || e.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), url: e => e.url, at: e => e.at || 0 },
+};
+const DESC_FIRST = new Set(["pages", "crawled", "from", "links", "at"]);  // numbers and dates: highest first
+function sortList(name, items) {
+  const L = LISTS[name], key = SORT_KEYS[name][L.sort] || Object.values(SORT_KEYS[name])[0];
+  return [...items].sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * L.dir; });
+}
+function th(name, key, label) {
+  const L = LISTS[name], on = L.sort === key;
+  return `<button class="th${on ? " on" : ""}" data-list="${name}" data-sort="${key}" title="sorteren op ${esc(label.toLowerCase())}">${esc(label)}${on ? (L.dir > 0 ? " ▲" : " ▼") : ""}</button>`;
+}
+function inPages(name, items) {
+  const L = LISTS[name], pages = Math.max(1, Math.ceil(items.length / L.size));
+  L.page = Math.min(Math.max(0, L.page), pages - 1);
+  const from = L.page * L.size, slice = items.slice(from, from + L.size);
+  return { slice, pager: pager(name, L.page, pages, from + 1, from + slice.length, items.length) };
+}
+$("s-filter").addEventListener("input", () => { for (const n in LISTS) LISTS[n].page = 0; editing = null; renderSites(lastSites, lastExcluded, true); });
+document.querySelectorAll("#s-tabs a").forEach(a => a.addEventListener("click", () => {
+  siteTab = a.dataset.tab; editing = null; renderSites(lastSites, lastExcluded, true);
+}));
+function pager(name, page, pages, from, to, total) {
   if (total <= 10) return "";
   const nums = [];
   for (let i = 0; i < pages; i++)
     if (i === 0 || i === pages - 1 || Math.abs(i - page) <= 1) nums.push(i);
     else if (nums.at(-1) !== "…") nums.push("…");
   return `<div class="spager">
-    <button class="sec" data-page="${page - 1}" ${page === 0 ? "disabled" : ""}>‹ Vorige</button>
+    <button class="sec" data-list="${name}" data-page="${page - 1}" ${page === 0 ? "disabled" : ""}>‹ Vorige</button>
     ${nums.map(i => i === "…" ? `<span class="gap">…</span>`
-      : `<button class="sec${i === page ? " on" : ""}" data-page="${i}" ${i === page ? 'aria-current="page"' : ""}>${i + 1}</button>`).join("")}
-    <button class="sec" data-page="${page + 1}" ${page >= pages - 1 ? "disabled" : ""}>Volgende ›</button>
+      : `<button class="sec${i === page ? " on" : ""}" data-list="${name}" data-page="${i}" ${i === page ? 'aria-current="page"' : ""}>${i + 1}</button>`).join("")}
+    <button class="sec" data-list="${name}" data-page="${page + 1}" ${page >= pages - 1 ? "disabled" : ""}>Volgende ›</button>
     <span class="f">${from}–${to} van ${total}</span>
-    <label class="f">per pagina <select id="s-size">${[10, 20, 50, 100].map(n => `<option ${n === sitePageSize ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+    <label class="f">per pagina <select class="psize" data-list="${name}">${[10, 20, 50, 100].map(n => `<option ${n === LISTS[name].size ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+  </div>`;
+}
+function suggRow(x) {
+  const from = x.from.join(", ");
+  return `<div class="srow site">
+    <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.host)}</a></div></div>
+    <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
+    <div class="c-num">${x.links}</div>
+    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}">Toevoegen…</button>
+      <button class="sec" data-dismiss="${esc(x.host)}">Negeren</button></div>
+  </div>`;
+}
+function exRow(e) {
+  const at = e.at ? new Date(e.at * 1000).toLocaleString(LOCALE, { dateStyle: "short", timeStyle: "short" }) : "";
+  return `<div class="srow site">
+    <div class="c-name"><div class="t">${esc(e.name || e.url.replace(/^https?:\/\//, ""))}</div></div>
+    <div class="c-mute c-clip" title="${esc(e.url)}">${esc(e.url)}${e.scope ? " · alleen " + esc(e.scope) : ""}</div>
+    <div class="c-mute">${esc(at)}</div>
+    <div class="acts admin"><button class="sec" data-include="${esc(e.url)}">Weer toestaan</button>
+      <button class="sec danger" data-forget="${esc(e.url)}">Definitief verwijderen</button></div>
   </div>`;
 }
 
@@ -1377,41 +1436,56 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   lastSites = sites; lastExcluded = excluded; lastSuggestions = suggestions;
   if (editing && !force && list.querySelector(".sedit")) return;  // don't wipe an open edit form
   const busy = sites.filter(s => s.state === "crawling" || s.state === "queued").length;
-  $("s-head").hidden = false;
   const q = $("s-filter").value.trim().toLowerCase();
-  const shown = q ? sites.filter(s => `${s.name} ${s.url} ${(s.types || []).map(t => SITE_TYPES[t]?.[0] || t).join(" ")}`.toLowerCase().includes(q)) : sites;
-  const pages = Math.max(1, Math.ceil(shown.length / sitePageSize));
-  sitePage = Math.min(Math.max(0, sitePage), pages - 1);
-  const from = sitePage * sitePageSize, slice = shown.slice(from, from + sitePageSize);
-  $("s-count").textContent = q ? `${shown.length} van ${sites.length} websites` : `${sites.length} website${sites.length === 1 ? "" : "s"}`;
-  $("s-all").hidden = !sites.length; $("s-all").disabled = busy === sites.length;
-  $("s-busy").textContent = busy ? `${busy} bezig` : "";
-  const head = sites.length ? `<div class="stable-head"><div>Website</div><div>Status</div><div>Pagina’s</div><div>Geïndexeerd</div><div>Instellingen</div><div></div></div>` : "";
-  const rows = !sites.length ? `<div class="f">Nog geen websites in de lijst.</div>`
-    : !shown.length ? `<div class="f">Geen websites gevonden voor “${esc(q)}”.</div>`
-    : `<div class="stable">${head}${slice.map(siteRow).join("")}</div>` +
-      pager(sitePage, pages, from + 1, from + slice.length, shown.length);
-  const ex = excluded.length ? `<h3 class="sgroup">Uitgesloten <span class="n">${excluded.length}</span></h3>
-      <div class="hint">Verwijderd uit de lijst: hun pagina’s worden niet meer geïndexeerd, ook niet vanaf de commandoregel. <b>Weer toestaan</b> zet een site terug in de lijst met zijn oude instellingen; <b>Definitief verwijderen</b> vergeet hem helemaal.</div>` +
-      excluded.map(e => `<div class="srow ex"><div class="t">${esc(e.name || e.url.replace(/^https?:\/\//, ""))}</div>
-        <div class="u">${esc(e.url)}${e.scope ? " · alleen " + esc(e.scope) : ""}</div>
-        <button class="sec admin" data-include="${esc(e.url)}">Weer toestaan</button>
-        <button class="sec danger admin" data-forget="${esc(e.url)}">Definitief verwijderen</button></div>`).join("") : "";
-  const sg = suggestions.length ? `<h3 class="sgroup">Voorgestelde websites <span class="n">${suggestions.length}</span></h3>
-      <div class="hint">Websites waar de lokale websites naar linken. Ze worden niet gecrawld: voeg ze toe als ze bij deze gemeente horen, of negeer ze.</div>` +
-      suggestions.map(x => `<div class="sugg"><div><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.host)}</a></div>
-        <div class="u">gelinkt vanaf ${x.from.map(esc).join(", ")} · ${x.links} link${x.links === 1 ? "" : "s"}</div></div>
-        <button class="sec admin" data-suggest="${esc(x.url)}">Toevoegen…</button>
-        <button class="sec admin" data-dismiss="${esc(x.host)}">Negeren</button></div>`).join("") : "";
-  // suggested and excluded websites only matter to whoever manages the node: not on a phone
-  list.innerHTML = rows + (sg + ex ? `<div class="manage">${sg}${ex}</div>` : "");
+  const match = text => !q || text.toLowerCase().includes(q);
+  const lists = {
+    sites: sites.filter(s => match(`${s.name} ${s.url} ${(s.types || []).map(t => SITE_TYPES[t]?.[0] || t).join(" ")}`)),
+    sugg: suggestions.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")}`)),
+    ex: excluded.filter(e => match(`${e.name || ""} ${e.url}`)),
+  };
+  const totals = { sites: sites.length, sugg: suggestions.length, ex: excluded.length };
+  if (siteTab !== "sites" && !totals[siteTab]) siteTab = "sites";  // its last entry went
+  $("s-head").hidden = false;
+  $("s-tabs").hidden = !totals.sugg && !totals.ex;
+  for (const n in LISTS) {
+    $("t-" + n).textContent = q ? `${lists[n].length}/${totals[n]}` : totals[n] || "";
+    document.querySelector(`#s-tabs a[data-tab="${n}"]`).hidden = n !== "sites" && !totals[n];
+  }
+  document.querySelectorAll("#s-tabs a").forEach(a => a.classList.toggle("on", a.dataset.tab === siteTab));
+  const shown = lists[siteTab], noun = { sites: "website", sugg: "voorgestelde website", ex: "uitgesloten website" }[siteTab];
+  const count = totals[siteTab];
+  $("s-count").textContent = q ? `${shown.length} van ${count} ${noun}s` : `${count} ${noun}${count === 1 ? "" : "s"}`;
+  $("s-all").hidden = siteTab !== "sites" || !sites.length; $("s-all").disabled = busy === sites.length;
+  $("s-busy").textContent = siteTab === "sites" && busy ? `${busy} bezig` : "";
+  const { slice, pager: pg } = inPages(siteTab, sortList(siteTab, shown));
+  const empty = !count ? `<div class="f">Nog geen websites in de lijst.</div>`
+    : !shown.length ? `<div class="f">Geen ${noun}s gevonden voor “${esc(q)}”.</div>` : "";
+  let html;
+  if (siteTab === "sites") {
+    const head = `<div class="stable-head">${th("sites", "name", "Website")}${th("sites", "state", "Status")}${th("sites", "pages", "Pagina’s")}${th("sites", "crawled", "Geïndexeerd")}${th("sites", "settings", "Instellingen")}<div></div></div>`;
+    html = empty || `<div class="stable">${head}${slice.map(siteRow).join("")}</div>` + pg;
+  } else if (siteTab === "sugg") {
+    const head = `<div class="stable-head">${th("sugg", "host", "Website")}${th("sugg", "from", "Gelinkt vanaf")}${th("sugg", "links", "Links")}<div></div></div>`;
+    html = `<div class="hint">Websites waar de lokale websites naar linken. Ze worden niet gecrawld: voeg ze toe als ze bij deze gemeente horen, of negeer ze.</div>` +
+      (empty || `<div class="stable t-sugg">${head}${slice.map(suggRow).join("")}</div>` + pg);
+  } else {
+    const head = `<div class="stable-head">${th("ex", "name", "Website")}${th("ex", "url", "Adres")}${th("ex", "at", "Uitgesloten op")}<div></div></div>`;
+    html = `<div class="hint">Verwijderd uit de lijst: hun pagina’s worden niet meer geïndexeerd, ook niet vanaf de commandoregel. <b>Weer toestaan</b> zet een site terug in de lijst met zijn oude instellingen; <b>Definitief verwijderen</b> vergeet hem helemaal.</div>` +
+      (empty || `<div class="stable t-ex">${head}${slice.map(exRow).join("")}</div>` + pg);
+  }
+  list.innerHTML = html;
+  list.querySelectorAll("[data-sort]").forEach(b => b.onclick = () => {
+    const L = LISTS[b.dataset.list], key = b.dataset.sort;
+    if (L.sort === key) L.dir = -L.dir; else { L.sort = key; L.dir = DESC_FIRST.has(key) ? -1 : 1; }
+    L.page = 0; editing = null; renderSites(lastSites, lastExcluded, true);
+  });
   list.querySelectorAll("[data-suggest]").forEach(b => b.onclick = () => {
     $("s-url").value = b.dataset.suggest; $("s-name").value = "";
     $("s-form").scrollIntoView({ behavior: "smooth", block: "start" }); $("s-name").focus();
     msg("Kies de bron en het soort website, en klik Toevoegen & indexeren.", "");
   });
   list.querySelectorAll("[data-same]").forEach(a => a.onclick = () => {  // show the other one
-    $("s-filter").value = a.dataset.same; sitePage = 0; renderSites(lastSites, lastExcluded, true);
+    $("s-filter").value = a.dataset.same; LISTS.sites.page = 0; renderSites(lastSites, lastExcluded, true);
   });
   list.querySelectorAll("[data-dismiss]").forEach(b => b.onclick = async () => {
     await fetch(`/regions/${encodeURIComponent(region)}/sites/suggestions/dismiss`, {
@@ -1419,13 +1493,14 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     loadSites();
   });
   list.querySelectorAll("[data-page]").forEach(b => b.onclick = () => {
-    sitePage = +b.dataset.page; editing = null; renderSites(lastSites, lastExcluded, true);
-    $("s-head").scrollIntoView({ block: "nearest" });
+    LISTS[b.dataset.list].page = +b.dataset.page; editing = null; renderSites(lastSites, lastExcluded, true);
+    $("s-tabs").scrollIntoView({ block: "nearest" });
   });
-  if ($("s-size")) $("s-size").onchange = () => {
-    sitePageSize = +$("s-size").value; localStorage.setItem("sitePageSize", sitePageSize);
-    sitePage = 0; renderSites(lastSites, lastExcluded, true);
-  };
+  list.querySelectorAll(".psize").forEach(sel => sel.onchange = () => {
+    const L = LISTS[sel.dataset.list];
+    L.size = +sel.value; localStorage.setItem(SIZE_KEY[sel.dataset.list], L.size);
+    L.page = 0; renderSites(lastSites, lastExcluded, true);
+  });
   $("s-all").onclick = async () => {
     const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/crawl`, { method: "POST" });
     const r = await res.json();
