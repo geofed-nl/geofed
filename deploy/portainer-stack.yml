@@ -6,6 +6,10 @@
 #   NEDERLAND_PASSWORD       admin passwords, at least 10 characters each
 #   NOORD_BRABANT_PASSWORD
 #   VUGHT_PASSWORD
+#   GEOFED_INDEX             optional: sqlite for Vught's index on disk (default memory)
+#
+# These only fill in the ${...} below: a container gets just what its service lists under
+# environment, so a new setting needs a line there too.
 #
 # Then add a proxy host in Nginx Proxy Manager for each name, forwarding to the
 # alias on port 8000, with a Let's Encrypt certificate and Force SSL:
@@ -24,7 +28,7 @@ version: "3.8"
 x-node: &node
   image: ghcr.io/geofed-nl/geofed:latest
   deploy:
-    replicas: 1                       # one node = one process: its index lives in memory
+    replicas: 1                       # one node = one process: one writer of its data
     restart_policy: { condition: any, delay: 5s }
     placement: { constraints: ["node.role == manager"] }
     update_config: { order: stop-first }   # never two copies writing the same data
@@ -60,6 +64,7 @@ services:
       GEOFED_URL: https://vught.noord-brabant.geofed.nl
       GEOFED_ROLE: crawl
       GEOFED_REGION: regions/vught.geojson   # the PDOK outline in the copied data wins over this
+      GEOFED_INDEX: ${GEOFED_INDEX:-memory}  # sqlite: the index on disk (taken over from docs.jsonl once)
       GEOFED_ADMIN_PASSWORD: ${VUGHT_PASSWORD}
     volumes: [vught-data:/data]
     networks: { proxy: { aliases: [geofed-vught] } }
