@@ -7,6 +7,17 @@
 #   NOORD_BRABANT_PASSWORD
 #   VUGHT_PASSWORD
 #
+# Optional, only to change the defaults (see Configuration in the README):
+#   GEOFED_INDEX             Vught's index: memory (default) or sqlite (on disk)
+#   GEOFED_GEOCODER          Vught's address lookups: pdok (default) or nominatim
+#   GEOFED_PDOK, GEOFED_NOMINATIM   where those services are asked
+#   GEOFED_SEEDS             websites Vught starts its crawl list with (comma separated)
+#   GEOFED_TIMEOUT, GEOFED_GOSSIP_INTERVAL, GEOFED_FAIL_AFTER, GEOFED_RESULT_CACHE,
+#   GEOFED_LOG               every node: search timeout, gossip, result cache, log level
+#
+# These only fill in the ${...} below: a container gets just what its service lists under
+# environment, so a new setting needs a line there too.
+#
 # Then add a proxy host in Nginx Proxy Manager for each name, forwarding to the
 # alias on port 8000, with a Let's Encrypt certificate and Force SSL:
 #   geofed.nl                      → geofed-nederland:8000
@@ -24,16 +35,25 @@ version: "3.8"
 x-node: &node
   image: ghcr.io/geofed-nl/geofed:latest
   deploy:
-    replicas: 1                       # one node = one process: its index lives in memory
+    replicas: 1                       # one node = one process: one writer of its data
     restart_policy: { condition: any, delay: 5s }
     placement: { constraints: ["node.role == manager"] }
     update_config: { order: stop-first }   # never two copies writing the same data
+
+# for every node; the defaults are the code's own
+x-env: &env
+  GEOFED_DOMAIN: geofed.nl
+  GEOFED_TIMEOUT: ${GEOFED_TIMEOUT:-2.0}
+  GEOFED_GOSSIP_INTERVAL: ${GEOFED_GOSSIP_INTERVAL:-1.0}
+  GEOFED_FAIL_AFTER: ${GEOFED_FAIL_AFTER:-5.0}
+  GEOFED_RESULT_CACHE: ${GEOFED_RESULT_CACHE:-256}
+  GEOFED_LOG: ${GEOFED_LOG:-INFO}
 
 services:
   nederland:
     <<: *node
     environment:
-      GEOFED_DOMAIN: geofed.nl
+      <<: *env
       GEOFED_URL: https://geofed.nl
       GEOFED_NODE_ID: nederland            # the root: its id can't follow from the name
       GEOFED_ROLE: aggregator
@@ -45,7 +65,7 @@ services:
   noord-brabant:
     <<: *node
     environment:
-      GEOFED_DOMAIN: geofed.nl
+      <<: *env
       GEOFED_URL: https://noord-brabant.geofed.nl
       GEOFED_ROLE: aggregator
       GEOFED_REGION: regions/noord-brabant.geojson
@@ -56,10 +76,15 @@ services:
   vught:
     <<: *node
     environment:
-      GEOFED_DOMAIN: geofed.nl
+      <<: *env
       GEOFED_URL: https://vught.noord-brabant.geofed.nl
       GEOFED_ROLE: crawl
       GEOFED_REGION: regions/vught.geojson   # the PDOK outline in the copied data wins over this
+      GEOFED_INDEX: ${GEOFED_INDEX:-memory}  # sqlite: the index on disk (taken over from docs.jsonl once)
+      GEOFED_GEOCODER: ${GEOFED_GEOCODER:-pdok}
+      GEOFED_PDOK: ${GEOFED_PDOK:-https://api.pdok.nl/bzk/locatieserver/search/v3_1}
+      GEOFED_NOMINATIM: ${GEOFED_NOMINATIM:-https://nominatim.openstreetmap.org/reverse}
+      GEOFED_SEEDS: ${GEOFED_SEEDS:-}
       GEOFED_ADMIN_PASSWORD: ${VUGHT_PASSWORD}
     volumes: [vught-data:/data]
     networks: { proxy: { aliases: [geofed-vught] } }
