@@ -33,10 +33,11 @@ HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 
 
 class El:
-    __slots__ = ("tag", "attrs", "children", "parent")
+    __slots__ = ("tag", "attrs", "children", "parent", "junk", "in_junk")
 
     def __init__(self, tag: str, attrs: dict, parent: "El | None"):
         self.tag, self.attrs, self.children, self.parent = tag, attrs, [], parent
+        self.junk = self.in_junk = None  # is_junk() and _in_junk(), worked out once
 
     def iter(self):
         stack = [self]
@@ -65,7 +66,7 @@ class El:
         return f"<{self.tag} {self.classes.strip()[:40]}>"
 
 
-class _Builder(HTMLParser):
+class Builder(HTMLParser):
     # an open <p>/<li>/… is closed implicitly when the next one starts
     IMPLIED = {"p": {"p"}, "li": {"li"}, "dt": {"dt", "dd"}, "dd": {"dt", "dd"}, "tr": {"tr"},
                "td": {"td", "th"}, "th": {"td", "th"}, "option": {"option"}}
@@ -88,9 +89,12 @@ class _Builder(HTMLParser):
         self.cur.children.append(el)
         if tag not in VOID:
             self.cur = el
+        return el
 
     def handle_startendtag(self, tag, attrs):
-        self.cur.children.append(El(tag, {k.lower(): (v or "") for k, v in attrs}, self.cur))
+        el = El(tag, {k.lower(): (v or "") for k, v in attrs}, self.cur)
+        self.cur.children.append(el)
+        return el
 
     def handle_endtag(self, tag):
         e = self.cur
@@ -105,7 +109,7 @@ class _Builder(HTMLParser):
 
 
 def parse(html: str) -> El:
-    b = _Builder()
+    b = Builder()
     try:
         b.feed(html)
         b.close()
@@ -116,6 +120,14 @@ def parse(html: str) -> El:
 
 # ---------------------------------------------------------------- junk & text
 def is_junk(e: El) -> bool:
+    """Navigation, a footer, a cookie bar, hidden or decorative: not content. (The tree does
+    not change after parsing, so the answer is kept on the element.)"""
+    if e.junk is None:
+        e.junk = _is_junk(e)
+    return e.junk
+
+
+def _is_junk(e: El) -> bool:
     if e.tag in DROP or e.tag in JUNK_TAGS:
         return True
     a = e.attrs
@@ -218,7 +230,17 @@ def main_content(root: El) -> Content:
 
 
 def _in_junk(e: El) -> bool:
-    return is_junk(e) or any(is_junk(p) for p in e.ancestors())
+    """e or one of its ancestors is junk (kept per element, so each is looked at once)."""
+    if e.in_junk is None:
+        chain = []
+        x = e
+        while x is not None and x.in_junk is None:
+            chain.append(x)
+            x = x.parent
+        inside = bool(x is not None and x.in_junk)
+        for y in reversed(chain):  # from the top down
+            inside = y.in_junk = inside or is_junk(y)
+    return e.in_junk
 
 
 def _best_block(scope: El, m: Measure) -> El | None:
