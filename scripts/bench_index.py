@@ -18,7 +18,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from geofed.geo import BBox  # noqa: E402
 from geofed.index import open_index  # noqa: E402
-from geofed.node import expand_query  # noqa: E402
+from geofed.node import expand_query, form_candidates, word_forms  # noqa: E402
 
 TODAY = dt.date(2026, 12, 5)
 
@@ -54,8 +54,8 @@ def query(ix, terms, expand=True, **kw):
     stats, groups = None, None
     if expand and terms:
         variants = ix.variants(terms, {"vught"})
-        stats = ix.stats(terms + [v for vs in variants.values() for v in vs], {"vught"})
-        groups, _, _ = expand_query(terms, variants, stats)
+        stats = ix.stats(terms + [v for vs in variants.values() for v in vs] + sorted(form_candidates(terms)), {"vught"})
+        groups, _, _ = expand_query(terms, variants, stats, forms=word_forms(terms, lambda w: stats.df.get(w, 0)))
     return ix.search(terms, stats, owners={"vught"}, groups=groups, k=30, today=TODAY, **kw)
 
 

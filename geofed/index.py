@@ -19,7 +19,10 @@ from contextlib import contextmanager
 import unicodedata
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
-from typing import Iterable
+from functools import lru_cache
+from typing import Callable, Iterable
+
+import snowballstemmer
 
 from .geo import BBox, haversine_km
 
@@ -417,6 +420,102 @@ def pick_variants(terms: Iterable[str], longer, near, df, per_kind: int) -> dict
     return out
 
 
+# ---- word forms: stems and the parts of compounds ------------------------
+# Besides its words, a document is indexed under two kinds of extra terms, which do not count
+# in its length and are never offered as spelling variants (derived()):
+#   =stem   the stem of a word whose stem is not the word itself (markten → =markt)
+#   +part   the stem of each part of a compound (kerstmarkten → +kerst, +markt)
+# A query word then also matches its stem as a word and as =stem (markt finds markten, and
+# markten finds markt), and +stem (markt is found inside kerstmarkt). See the node's
+# word_forms for the query side.
+STEM, PART = "=", "+"
+SPLIT_MIN_DF = 2   # a part of a compound is a word in at least this many documents
+PART_MIN = 4       # and at least this long
+LINKS = ("", "s", "en", "e")  # what Dutch puts between the parts: advent-s-zondag, boek-en-kast
+_porter = snowballstemmer.stemmer("dutch_porter")
+
+
+def derived(term: str) -> bool:
+    """A stem or compound part (STEM, PART), not a word."""
+    return term[:1] in (STEM, PART)
+
+
+@lru_cache(maxsize=100_000)
+def stem(w: str) -> str:
+    """The Dutch stem of a word: the Snowball (Porter) stemmer until it changes no more, then a
+    final z, v or doubled letter as Dutch spells the word on its own (huizen → huis, brieven →
+    brief, zwemmen → zwem). fiets and fietsen, huis and huizen get the same stem."""
+    if not w.isalpha():
+        return w
+    for _ in range(4):
+        n = _porter.stemWord(w)
+        if n == w:
+            break
+        w = n
+    w = re.sub(r"z$", "s", re.sub(r"v$", "f", w))
+    return re.sub(r"([^aeiou])\1$", r"\1", w)
+
+
+def split_candidates(w: str) -> set[str]:
+    """Every string split_compound may ask about: the parts of w long enough to be one."""
+    if len(w) < 2 * PART_MIN or not w.isalpha():
+        return set()
+    return {w[i:j] for i in range(len(w)) for j in range(i + PART_MIN, len(w) + 1) if (i, j) != (0, len(w))}
+
+
+def split_compound(w: str, known: Callable[[str], bool], parts: int = 3) -> list[str] | None:
+    """w as known words, with LINKS between them (kerstmarkt → kerst, markt; adventszondag →
+    advent, zondag), into at most `parts` parts; the longest first part first. None: no split."""
+    if len(w) < 2 * PART_MIN or not w.isalpha():
+        return None
+    for i in range(len(w) - PART_MIN, PART_MIN - 1, -1):
+        head = w[:i]
+        if not known(head):
+            continue
+        for link in LINKS:
+            if not w.startswith(link, i):
+                continue
+            rest = w[i + len(link):]
+            if len(rest) < PART_MIN:
+                continue
+            if known(rest):
+                return [head, rest]
+            if parts > 2 and (more := split_compound(rest, known, parts - 1)):
+                return [head, *more]
+    return None
+
+
+def index_terms(token_lists: list[list[str]], df: Callable[[set[str]], dict[str, int]]) -> list[Counter]:
+    """What each of a batch of documents (their words) is indexed under: its words and their
+    stems and compound parts. df(words): their document frequency in the index; a part is
+    known if it is in SPLIT_MIN_DF documents, counting those of the batch."""
+    batch: Counter[str] = Counter()
+    for toks in token_lists:
+        batch.update(set(toks))
+    long = [w for w in batch if len(w) >= 2 * PART_MIN and w.isalpha()]
+    # what split_compound asks, in two rounds instead of every part of every word: how each word
+    # starts and ends, then (where its start is a word) how the rest after it starts
+    ends = {x for w in long for i in range(PART_MIN, len(w) - PART_MIN + 1) for x in (w[:i], w[i:])}
+    seen = df(ends) if ends else {}
+    known = lambda x: seen.get(x, 0) + batch.get(x, 0) >= SPLIT_MIN_DF
+    mids = {r[:j] for w in long for i in range(PART_MIN, len(w) - PART_MIN + 1) if known(w[:i])
+            for r in (w[i:], w[i + 1:], w[i + 2:]) if len(r) >= 2 * PART_MIN
+            for j in range(PART_MIN, len(r) - PART_MIN + 1)} - ends
+    seen.update(df(mids) if mids else {})
+    extra: dict[str, list[str]] = {}
+    out = []
+    for toks in token_lists:
+        tf = Counter(toks)
+        for w, n in list(tf.items()):
+            if w not in extra:
+                s = stem(w)
+                extra[w] = ([STEM + s] if s != w else []) + [PART + stem(p) for p in split_compound(w, known) or ()]
+            for x in extra[w]:
+                tf[x] += n
+        out.append(tf)
+    return out
+
+
 def doc_tokens(doc: dict) -> list[str]:
     """The words a document is indexed under: the title counts twice."""
     text = " ".join(str(doc.get(k) or "") for k in ("title", "title", "body"))
@@ -445,6 +544,11 @@ class Stats:
     @property
     def avgdl(self) -> float:
         return self.total_len / self.n_docs if self.n_docs else 1.0
+
+    def idf(self, t: str) -> float:
+        """BM25's idf of a term (always above 0)."""
+        df = self.df.get(t, 0)
+        return math.log(1 + (self.n_docs - df + 0.5) / (df + 0.5))
 
     def to_dict(self) -> dict:
         return {"n_docs": self.n_docs, "total_len": self.total_len, "df": self.df}
@@ -599,15 +703,20 @@ class LocalIndex:
                 os.replace(old.path + ext, old.path + ext + ".imported")
 
     def _replay(self, path: str) -> None:
+        """The log's documents as they are now, indexed as one batch (so compounds are split
+        with every word known)."""
+        docs: dict[str, tuple[dict, str]] = {}
         with open(path, encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
                     continue
                 rec = json.loads(line)
                 if rec["op"] == "put":
-                    self._put(rec["doc"], rec["owner"])
+                    docs.pop(rec["doc"]["id"], None)  # in the order of its last put
+                    docs[rec["doc"]["id"]] = (rec["doc"], rec["owner"])
                 elif rec["op"] == "del":
-                    self._delete(rec["id"])
+                    docs.pop(rec["id"], None)
+        self._put_batch(list(docs.values()))
 
     def _compact(self, path: str) -> None:
         tmp = path + ".tmp"
@@ -631,8 +740,8 @@ class LocalIndex:
 
     def put_many(self, docs: list[dict], owner: str) -> None:
         with self._lock.write():
+            self._put_batch([(doc, owner) for doc in docs])
             for doc in docs:
-                self._put(doc, owner)
                 self._append({"op": "put", "owner": owner, "doc": doc})
             self.vocab.settle()
             if docs:
@@ -654,19 +763,24 @@ class LocalIndex:
         if self.on_change:
             self.on_change(self.version)
 
-    def _put(self, doc: dict, owner: str) -> None:
+    def _put_batch(self, items: list[tuple[dict, str]]) -> None:
+        tokens = [doc_tokens(doc) for doc, _ in items]
+        tfs = index_terms(tokens, lambda words: {w: len(self.postings.get(w, ())) for w in words})
+        for (doc, owner), toks, tf in zip(items, tokens, tfs):
+            self._put(doc, owner, len(toks), tf)
+
+    def _put(self, doc: dict, owner: str, length: int, tf: Counter) -> None:
         self._delete(doc["id"])
-        tokens = doc_tokens(doc)
         loc = doc.get("location")
         lat, lon = (loc["lat"], loc["lon"]) if loc else (None, None)
-        d = Doc(doc["id"], owner, doc, len(tokens), Counter(tokens), lat, lon, bucket_of(doc))
+        d = Doc(doc["id"], owner, doc, length, tf, lat, lon, bucket_of(doc))
         self.docs[d.id] = d
         if (c := self._dated.get(doc.get("kind", "page"))) is not None:
             c.dirty.add(d.id)
         self.n_docs[owner] += 1
         self.total_len[owner] += d.length
         for t in d.tf:
-            if t not in self.postings:
+            if t not in self.postings and not derived(t):
                 self.vocab.add(t)
             self.postings[t].add(d.id)
             if t in self._impact:
@@ -695,7 +809,8 @@ class LocalIndex:
                 s.discard(doc_id)
                 if not s:
                     del self.postings[t]
-                    self.vocab.remove(t)
+                    if not derived(t):
+                        self.vocab.remove(t)
         if d.has_location:
             cell = self.grid.get(_cell(d.lat, d.lon))
             if cell is not None:
@@ -899,6 +1014,17 @@ class LocalIndex:
         return streams, extra
 
 
+def weighted(groups, idf: dict[str, float]) -> list[list[tuple[str, float]]]:
+    """Each group's alternatives with their weight times idf, where an alternative never gets a
+    higher idf than the query word it stands for (the first of its group): a rarer form of a
+    word (a stem, a compound, a part) must not score above the word itself."""
+    out = []
+    for g in groups:
+        head = idf[g[0][0]] if g else 0.0
+        out.append([(t, w * (idf[t] if i == 0 else min(idf[t], head))) for i, (t, w) in enumerate(g)])
+    return out
+
+
 def query_groups(terms: list[str], groups: list[list[tuple[str, float]]] | None):
     """The query as groups of weighted alternatives, and all distinct terms in it."""
     if groups is None:
@@ -915,8 +1041,8 @@ def rank(docs: Iterable[Doc], terms: list[str], groups, stats: Stats, *, owners=
     today = today or dt.date.today()
     today_s = today.isoformat()
     avgdl = stats.avgdl
-    idf = {t: math.log(1 + (stats.n_docs - stats.df.get(t, 0) + 0.5)
-                       / (stats.df.get(t, 0) + 0.5)) for t in set(terms)}
+    idf = {t: stats.idf(t) for t in set(terms)}
+    wgroups = weighted(groups, idf)
 
     def scored():
         for d in docs:
@@ -947,12 +1073,12 @@ def rank(docs: Iterable[Doc], terms: list[str], groups, stats: Stats, *, owners=
                         dist = haversine_km(near[0], near[1], d.lat, d.lon)
             text = 0.0
             norm = K1 * (1 - B + B * d.length / avgdl)
-            for g in groups:
+            for g in wgroups:
                 best = 0.0
-                for t, w in g:
+                for t, wi in g:
                     f = d.tf.get(t, 0)
                     if f:
-                        best = max(best, w * idf[t] * f * (K1 + 1) / (f + norm))
+                        best = max(best, wi * f * (K1 + 1) / (f + norm))
                 text += best
             mult = 1.0
             if d.data.get("kind") in ("news", "event"):
@@ -990,12 +1116,11 @@ def pruned_rank(streams: dict[str, dict[str, Stream]], fetch, terms: list[str], 
     if k <= 0:
         return []
     today = today or dt.date.today()
-    idf = {t: math.log(1 + (stats.n_docs - stats.df.get(t, 0) + 0.5) / (stats.df.get(t, 0) + 0.5))
-           for t in set(terms)}
+    wgroups = weighted(groups, {t: stats.idf(t) for t in set(terms)})
     weight: dict[str, float] = {}  # per word its highest weight, times idf
-    for g in groups:
-        for t, w in g:
-            weight[t] = max(weight.get(t, 0.0), w * idf[t])
+    for g in wgroups:
+        for t, wi in g:
+            weight[t] = max(weight.get(t, 0.0), wi)
     avgdl = stats.avgdl
     for ss in streams.values():
         for s in ss.values():
@@ -1016,8 +1141,8 @@ def pruned_rank(streams: dict[str, dict[str, Stream]], fetch, terms: list[str], 
     while True:
         top, reach = None, 0.0
         for b, ss in streams.items():
-            r = bound[b] * sum(max((w * idf[t] * ss[t].peek() * ss[t].scale for t, w in g if t in ss),
-                                   default=0.0) for g in groups)
+            r = bound[b] * sum(max((wi * ss[t].peek() * ss[t].scale for t, wi in g if t in ss),
+                                   default=0.0) for g in wgroups)
             if r > reach:
                 top, reach = b, r
         if top is None or (len(best) >= k and best[-1][0] >= reach):
@@ -1070,11 +1195,12 @@ def as_hit(top: tuple, groups, explain: bool, data: dict | None = None) -> dict:
 
 
 def rescore(hit: dict, stats: Stats, skip: list[set[str]] | None = None,
-            allow: list[set[str]] | None = None) -> float:
+            allow: list[set[str]] | None = None, heads: list[str] | None = None) -> float:
     """A hit's score again, with other statistics (those of a larger part of the federation),
     from what search(explain=True) put in hit["_m"]. skip: per group, terms not to count
     (spelling variants of a word that does occur somewhere after all); allow: per group, the
-    only terms to count (the variants the whole federation settled on)."""
+    only terms to count (the variants the whole federation settled on); heads: per group the
+    query word, whose idf its alternatives never exceed (see weighted)."""
     m = hit["_m"]
     if not m["g"]:
         return m["mult"]  # no words in the query: only freshness and distance
@@ -1085,8 +1211,9 @@ def rescore(hit: dict, stats: Stats, skip: list[set[str]] | None = None,
         for t, w, f in g:
             if (skip and t in skip[i]) or (allow and t not in allow[i]):
                 continue
-            df = stats.df.get(t, 0)
-            idf = math.log(1 + (stats.n_docs - df + 0.5) / (df + 0.5))
+            idf = stats.idf(t)
+            if heads and t != heads[i]:
+                idf = min(idf, stats.idf(heads[i]))
             best = max(best, w * idf * f * (K1 + 1) / (f + norm))
         text += best
     return text * m["mult"]

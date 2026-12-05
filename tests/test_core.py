@@ -196,6 +196,48 @@ def test_spelling_swaps_dutch_confusions_and_names_in_the_region():
     assert edit_cost("kaas", "kaas") == 0 and edit_cost("ab", "abcd") == 2
 
 
+def test_stems_and_compounds():
+    from geofed.index import split_compound, stem
+    from geofed.node import expand_query, form_candidates, word_forms
+    pairs = [("markt", "markten"), ("fiets", "fietsen"), ("wandeling", "wandelingen"), ("huis", "huizen"),
+             ("brief", "brieven"), ("zwem", "zwemmen"), ("dag", "dagen"), ("kerstmarkt", "kerstmarkten")]
+    assert all(stem(a) == stem(b) for a, b in pairs)
+    known = {"advent", "zondag", "kerst", "markt", "boek", "kast", "kraam"}.__contains__
+    assert split_compound("kerstmarkt", known) == ["kerst", "markt"]
+    assert split_compound("adventszondag", known) == ["advent", "zondag"]   # the linking s
+    assert split_compound("boekenkast", known) == ["boek", "kast"]          # the linking en
+    assert split_compound("kerstmarktkraam", known) == ["kerst", "markt", "kraam"]
+    assert split_compound("kerstmis", known) is None and split_compound("markten", known) is None
+
+    idx = open_index()
+    idx.put_many([{"id": i, "title": t, "body": b} for i, t, b in [
+        ("m1", "Markt op zaterdag", "markt"), ("m2", "De markt", "markt op het plein"),
+        ("mn", "Markten in Brabant", "markten"), ("km", "Kerstmarkt Vught", "kerstmarkt"),
+        ("k1", "Kerst", "kerst in de kerk"), ("k2", "Kerstconcert", "kerst"),
+        ("km2", "Kerst markt", "kerst markt"),
+        ("f1", "Fiets", "fiets"), ("f2", "Fietsen", "fietsen"), ("kr", "Kraam", "kraam"), ("kr2", "Kraam", "kraam"),
+        ("kmk", "Kerstmarktkraam", "kerstmarktkraam")]], "vught")
+
+    def search(q):
+        terms = tokenize(q)
+        variants = idx.variants(terms, None)
+        stats = idx.stats(terms + [v for vs in variants.values() for v in vs] + sorted(form_candidates(terms)), None)
+        groups, _, _ = expand_query(terms, variants, stats, forms=word_forms(terms, lambda w: stats.df.get(w, 0)))
+        return [h["id"] for h in idx.search(terms, stats, groups=groups, k=50)]
+
+    ids = search("markt")   # exact first, then the plural, then inside compounds
+    assert set(ids[:3]) == {"m1", "m2", "km2"} and {"mn", "km", "kmk"} <= set(ids[3:])
+    ids = search("markten")
+    assert ids[0] == "mn" and {"m1", "m2", "km2"} <= set(ids)
+    assert search("fietsen")[0] == "f2" and set(search("fietsen")) == {"f1", "f2"}
+    assert search("fiets")[0] == "f1" and set(search("fiets")) == {"f1", "f2"}
+    ids = search("kerst markt")   # both words first, the compound after them
+    assert ids[0] == "km2" and "km" in ids and ids.index("km") < ids.index("k1")
+    ids = search("kerstmarkt")    # the compound first, then the two words apart
+    assert ids[0] == "km" and "km2" in ids
+    assert "kmk" in search("kraam")   # the last part of a three-part compound
+
+
 def test_hierarchy_leaves_and_cycles():
     reg = Registry(Peer("nederland", "http://nl", region("nederland"), children=["noord-brabant"]))
     reg.merge([Peer("noord-brabant", "http://nb", region("noord-brabant"), heartbeat=1,

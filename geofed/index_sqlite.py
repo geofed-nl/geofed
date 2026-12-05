@@ -34,11 +34,12 @@ import weakref
 import zlib
 from array import array
 from bisect import bisect_left
-from collections import Counter
+from collections import Counter, defaultdict
 from typing import Iterable, Iterator
 
 from .geo import BBox
-from .index import (COMPOUND_EXTRA, PRUNE_MIN, SOUND, Doc, RWLock, Stats, Stream, _cell, as_hit, filing_keys, sound_key,
+from .index import (COMPOUND_EXTRA, PRUNE_MIN, SOUND, Doc, RWLock, Stats, Stream, _cell, as_hit, derived, filing_keys,
+                    index_terms, sound_key,
                     bucket_of, close_to, compound_range, date_low, dated_rank, doc_tokens, impact,
                     near_keys, pick_variants, pruned_rank, query_groups, rank)
 
@@ -235,6 +236,7 @@ class SqliteIndex:
         self._file_sounds(db)
         row = db.execute("SELECT value FROM meta WHERE key = 'zdict'").fetchone()
         self._zdict: bytes | None = row[0] if row else None
+        self._index_word_forms(db)
         if old:
             self._import_older(old)
         log_file = os.path.join(data_dir, "docs.jsonl")
@@ -268,6 +270,25 @@ class SqliteIndex:
         zdict = b"".join(json.dumps(self._data(r[0])).encode() for r in rows)[-32768:]
         db.execute("INSERT INTO meta VALUES ('zdict', ?)", (zdict,))
         self._zdict = zdict
+
+    def _index_word_forms(self, db: sqlite3.Connection) -> None:
+        """An index made before stems and compound parts (see index.index_terms): indexed again, once."""
+        if db.execute("SELECT 1 FROM meta WHERE key = 'word_forms'").fetchone():
+            return
+        rows = db.execute("SELECT d.owner, x.data FROM docs d JOIN data x ON x.rid = d.rid ORDER BY d.rid").fetchall()
+        if rows:
+            log.info("indexing %d documents again, with stems and compound parts", len(rows))
+            db.execute("BEGIN IMMEDIATE")
+            for table in ("docs", "data", "postings", "terms", "deletes", "alphabet", "owners", "buckets"):
+                db.execute(f"DELETE FROM {table}")
+            db.execute("COMMIT")
+            by_owner: dict[str, list[dict]] = defaultdict(list)
+            for owner, blob in rows:
+                by_owner[owner].append(self._data(blob))
+            for owner, docs in by_owner.items():
+                for i in range(0, len(docs), 2000):
+                    self.put_many(docs[i:i + 2000], owner)
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('word_forms', 1)")
 
     @staticmethod
     def _file_sounds(db: sqlite3.Connection) -> None:
@@ -363,9 +384,11 @@ class SqliteIndex:
             db = self._db()
             db.execute("BEGIN")
             try:
-                for doc in docs:
+                tokens = [doc_tokens(doc) for doc in docs]
+                tfs = index_terms(tokens, lambda words: {t: df for t, (_, df) in self._terms(db, words).items()})
+                for doc, toks, tf in zip(docs, tokens, tfs):
                     self._delete(db, doc["id"])
-                    self._put(db, doc, owner)
+                    self._put(db, doc, owner, len(toks), tf)
                 avg = self._avgdl(db)
                 if avg and (self._ref is None or not 1 / REKEY <= avg / self._ref <= REKEY):
                     self._rekey(db)  # the keys stay valid, but would no longer be tight
@@ -412,6 +435,7 @@ class SqliteIndex:
         db.executemany("UPDATE terms SET df = df + 1 WHERE id = ?", [(i,) for i in ids.values()])
         for t in new:
             ids[t] = db.execute("INSERT INTO terms (term, df, rev) VALUES (?, 1, ?)", (t, t[::-1])).lastrowid
+        new = [t for t in new if not derived(t)]  # stems and compound parts are no spelling variants
         if new:
             db.executemany("INSERT OR IGNORE INTO deletes VALUES (?,?)", [(k, ids[t]) for t in new for k in filing_keys(t)])
             db.executemany("INSERT OR IGNORE INTO alphabet VALUES (?)", [(c,) for c in set("".join(new))])
@@ -421,10 +445,7 @@ class SqliteIndex:
         db.execute("INSERT INTO buckets (name, n) VALUES (?, 1) ON CONFLICT (name) DO UPDATE SET n = n + 1", (name,))
         return db.execute("SELECT id FROM buckets WHERE name = ?", (name,)).fetchone()[0]
 
-    def _put(self, db: sqlite3.Connection, doc: dict, owner: str) -> None:
-        tokens = doc_tokens(doc)
-        tf = Counter(tokens)
-        length = len(tokens)
+    def _put(self, db: sqlite3.Connection, doc: dict, owner: str, length: int, tf: Counter) -> None:
         if self._ref is None:  # the first document: keys need some average length to start with
             self._ref = float(length or 1)
             db.execute("INSERT OR REPLACE INTO meta VALUES ('ref_len', ?)", (self._ref,))
@@ -465,7 +486,8 @@ class SqliteIndex:
         for part in _chunks(term_ids):
             gone += db.execute(f"SELECT id, term FROM terms WHERE df <= 0 AND id IN ({_marks(len(part))})", part).fetchall()
         if gone:
-            db.executemany("DELETE FROM deletes WHERE key = ? AND term = ?", [(k, i) for i, t in gone for k in filing_keys(t)])
+            db.executemany("DELETE FROM deletes WHERE key = ? AND term = ?",
+                           [(k, i) for i, t in gone if not derived(t) for k in filing_keys(t)])
             db.executemany("DELETE FROM terms WHERE id = ?", [(i,) for i, _ in gone])
         db.execute("UPDATE owners SET n = n - 1, total_len = total_len - ? WHERE owner = ?", (length, owner))
         db.execute("DELETE FROM owners WHERE owner = ? AND n <= 0", (owner,))
@@ -542,7 +564,7 @@ class SqliteIndex:
                 found = {r[0] for r in db.execute("SELECT term FROM terms WHERE term >= ? AND term < ?", (a, b))}
                 a, b = compound_range(t[::-1])
                 found |= {r[0][::-1] for r in db.execute("SELECT rev FROM terms WHERE rev >= ? AND rev < ?", (a, b))}
-                return {w for w in found if len(w) >= len(t) + COMPOUND_EXTRA}
+                return {w for w in found if len(w) >= len(t) + COMPOUND_EXTRA and not derived(w)}
 
             def near(t: str, maxd: int) -> set[str]:
                 keys = list(near_keys(t, maxd, alphabet))

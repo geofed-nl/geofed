@@ -267,7 +267,7 @@ def test_a_search_is_one_round_trip(monkeypatch, tmp_path):
 def test_one_round_ranks_like_the_whole_trees_statistics(monkeypatch, tmp_path):
     """The same hits and scores as the two-phase search (statistics first, then the query)."""
     from geofed.index import Stats, tokenize
-    from geofed.node import InternalQuery, expand_query
+    from geofed.node import InternalQuery, expand_query, word_forms
     nodes, router, client = federation(monkeypatch, tmp_path)
     _fill(nodes)
     nl = nodes["nederland"]
@@ -277,14 +277,15 @@ def test_one_round_ranks_like_the_whole_trees_statistics(monkeypatch, tmp_path):
         q = InternalQuery(terms=terms, k=10, today="2026-12-05")
         st = await nl.tree_stats(q.model_copy(update={"expand": True}))
         stats = Stats.from_dict(st)
-        groups, _, _ = expand_query(terms, st["variants"], stats)
+        groups, _, _ = expand_query(terms, st["variants"], stats, forms=word_forms(terms, lambda w: stats.df.get(w, 0)))
         old = await nl.tree_search(q.model_copy(update={"stats": stats.to_dict(), "groups": groups}))
         async with client("nederland") as c:
             new = (await c.get("/search", params={"q": "zwemmen concert"})).json()
         return old["hits"], new["hits"]
 
     old, new = asyncio.run(go())
-    assert [h["id"] for h in new] == [h["id"] for h in old]
+    order = lambda hits: [h["id"] for h in sorted(hits, key=lambda h: (-round(h["score"], 5), h["id"]))]  # ties by id
+    assert order(new) == order(old)
     assert all(abs(a["score"] - b["score"]) < 1e-5 for a, b in zip(new, old))
     assert new[0]["id"] == "b0"  # rare in Den Bosch, common in Vught: the whole tree decides
 
@@ -354,6 +355,28 @@ def test_a_name_in_a_crawl_nodes_region_is_the_preferred_correction(monkeypatch,
     res = asyncio.run(search("helvort"))
     assert res["spelling"]["helvort"][0] == "helvoirt"
     assert {h["id"] for h in res["hits"][:3]} == {"h0", "h1", "h2"}
+
+
+def test_stems_and_compounds_across_the_federation(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    nodes["vught"].index.put_many([
+        {"id": "v1", "title": "Kerstmarkt", "body": "kerstmarkt op het Marktveld", "location": VUGHT},
+        {"id": "v2", "title": "Markten", "body": "alle markten van Vught", "location": VUGHT}], "vught")
+    nodes["s-hertogenbosch"].index.put_many([
+        {"id": "b1", "title": "Kerst", "body": "de kerst markt op de Parade", "location": BOSCH},
+        {"id": "b2", "title": "Markt", "body": "markt elke woensdag", "location": BOSCH},
+        {"id": "b3", "title": "Kerst", "body": "kerst in de Sint-Jan", "location": BOSCH}], "s-hertogenbosch")
+
+    async def search(q):
+        async with client("nederland") as c:
+            return [h["id"] for h in (await c.get("/search", params={"q": q, "k": 20})).json()["hits"]]
+
+    ids = asyncio.run(search("kerst markt"))
+    assert ids[0] == "b1" and "v1" in ids                 # Den Bosch's two words, then Vught's compound
+    ids = asyncio.run(search("kerstmarkt"))
+    assert ids[0] == "v1" and "b1" in ids
+    ids = asyncio.run(search("markten"))
+    assert ids[0] == "v2" and "b2" in ids                 # markt in Den Bosch for markten in Vught
 
 
 def test_a_search_does_not_wait_for_a_slow_crawl_node(monkeypatch, tmp_path):
