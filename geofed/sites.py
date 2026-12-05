@@ -151,6 +151,46 @@ EVIDENCE = ("geo:jsonld", "geo:postcode")  # a page that says where it is (coord
 AREA_VERSION = 1  # sites.json written since locations are only set from clear evidence
 
 
+
+def name_of(url: str) -> str:
+    """The host as written, www. included."""
+    return (urlsplit(url).hostname or url).lower()
+
+
+def why_nothing(s: dict, stats) -> str:
+    """Why a crawl fetched no page at all, from what went wrong most often."""
+    host = name_of(s["url"])
+    tried = list(stats.other_name.values())
+    also = f" Ook {name_of(tried[0])} lukt niet." if tried else ""
+    if not stats.failures:
+        return "Geen pagina's opgehaald: site onbereikbaar of geen HTML."
+    reason = stats.failures.most_common(1)[0][0]
+    status = reason[5:] if reason.startswith("http ") else ""
+    if reason == "cloudflare":
+        return ("De beveiliging van de site (Cloudflare) houdt de crawler tegen: de pagina's geven HTTP 403 "
+                "met een controle die alleen een browser doorstaat. robots.txt staat de crawler wel toe. "
+                "Alleen de beheerder van de site kan hem toelaten.")
+    if status in ("401", "403"):
+        return (f"De website weigert de crawler (HTTP {status} op de pagina's): de beveiliging van de site "
+                "blokkeert hem. robots.txt staat hem wel toe. Alleen de beheerder van de site kan de crawler toelaten.")
+    if status == "429":
+        return "De website vraagt de crawler te wachten (HTTP 429, te veel verzoeken). De volgende ronde probeert hij het opnieuw."
+    if status.startswith("5"):
+        return f"De server van de site geeft een fout (HTTP {status}). Waarschijnlijk tijdelijk: de volgende ronde probeert hij het opnieuw."
+    if status in ("404", "410"):
+        return f"De startpagina bestaat niet (HTTP {status}). Klopt het adres nog?"
+    if status:
+        return f"De site geeft HTTP {status} in plaats van een pagina."
+    return {
+        "dns": f"De domeinnaam {host} bestaat niet (meer): de site is opgeheven of het adres klopt niet.{also}",
+        "tls-name": f"Het certificaat van de site hoort niet bij {host}, dus een veilige verbinding lukt niet.{also}",
+        "tls": "Het certificaat van de site is ongeldig (verlopen of niet vertrouwd): een veilige verbinding lukt niet.",
+        "timeout": "De site antwoordt niet op tijd.",
+        "connect": "Geen verbinding met de site: de server antwoordt niet.",
+        "dropped": "De server van de site verbreekt de verbinding zonder antwoord. Misschien tijdelijk: de volgende ronde probeert hij het opnieuw.",
+        "not html": "De startpagina is geen HTML-pagina.",
+    }.get(reason, "Geen pagina's opgehaald: site onbereikbaar of geen HTML.")
+
 class SiteManager:
     def __init__(self, node: "Node", path: str | None, crawl_cfg: dict | None = None,
                  client_factory: Callable[[], httpx.AsyncClient] | None = None, parallel: int = 2):
@@ -757,6 +797,7 @@ class SiteManager:
             raise SiteError(f"{s['host']} stuurt door naar {main['host']}, dat al in de lijst staat: "
                             "die wordt geïndexeerd, deze niet")
         s["state"], s["error"] = "queued", None
+        s.pop("notice", None)
         self._save()
         self.tasks[site_id] = asyncio.create_task(self._crawl(s, force))
         return self.public(s)
@@ -892,9 +933,17 @@ class SiteManager:
                         "de site blokkeert hem, het is geen robots.txt-regel. Alleen de beheerder van de "
                         "site kan de crawler toelaten." if stats.refused else
                         "Geblokkeerd door robots.txt." if stats.robots_blocked else
-                        "Geen pagina's opgehaald: site onbereikbaar of geen HTML.")
+                        why_nothing(s, stats))
                 else:
                     s["state"] = "done"
+                    s.pop("notice", None)
+                    # the start page only worked under the other name: say which address to use
+                    for url, alt in stats.other_name.items():
+                        if stats.fetched and host_of(url) == s["host"]:
+                            why = ("het certificaat hoort bij een andere naam" if stats.failures["tls-name"]
+                                   else "die naam bestaat niet")
+                            s["notice"] = (f"{name_of(url)} werkt niet: {why}. De crawler gebruikt "
+                                           f"{name_of(alt)}; zet het adres op {alt} om dat vast te leggen.")
             except asyncio.CancelledError:
                 s["state"] = "cancelled"
                 raise

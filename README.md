@@ -115,6 +115,7 @@ The method is recorded as a `geo:*` tag.
 
 **Politeness:**
 - robots.txt is respected, including Crawl-delay (also with a fraction, `Crawl-delay: 0.5`). It is kept with the crawl state and used for 24 hours, then asked again with its validators; a refusal (401/403) is not kept.
+- When a crawl fetches no page at all, the site list says why, from what went wrong most often: robots.txt forbids it, the site refuses the crawler (HTTP 401/403, on robots.txt or on its pages), Cloudflare's bot protection (403 from `server: cloudflare`), the domain name does not exist, the certificate is for another name or invalid, no answer, a timeout, the server breaking off, an HTTP error, or no HTML. When the start page fails because its certificate is for another name or its name does not exist, the crawler tries the same address with or without `www.` (its own certificate, checked as always, and its own robots.txt); if that works, the site list says which address to use. Nothing is done to get past a site's security.
 - HTTP/2 where the server offers it, so requests to one host share a connection (`crawl.http2`, on by default).
 - One request at a time per host, with `per_host_delay_s` between requests.
 - `noindex` and `nofollow` are respected.

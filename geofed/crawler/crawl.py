@@ -25,8 +25,11 @@ import json
 import logging
 import os
 import re
+import socket
+import ssl
 import time
 import urllib.robotparser
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 from urllib.parse import urlsplit
@@ -70,6 +73,7 @@ class Site:
     address: str | None = None    # the site's own postal address, if found and located
     sitemaps: list[str] = field(default_factory=list)  # from robots.txt
     sitemaps_read: bool = False
+    other_name: bool = False      # the start page was tried with or without www. (see _other_name)
 
 
 @dataclass
@@ -95,6 +99,11 @@ class CrawlStats:
     sitemap_urls: int = 0       # URLs taken from sitemaps
     removed: int = 0            # documents deleted: page gone, or no longer on the page
     feeds: int = 0
+    # why pages could not be had (failure_of, or "http 403", "cloudflare", "not html"): the
+    # site list says so when nothing was fetched
+    failures: Counter = field(default_factory=Counter)
+    # start pages tried under the other name (with or without www.): {url: the other url}
+    other_name: dict = field(default_factory=dict)
 
     def __str__(self) -> str:
         return " ".join(f"{k}={v}" for k, v in self.__dict__.items())
@@ -107,6 +116,45 @@ class Fetched:
     body: str | None = None
     etag: str | None = None
     last_modified: str | None = None
+    cloudflare: bool = False   # an error page from Cloudflare (its bot protection)
+
+
+def failure_of(exc: BaseException) -> str:
+    """Why a request failed: "dns" (the name does not exist), "tls-name" (the certificate is
+    for other names), "tls" (another certificate problem), "timeout", "dropped" (the server
+    broke off without an answer) or "connect"."""
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.RemoteProtocolError):
+        return "dropped"  # connected, but the server hung up or broke off without an answer
+    e: BaseException | None = exc
+    for _ in range(8):  # httpx → httpcore → the socket or ssl error
+        if e is None:
+            break
+        if isinstance(e, ssl.SSLCertVerificationError):
+            return "tls-name" if e.verify_code == 62 or "hostname mismatch" in str(e).lower() else "tls"
+        if isinstance(e, ssl.SSLError):
+            return "tls"
+        if isinstance(e, socket.gaierror):
+            return "dns"
+        e = e.__cause__ or e.__context__
+    text = str(exc).lower()
+    if "name or service not known" in text or "nodename nor servname" in text or "getaddrinfo" in text:
+        return "dns"
+    if "hostname mismatch" in text:
+        return "tls-name"
+    if "certificate" in text or "ssl" in text:
+        return "tls"
+    return "connect"
+
+
+def other_name(url: str) -> str:
+    """The same address with or without www."""
+    u = urlsplit(url)
+    host = u.hostname or ""
+    other = host[4:] if host.startswith("www.") else "www." + host
+    netloc = other + (f":{u.port}" if u.port else "")
+    return u._replace(netloc=netloc).geturl()
 
 
 class Frontier:
@@ -454,7 +502,10 @@ class Crawler:
                 async with self.client.stream("GET", url, headers=headers) as r:
                     site.last_fetch = time.monotonic()
                     res = Fetched(r.status_code, str(r.url), etag=r.headers.get("etag"),
-                                  last_modified=r.headers.get("last-modified"))
+                                  last_modified=r.headers.get("last-modified"),
+                                  cloudflare=r.status_code in (403, 429, 503) and (
+                                      r.headers.get("cf-mitigated") == "challenge"
+                                      or r.headers.get("server", "").lower() == "cloudflare"))
                     ctype = r.headers.get("content-type", "").lower()
                     ok = "html" in ctype or (feed and any(x in ctype for x in ("xml", "rss", "atom")))
                     if r.status_code != 200 or not ok:
@@ -497,6 +548,17 @@ class Crawler:
             if host_of(it.url) == site.host or self.sites.get(host_of(it.url)) is site:
                 self.enqueue(it.url, 1, site, priority=-1)
 
+    def _other_name(self, url: str, site: Site) -> None:
+        """The start page failed because its name does not fit the certificate (or does not
+        exist): try the same address with or without www. That name has its own certificate,
+        checked as always, and its own robots.txt."""
+        site.other_name = True
+        alt = other_name(url)  # the same site to the crawler: its key leaves out www.
+        self.stats.other_name[url] = alt
+        site.robots, site.sitemaps_read = None, False  # robots.txt and sitemaps of the other name
+        site.fetched = max(0, site.fetched - 1)
+        self.enqueue(alt, 0, site)
+
     # ---- processing ---------------------------------------------------
     async def _process(self, url: str, depth: int, site: Site) -> None:
         host = site.host
@@ -526,7 +588,11 @@ class Crawler:
             res = await self._fetch(site, url, entry if current else None)
         except (httpx.HTTPError, UnicodeError) as exc:
             self.stats.errors += 1
+            reason = failure_of(exc) if isinstance(exc, httpx.HTTPError) else "not html"
+            self.stats.failures[reason] += 1
             log.debug("fetch %s failed: %s", url, exc)
+            if depth == 0 and reason in ("tls-name", "dns") and not site.other_name:
+                self._other_name(url, site)
             return
         now = time.time()
         if res.status == 304 and entry:
@@ -534,6 +600,9 @@ class Crawler:
             self.state.touch(url)
             self.stats.not_modified += 1
             return
+        if res.status != 200 or res.body is None:
+            self.stats.failures["cloudflare" if res.cloudflare else
+                                "not html" if res.status == 415 else f"http {res.status}"] += 1
         if res.status in (404, 410):
             if entry:  # the page is gone: so are its documents (unless another page has them too)
                 self.state.drop_page(url)

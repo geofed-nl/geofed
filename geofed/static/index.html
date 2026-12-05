@@ -1431,6 +1431,7 @@ function siteRow(s) {
       <button class="sec danger" data-act="remove">Verwijderen</button>
     </div>`}
     ${s.error ? `<div class="full err">${esc(s.error)}</div>` : ""}
+    ${s.notice && !s.error ? `<div class="full f">${esc(s.notice)}</div>` : ""}
     ${(s.same_as || []).map(o => `<div class="full same">${sameText(host, o)}</div>`).join("")}
     ${alsoAt(s)}
     ${form ? `<div class="full">${form}</div>` : ""}
