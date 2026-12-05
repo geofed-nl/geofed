@@ -688,7 +688,24 @@ document.addEventListener("keydown", e => {
 
 // ---------------------------------------------------------------- regions
 let peers = {}, selfId = null, selfName = "", hitsFramed = false;
-const regionName = p => featuresOf(p?.region).map(f => f.properties?.name).find(Boolean) || p?.id || "";
+const regionName = p => p?.name || featuresOf(p?.region).map(f => f.properties?.name).find(Boolean) || p?.id || "";
+// The outlines, by version: the peer list says each one's version (region_v), and an outline is
+// fetched only when that changes. Until it is here a region is drawn as its bounding box.
+const outlines = {};  // id -> {v, region, at}
+const boxOf = b => ({ type: "Polygon", coordinates: [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]], [b[0], b[1]]]] });
+async function fetchOutlines(list) {
+  const now = Date.now();
+  await Promise.all(list.filter(p => outlines[p.id]?.v !== p.region_v || (!outlines[p.id].region && now - outlines[p.id].at > 30000))
+    .map(async p => {
+      outlines[p.id] = { v: p.region_v, region: outlines[p.id]?.region || null, at: now };
+      try {
+        const res = await fetch(`/federation/region/${encodeURIComponent(p.id)}`);
+        if (!res.ok) return;
+        const o = await res.json();
+        outlines[p.id] = { v: o.region_v, region: o.region, at: now };
+      } catch { /* the box until next time */ }
+    }));
+}
 // Which region this node serves: shown next to the logo, in the tab title and on the map.
 // the gemeente nodes below an aggregator (they hold the documents)
 function leavesUnder(id, seen = new Set()) {
@@ -699,6 +716,7 @@ function leavesUnder(id, seen = new Set()) {
   return p.role === "aggregator" ? (p.children || []).flatMap(c => leavesUnder(c, seen)) : [id];
 }
 const isGemeente = id => (peers[id]?.role || "gemeente") === "gemeente";
+const isGemeenteRole = r => (r.peers.find(p => p.id === r.self)?.role || "gemeente") === "gemeente";
 function showSelf(p) {
   if (selfId && regionName(p) === selfName) return;
   const first = !selfId;
@@ -728,10 +746,16 @@ $("here").addEventListener("click", ev => {
 });
 async function loadPeers() {
   try {
-    const r = await (await fetch("/federation/peers")).json();
+    const r = await (await fetch("/federation/peers?outlines=false")).json();
     const features = [];
+    // the outlines this page draws: a gemeente node only its own, an aggregator all of them
+    await fetchOutlines(isGemeenteRole(r) ? r.peers.filter(p => p.id === r.self) : r.peers);
     peers = {};
-    for (const p of r.peers.sort((a, b) => a.id.localeCompare(b.id))) { peers[p.id] = p; color(p.id); }
+    for (const p of r.peers.sort((a, b) => a.id.localeCompare(b.id))) {
+      p.region = outlines[p.id]?.v === p.region_v && outlines[p.id].region ? outlines[p.id].region
+        : outlines[p.id]?.region || (p.bbox ? boxOf(p.bbox) : null);
+      peers[p.id] = p; color(p.id);
+    }
     // a gemeente node is about itself only: no count of other regions under its map
     $("who").hidden = isGemeente(r.self);
     $("who").textContent = `Node voor ${regionName(peers[r.self]) || r.self} · ${r.peers.filter(p => p.alive).length} van ${r.peers.length} regio’s online`;

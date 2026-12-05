@@ -162,3 +162,58 @@ def test_a_node_manages_and_crawls_only_its_own_sites(monkeypatch, tmp_path):
         assert nodes["noord-brabant"].sites.sites == {} and len(nodes["s-hertogenbosch"].sites.sites) == 1
 
     asyncio.run(go())
+
+
+def test_gossip_carries_digests_whose_size_does_not_depend_on_the_outline(monkeypatch, tmp_path):
+    """A detailed outline (here 50 000 corners) is not sent around every second: its version is."""
+    import math
+    from geofed.federation import Peer, Registry
+    from geofed.geo import Region
+    ring = [[5.3 + 0.05 * math.cos(2 * math.pi * i / 50_000), 51.65 + 0.03 * math.sin(2 * math.pi * i / 50_000)]
+            for i in range(50_000)]
+    big = Region({"type": "Feature", "properties": {"name": "Gemeente Groot"},
+                  "geometry": {"type": "Polygon", "coordinates": [ring + [ring[0]]]}})
+    small = Region.from_bbox(big.bbox)
+    sizes = [len(json.dumps(Registry(Peer("x", "http://x", r)).snapshot())) for r in (big, small)]
+    assert abs(sizes[0] - sizes[1]) < 40 and sizes[0] < 600   # only the name differs
+    entry = Registry(Peer("x", "http://x", big)).snapshot()[0]
+    assert "region" not in entry and entry["name"] == "Gemeente Groot" and len(entry["region_v"]) == 16
+
+
+def test_a_redrawn_and_renamed_region_reaches_every_node(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    vught = nodes["vught"]
+    b = vught.cfg.region.bbox
+    w, s, e, n = b.min_lon + 0.01, b.min_lat + 0.01, b.max_lon - 0.01, b.max_lat - 0.01
+    new = {"type": "Polygon", "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]}
+    vught.area.update(new, "Gemeente Vught (nieuw)")
+    sent = []
+    real = router.handle_async_request
+
+    async def spy(request):
+        if request.url.path == "/federation/gossip":
+            sent.append(json.loads(request.content))
+        return await real(request)
+    router.handle_async_request = spy
+
+    async def rounds(k):
+        for _ in range(k):
+            for node in nodes.values():
+                node.registry.tick()
+                node._refresh_self()
+                # gossip only along the tree, so the news has to travel via noord-brabant
+                for other in {"vught": ["noord-brabant"], "s-hertogenbosch": ["noord-brabant"],
+                              "noord-brabant": ["nederland"], "nederland": []}[node.id]:
+                    await node._gossip_with(f"http://{other}")
+                await node._fetch_outlines()
+
+    async def go():
+        await rounds(2)          # noord-brabant hears of the new outline and fetches it from vught
+        router.down.add("vught")  # then vught goes down: the others get it from noord-brabant
+        await rounds(3)
+    asyncio.run(go())
+    for nid in ("nederland", "noord-brabant", "s-hertogenbosch"):
+        p = nodes[nid].registry.peers["vught"]
+        assert p.region.geojson == vught.cfg.region.geojson and p.name == "Gemeente Vught (nieuw)", nid
+        assert not p.outdated
+    assert sent and all("region" not in e for m in sent for e in m["peers"])

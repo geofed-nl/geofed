@@ -11,9 +11,16 @@ Membership uses a small gossip protocol: every node keeps a heartbeat counter
 that it bumps each round, and pushes its view of all peers to a few random
 peers. A peer is considered alive while its heartbeat keeps rising; there is
 no central registry, so any node can join through any seed.
+
+Gossip carries a digest of each peer, not its outline: an outline can be tens of
+kilobytes, and a whole country of them would be megabytes every second. The digest
+has the outline's version (a hash) and its bounding box; a node fetches the outline
+itself (GET /federation/region/{id}) only when that version changes.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import random
 import time
 from dataclasses import dataclass, field
@@ -33,9 +40,25 @@ class Peer:
     children: list[str] = field(default_factory=list)  # aggregators: ids of the regions below
     role: str = ""  # "gemeente" (holds an index) or "aggregator"; "" = infer from children
     parent: str = ""  # the address of the aggregator this node asked to join ("" = none)
+    region_v: str = ""  # the version of the peer's current outline (as gossip says)
+    outline_v: str = ""  # the version of the outline held here ("" = only its bounding box so far)
+    label: str = ""  # the region's name as gossip says, until the outline is here
+    source: str = ""  # a node that told us about this peer: a second place to fetch the outline
+    retry_at: float = 0.0  # fetching the outline failed: not again before this (monotonic)
 
     def __post_init__(self) -> None:
         self.role = self.role or ("aggregator" if self.children else "gemeente")
+        if not self.region_v:  # made from a full outline
+            self.region_v = self.outline_v = region_version(self.region.geojson)
+
+    def set_region(self, region: Region) -> None:
+        self.region = region
+        self.region_v = self.outline_v = region_version(region.geojson)
+
+    @property
+    def outdated(self) -> bool:
+        """Gossip knows a newer outline than the one held here."""
+        return self.outline_v != self.region_v
 
     @property
     def is_leaf(self) -> bool:
@@ -46,18 +69,29 @@ class Peer:
         """The region's display name, from its GeoJSON (falls back to the id)."""
         g = self.region.geojson or {}
         feats = g.get("features") or [g]
-        return next((f.get("properties", {}).get("name") for f in feats
-                     if (f.get("properties") or {}).get("name")), self.id)
+        own = next((f.get("properties", {}).get("name") for f in feats
+                    if (f.get("properties") or {}).get("name")), None)
+        return (own if own and not self.outdated else None) or self.label or own or self.id
+
+    def to_digest(self) -> dict:
+        """What gossip carries: everything but the outline, whose size has no bound."""
+        return {"id": self.id, "url": self.url, "heartbeat": self.heartbeat, "doc_count": self.doc_count,
+                "extent": self.extent.to_list() if self.extent else None,
+                "children": self.children, "role": self.role, "parent": self.parent,
+                "name": self.name, "region_v": self.region_v, "bbox": self.region.bbox.to_list()}
 
     def to_dict(self) -> dict:
-        return {"id": self.id, "url": self.url, "region": self.region.geojson,
-                "heartbeat": self.heartbeat, "doc_count": self.doc_count,
-                "extent": self.extent.to_list() if self.extent else None,
-                "children": self.children, "role": self.role, "parent": self.parent}
+        return {**self.to_digest(), "region": self.region.geojson}
 
     def covers(self, b: BBox) -> bool:
         """Could this peer (or the regions below it) hold documents inside b?"""
         return self.region.intersects_bbox(b) or bool(self.extent and self.extent.intersects(b))
+
+
+def region_version(geojson: dict | None) -> str:
+    """A short hash of an outline: it changes when the outline (or its name) does."""
+    raw = json.dumps(geojson, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
 class Registry:
@@ -78,21 +112,33 @@ class Registry:
         self.me.heartbeat += 1
         self.me.updated_at = time.monotonic()
 
-    def merge(self, entries: list[dict]) -> None:
+    def merge(self, entries: list[dict], source: str = "") -> None:
+        """Gossip from a node at source: digests (an outline's version and bbox), or full entries
+        with the outline itself (older nodes, tests)."""
         now = time.monotonic()
         for e in entries:
             if e["id"] == self.me.id or not self.accept(e):
                 continue
             p = self.peers.get(e["id"])
             if p is None:
-                p = Peer(e["id"], e["url"], Region(e["region"]), e["heartbeat"], now)
+                if e.get("region"):
+                    p = Peer(e["id"], e["url"], Region(e["region"]), e["heartbeat"], now)
+                else:  # its bounding box until the outline is fetched
+                    p = Peer(e["id"], e["url"], Region.from_bbox(BBox(*e["bbox"])), e["heartbeat"], now,
+                             region_v=e.get("region_v") or "?", outline_v="")
                 self.peers[p.id] = p
             elif e["heartbeat"] > p.heartbeat:
                 p.heartbeat, p.updated_at, p.url = e["heartbeat"], now, e["url"]
-                if e["region"] != p.region.geojson:
-                    p.region = Region(e["region"])
+                if e.get("region") and region_version(e["region"]) != p.outline_v:
+                    p.set_region(Region(e["region"]))
+                elif e.get("region_v") and e["region_v"] != p.region_v:
+                    p.region_v, p.retry_at = e["region_v"], 0.0  # redrawn: fetch the new outline
+                    if not p.outline_v and e.get("bbox"):
+                        p.region = Region.from_bbox(BBox(*e["bbox"]))
             else:
                 continue
+            p.label = e.get("name") or p.label
+            p.source = source or p.source
             p.extent = BBox(*e["extent"]) if e.get("extent") else None
             p.doc_count = e.get("doc_count", 0)
             p.children = list(e.get("children") or [])
@@ -106,7 +152,13 @@ class Registry:
         return [p for p in self.peers.values() if self.is_alive(p)]
 
     def snapshot(self) -> list[dict]:
-        return [p.to_dict() for p in self.peers.values() if not (self.hidden and p is self.me)]
+        """What this node gossips: a digest of every peer it knows."""
+        return [p.to_digest() for p in self.peers.values() if not (self.hidden and p is self.me)]
+
+    def outdated(self) -> list[Peer]:
+        """Peers whose current outline is not here yet, and may be fetched now."""
+        now = time.monotonic()
+        return [p for p in self.peers.values() if p is not self.me and p.outdated and p.retry_at <= now]
 
     def gossip_targets(self, fanout: int = 3) -> list[Peer]:
         others = [p for p in self.peers.values() if p.id != self.me.id]
