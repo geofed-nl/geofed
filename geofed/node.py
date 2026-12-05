@@ -264,7 +264,7 @@ class Node:
                 self.registry.tick()
                 self.registry.hidden = not self.ready  # not set up: don't show up anywhere yet
                 if self.ready:
-                    self._refresh_self()
+                    await asyncio.to_thread(self._refresh_self)  # walks all documents: not on the loop
                     targets = [p.url for p in self.registry.gossip_targets()]
                     parent = self.membership.parent_url
                     if len(self.registry.peers) == 1:
@@ -335,16 +335,17 @@ class Node:
             if why:
                 result["rejected"][d["id"]] = why
                 continue
-            self.index.put(d, self.id)
             stored.append(d)
             result["stored"][self.id] = result["stored"].get(self.id, 0) + 1
+        if stored:  # tokenising and writing: in a worker thread, so searches and gossip go on
+            await asyncio.to_thread(self.index.put_many, stored, self.id)
         if adopt and stored:
             self.sites.adopt(stored)
         return result
 
     async def delete_everywhere(self, doc_id: str) -> dict:
         """Remove a document from this gemeente's index (the only place it is kept)."""
-        return {self.id: self.index.delete(doc_id)} if self.is_leaf else {}
+        return {self.id: await asyncio.to_thread(self.index.delete, doc_id)} if self.is_leaf else {}
 
     # ---- federated search ----------------------------------------------
     # A search runs in two phases over the tree below this node: (1) term statistics, summed
@@ -428,18 +429,21 @@ class Node:
         out["children"] = list(await asyncio.gather(*(child(c) for c in self.children.ids)))
         return out
 
+    def _leaf_stats(self, q: InternalQuery) -> dict:
+        t0 = time.perf_counter()
+        mine = {self.id}
+        variants = self.index.variants(q.terms, mine) if q.expand else {}
+        extra = [v for vs in variants.values() for v in vs]
+        out = self.index.stats(list(q.terms) + extra, mine).to_dict()
+        out["variants"] = variants
+        out["nodes"] = {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1)}}
+        return out
+
     async def tree_stats(self, q: InternalQuery) -> dict:
         """Phase 1: document frequencies, plus (with expand) words related to the query terms,
         so the coordinator can expand the query from the numbers of the whole tree."""
         if self.is_leaf:
-            t0 = time.perf_counter()
-            mine = {self.id}
-            variants = self.index.variants(q.terms, mine) if q.expand else {}
-            extra = [v for vs in variants.values() for v in vs]
-            out = self.index.stats(list(q.terms) + extra, mine).to_dict()
-            out["variants"] = variants
-            out["nodes"] = {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1)}}
-            return out
+            return await asyncio.to_thread(self._leaf_stats, q)
         parts, nodes = await self._fan_out(q, "/internal/stats")
         stats, variants = Stats(), {}
         for part in parts:
@@ -454,6 +458,38 @@ class Node:
         box = BBox(*q.bbox) if q.bbox else BBox.around(*q.circle) if q.circle else None
         return box is not None and self.cfg.region.intersects_bbox(box)
 
+    def _leaf_search(self, q: InternalQuery) -> dict:
+        """This gemeente's part of a search (see tree_search)."""
+        two_phase = q.stats is not None or q.groups is not None
+        t0 = time.perf_counter()
+        mine = {self.id}
+        stats, groups, expanded, fuzzy = (Stats.from_dict(q.stats) if q.stats else None), q.groups, {}, {}
+        if not two_phase:
+            variants = self.index.variants(q.terms, mine) if q.terms else {}
+            stats = self.index.stats(list(q.terms) + [v for vs in variants.values() for v in vs], mine)
+            groups, expanded, fuzzy = expand_query(q.terms, variants, stats)
+        hits = self.index.search(
+            q.terms, stats, owners=mine,
+            bbox=BBox(*q.bbox) if q.bbox else None,
+            circle=tuple(q.circle) if q.circle else None,
+            near=tuple(q.near) if q.near else None,
+            half_life_km=q.half_life_km, k=q.k * OVERSAMPLE,
+            groups=[[(t, w) for t, w in g] for g in groups] if groups else None,
+            kind=q.kind, date_from=q.date_from, sort=q.sort,
+            today=dt.date.fromisoformat(q.today) if q.today else None, past_events=q.past_events,
+            area_in=self._area_meets(q), explain=not two_phase)
+        for h in hits:
+            h["served_by"] = self.id
+            h["site_types"] = self.sites.types_of_doc(h.get("id", ""))  # overheid, nieuws, …
+            if not h.get("location"):
+                h["area"] = self.id  # about the whole gemeente
+        out = {"hits": merge_hits(hits, q.sort, q.k if two_phase else q.k * OVERSAMPLE),
+               "nodes": {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1),
+                                   "hits": len(hits)}}}
+        if not two_phase:
+            out.update(stats=stats.to_dict(), expanded=expanded, fuzzy=fuzzy)
+        return out
+
     async def tree_search(self, q: InternalQuery) -> dict:
         """The best hits of this node's tree, in one round trip.
 
@@ -464,35 +500,8 @@ class Node:
         statistics, so scores compare across gemeenten. (With stats and groups given, the
         older two-phase way: the coordinator already summed the statistics.)"""
         two_phase = q.stats is not None or q.groups is not None
-        if self.is_leaf:
-            t0 = time.perf_counter()
-            mine = {self.id}
-            stats, groups, expanded, fuzzy = (Stats.from_dict(q.stats) if q.stats else None), q.groups, {}, {}
-            if not two_phase:
-                variants = self.index.variants(q.terms, mine) if q.terms else {}
-                stats = self.index.stats(list(q.terms) + [v for vs in variants.values() for v in vs], mine)
-                groups, expanded, fuzzy = expand_query(q.terms, variants, stats)
-            hits = self.index.search(
-                q.terms, stats, owners=mine,
-                bbox=BBox(*q.bbox) if q.bbox else None,
-                circle=tuple(q.circle) if q.circle else None,
-                near=tuple(q.near) if q.near else None,
-                half_life_km=q.half_life_km, k=q.k * OVERSAMPLE,
-                groups=[[(t, w) for t, w in g] for g in groups] if groups else None,
-                kind=q.kind, date_from=q.date_from, sort=q.sort,
-                today=dt.date.fromisoformat(q.today) if q.today else None, past_events=q.past_events,
-                area_in=self._area_meets(q), explain=not two_phase)
-            for h in hits:
-                h["served_by"] = self.id
-                h["site_types"] = self.sites.types_of_doc(h.get("id", ""))  # overheid, nieuws, …
-                if not h.get("location"):
-                    h["area"] = self.id  # about the whole gemeente
-            out = {"hits": merge_hits(hits, q.sort, q.k if two_phase else q.k * OVERSAMPLE),
-                   "nodes": {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1),
-                                       "hits": len(hits)}}}
-            if not two_phase:
-                out.update(stats=stats.to_dict(), expanded=expanded, fuzzy=fuzzy)
-            return out
+        if self.is_leaf:  # scoring is CPU work: in a worker thread, so the loop keeps answering
+            return await asyncio.to_thread(self._leaf_search, q)
         parts, nodes = await self._fan_out(q, "/internal/search")
         if two_phase:
             return {"hits": merge_hits([h for part in parts for h in part["hits"]], q.sort, q.k), "nodes": nodes}

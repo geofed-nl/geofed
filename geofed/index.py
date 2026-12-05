@@ -14,6 +14,7 @@ import math
 import os
 import re
 import threading
+from contextlib import contextmanager
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -119,14 +120,56 @@ def _cell(lat: float, lon: float) -> tuple[int, int]:
     return (math.floor(lat / GRID_DEG), math.floor(lon / GRID_DEG))
 
 
+class RWLock:
+    """Many readers at once, or one writer. A waiting writer goes first: new readers wait for it,
+    so a stream of searches cannot starve a crawl's writes. Not reentrant."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writer = False
+        self._waiting = 0
+
+    @contextmanager
+    def read(self):
+        with self._cond:
+            while self._writer or self._waiting:
+                self._cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                if not self._readers:
+                    self._cond.notify_all()
+
+    @contextmanager
+    def write(self):
+        with self._cond:
+            self._waiting += 1
+            while self._writer or self._readers:
+                self._cond.wait()
+            self._waiting -= 1
+            self._writer = True
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
+
+
 class LocalIndex:
-    """Thread-safe in-memory index with an append-only JSONL log for durability."""
+    """In-memory index with an append-only JSONL log for durability. Safe to use from several
+    threads: searches run side by side (a read lock), a change waits for them (the write lock).
+    The node calls it from worker threads, so a long search never stops the event loop."""
 
     def __init__(self, data_dir: str | None = None):
         self.docs: dict[str, Doc] = {}
         self.postings: dict[str, set[str]] = defaultdict(set)
         self.grid: dict[tuple[int, int], set[str]] = defaultdict(set)
-        self._lock = threading.RLock()
+        self._lock = RWLock()
         self._log = None
         if data_dir:
             os.makedirs(data_dir, exist_ok=True)
@@ -161,13 +204,21 @@ class LocalIndex:
             self._log.flush()
 
     # ---- mutation ----------------------------------------------------
+    def reading(self):
+        """For code outside the index that walks over self.docs: hold this while doing so."""
+        return self._lock.read()
+
     def put(self, doc: dict, owner: str) -> None:
-        with self._lock:
-            self._put(doc, owner)
-            self._append({"op": "put", "owner": owner, "doc": doc})
+        self.put_many([doc], owner)
+
+    def put_many(self, docs: list[dict], owner: str) -> None:
+        with self._lock.write():
+            for doc in docs:
+                self._put(doc, owner)
+                self._append({"op": "put", "owner": owner, "doc": doc})
 
     def delete(self, doc_id: str) -> bool:
-        with self._lock:
+        with self._lock.write():
             ok = self._delete(doc_id)
             if ok:
                 self._append({"op": "del", "id": doc_id})
@@ -205,21 +256,26 @@ class LocalIndex:
     def count(self, owners: set[str] | None = None) -> int:
         if owners is None:
             return len(self.docs)
-        return sum(1 for d in self.docs.values() if d.owner in owners)
+        with self._lock.read():
+            return sum(1 for d in self.docs.values() if d.owner in owners)
 
     def extent(self, owner: str) -> BBox | None:
         """Bounding box of located docs this node owns (advertised via gossip)."""
-        pts = [(d.lon, d.lat) for d in self.docs.values() if d.owner == owner and d.has_location]
+        with self._lock.read():
+            pts = [(d.lon, d.lat) for d in self.docs.values() if d.owner == owner and d.has_location]
         return BBox.of_points(pts) if pts else None
 
     def stats(self, terms: Iterable[str], owners: set[str] | None) -> Stats:
-        with self._lock:
-            docs = [d for d in self.docs.values() if owners is None or d.owner in owners]
-            df = {}
-            for t in set(terms):
-                ids = self.postings.get(t, ())
-                df[t] = sum(1 for i in ids if owners is None or self.docs[i].owner in owners)
-            return Stats(len(docs), sum(d.length for d in docs), df)
+        with self._lock.read():
+            return self._stats(terms, owners)
+
+    def _stats(self, terms: Iterable[str], owners: set[str] | None) -> Stats:
+        docs = [d for d in self.docs.values() if owners is None or d.owner in owners]
+        df = {}
+        for t in set(terms):
+            ids = self.postings.get(t, ())
+            df[t] = sum(1 for i in ids if owners is None or self.docs[i].owner in owners)
+        return Stats(len(docs), sum(d.length for d in docs), df)
 
     def variants(self, terms: Iterable[str], owners: set[str] | None,
                  per_kind: int = 10) -> dict[str, dict[str, str]]:
@@ -232,7 +288,7 @@ class LocalIndex:
 
         Returns {term: {variant: kind}}, at most per_kind of each kind (most common first).
         """
-        with self._lock:
+        with self._lock.read():
             def df(t: str) -> int:
                 return sum(1 for i in self.postings.get(t, ())
                            if owners is None or self.docs[i].owner in owners)
@@ -305,7 +361,7 @@ class LocalIndex:
         if groups is None:
             groups = [[(t, 1.0)] for t in terms]
         terms = list(dict.fromkeys(t for g in groups for t, _ in g))
-        with self._lock:
+        with self._lock.read():
             if circle and not bbox:
                 bbox = BBox.around(*circle)
             if terms:
@@ -319,7 +375,7 @@ class LocalIndex:
             else:
                 cand = set(self.docs)
 
-            stats = stats or self.stats(terms, owners)
+            stats = stats or self._stats(terms, owners)  # already holding the read lock
             avgdl = stats.avgdl
             idf = {t: math.log(1 + (stats.n_docs - stats.df.get(t, 0) + 0.5)
                                / (stats.df.get(t, 0) + 0.5)) for t in set(terms)}
