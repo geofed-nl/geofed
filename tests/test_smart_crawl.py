@@ -397,9 +397,9 @@ def test_the_crawl_state_is_stored_in_sqlite_and_saved_incrementally(tmp_path):
     assert len(state.pages) == 100 and state.claimed("d7") and state.sites["v.example"]["lat"] == 51.6
 
     written = []
-    real = state.store.write
-    state.store.write = lambda scope, pages, gone, *rest: (written.append((set(pages), gone)),
-                                                           real(scope, pages, gone, *rest))
+    real = state.store.write_rows
+    state.store.write_rows = lambda scope, rows: (written.append(({r[1] for r in rows[1]}, {r[1] for r in rows[0]})),
+                                                  real(scope, rows))
     state.save()
     assert written[-1] == (set(), set())                     # nothing changed: nothing written
     state.put_page("https://v.example/new", {"v": 7, "fetched": 2.0, "docs": ["dn"]})
