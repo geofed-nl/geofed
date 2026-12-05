@@ -1,8 +1,12 @@
 """Index work and page parsing run in worker threads: while a gemeente searches or crawls, its
 event loop keeps answering (gossip heartbeats go on, so it is never wrongly marked down)."""
 import asyncio
+import os
+import sqlite3
+import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import httpx
@@ -23,19 +27,33 @@ def busy(seconds=BUSY):
         sum(range(200))
 
 
+STALL = {"stack": ""}  # where the loop was during the longest pause (for the failure message)
+
+
 async def longest_pause(work):
-    """The longest the event loop went without running a 5 ms ticker, while `work` ran."""
-    gaps, done = [], False
+    """The longest the event loop went without running a 5 ms ticker, while `work` ran. A
+    watchdog thread notes where the loop thread was when it had not ticked for 30 ms."""
+    gaps, done, last = [], False, [time.perf_counter()]
+    loop_thread, worst = threading.get_ident(), [0.0]
 
     async def ticker():
-        last = time.perf_counter()
         while not done:
             await asyncio.sleep(0.005)
             now = time.perf_counter()
-            gaps.append(now - last)
-            last = now
+            gaps.append(now - last[0])
+            last[0] = now
 
+    def watchdog():
+        while not done:
+            time.sleep(0.01)
+            gap = time.perf_counter() - last[0]
+            if gap > 0.03 and gap > worst[0] and (frame := sys._current_frames().get(loop_thread)):
+                worst[0] = gap
+                STALL["stack"] = "".join(traceback.format_stack(frame)[-8:])
+
+    STALL["stack"] = ""
     t = asyncio.create_task(ticker())
+    threading.Thread(target=watchdog, daemon=True).start()
     await asyncio.sleep(0.02)
     result = await work
     done = True
@@ -97,7 +115,43 @@ def test_the_loop_keeps_running_during_a_crawl(node, monkeypatch):
 
     pause, s = asyncio.run(go())
     assert s["state"] == "done" and len(s["doc_ids"]) >= 3  # several pages were parsed ...
-    assert pause < 0.1                                     # ... without holding up the loop
+    assert pause < 0.1, f"the loop stood still {pause:.2f} s, here:\n{STALL['stack']}"  # ... without holding up the loop
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_a_crawl_does_no_sqlite_work_on_the_loop(tmp_path, monkeypatch, backend):
+    """The crawl state and (on SQLite) the index are read and written in worker threads: a
+    slow disk (a checkpoint, an fsync) can then never hold up the loop."""
+    on_loop, watching, loop_thread = [], [False], threading.get_ident()
+    real_connect = sqlite3.connect
+
+    def connect(*a, **kw):
+        db = real_connect(*a, **kw)
+        db.set_trace_callback(lambda sql: on_loop.append(sql) if watching[0]
+                              and threading.get_ident() == loop_thread else None)
+        return db
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    monkeypatch.setenv("GEOFED_INDEX", backend)
+    monkeypatch.setenv("GEOFED_NODE_ID", "vught")
+    monkeypatch.setenv("GEOFED_REGION", str(ROOT / "regions" / "vught.geojson"))
+    monkeypatch.setenv("GEOFED_DATA_DIR", str(tmp_path))
+    n = Node(Config())
+    n.sites = SiteManager(n, n.cfg.sites_file, {"per_host_delay_s": 0, "concurrency": 2},
+                          client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    async def go():
+        n.http = httpx.AsyncClient()
+        s = n.sites.add(SiteIn(url="v.example", max_pages=4))
+        watching[0] = True
+        await n.sites.tasks[s["id"]]
+        n.sites.start(s["id"])                  # again: now with a stored state and documents
+        await n.sites.tasks[s["id"]]
+        watching[0] = False
+        return n.sites.get(s["id"])
+
+    s = asyncio.run(go())
+    assert s["state"] == "done" and s["doc_ids"]
+    assert on_loop == [], on_loop[:5]
 
 
 def test_searches_read_at_the_same_time_and_a_write_waits_for_them():

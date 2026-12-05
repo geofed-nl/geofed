@@ -197,6 +197,18 @@ class SiteManager:
         legacy = s.pop("crawl_state", None)
         return CrawlState(data=legacy, store=self.crawl_store, scope=s["id"], revisit_hours=revisit_hours)
 
+    async def _crawl_state_async(self, s: dict, revisit_hours: dict | None = None) -> CrawlState:
+        """_crawl_state, with the store read in a worker thread (not on the event loop)."""
+        if s.get("crawl_state") is not None:  # still in its entry: moved to the store, once
+            return self._crawl_state(s, revisit_hours)
+        stored = await self.crawl_store.load_async(s["id"])
+        return CrawlState(store=self.crawl_store, scope=s["id"], revisit_hours=revisit_hours, stored=stored)
+
+    def _docs(self, ids) -> list:
+        """These documents from the index (missing ones left out). On SQLite these are queries:
+        from async code, call it in a worker thread."""
+        return [d for d in (self.node.index.docs.get(i) for i in ids) if d is not None]
+
     # ---- storage ------------------------------------------------------
     def _save(self) -> None:
         if not self.path:
@@ -341,14 +353,17 @@ class SiteManager:
                 self._locate(s)
         self._save()
 
-    def _locate(self, s: dict) -> None:
+    def _locate(self, s: dict, docs: list | None = None) -> None:
         """An entry without a pin gets a position only if its own pages clearly say where the
         website is: the same coordinates or postcode on its home page, or on several pages.
-        Otherwise it has none: the website is about the whole gemeente."""
+        Otherwise it has none: the website is about the whole gemeente. docs: its documents,
+        already looked up (in a worker thread, by a crawl)."""
         if s.get("address") and s.get("lat") is not None:  # its own postal address, found and looked up
             s["located"] = True
             return
-        docs = [d for d in (self.node.index.docs.get(i) for i in s.get("doc_ids", [])) if d and d.has_location]
+        if docs is None:
+            docs = self._docs(s.get("doc_ids", []))
+        docs = [d for d in docs if d.has_location]
         pts = Counter((d.lat, d.lon) for d in docs if any(t in EVIDENCE for t in d.data.get("tags") or []))
         home = next((d for d in docs if normalize_url(d.data.get("url") or "") == s["url"]
                      and any(t in EVIDENCE for t in d.data.get("tags") or [])), None)
@@ -466,8 +481,9 @@ class SiteManager:
     async def remove(self, site_id: str, keep_docs: bool = False) -> dict:
         s = self.get(site_id)
         task = self.tasks.pop(site_id, None)
-        if task:
-            task.cancel()
+        if task and not task.done():
+            task.cancel()  # and wait until its last save is written, before the state goes
+            await asyncio.gather(task, return_exceptions=True)
         removed = 0
         if not keep_docs:
             for doc_id in s.get("doc_ids", []):
@@ -482,7 +498,7 @@ class SiteManager:
                               "max_pages": s.get("max_pages"), "types": s.get("types") or [],
                               "pin": [s["lat"], s["lon"]] if s.get("pinned") else None, "at": time.time()})
         del self.sites[site_id]
-        self.crawl_store.clear(site_id)
+        await self.crawl_store.clear_async(site_id)
         self._save()
         return {"removed": site_id, "docs_removed": removed}
 
@@ -712,20 +728,19 @@ class SiteManager:
                         self._attach(s, d["id"])
 
             # what this site's earlier crawls found, so this one only does new work
-            state = self._crawl_state(s, prof["revisit"])
+            state = await self._crawl_state_async(s, prof["revisit"])
             # crawled before state was kept: old documents this crawl does not produce again go
             legacy = set(s.get("doc_ids", [])) if not state.pages else set()
+            known = await asyncio.to_thread(self._docs, list(s.get("doc_ids", [])))  # not on the loop
             if local:
                 # from before crawls stayed on their website: pages of other listed websites that a
                 # followed link brought in (those websites are crawled, and found, by their own entry)
                 for u in [u for u in state.pages if host_of(u) in others]:
                     state.drop_page(u)
-                legacy |= {d for d in s.get("doc_ids", []) if (x := self.node.index.docs.get(d))
-                           and host_of(x.data.get("url")) in others}
+                legacy |= {x.id for x in known if host_of(x.data.get("url")) in others}
             if not local:
                 # from before general websites: pages a followed link brought in from other websites
-                legacy |= {d for d in s.get("doc_ids", []) if (x := self.node.index.docs.get(d))
-                           and host_of(x.data.get("url")) != s["host"]}
+                legacy |= {x.id for x in known if host_of(x.data.get("url")) != s["host"]}
             crawler = Crawler(cfg, placer, sink, client,
                               deleter=self._delete_ids, state=state, force=force and local,
                               venues=venues if local else gaz, news_only=not local,
@@ -790,7 +805,7 @@ class SiteManager:
                 s["state"], s["error"] = "error", f"{type(exc).__name__}: {exc}"
             finally:
                 if s["id"] in self.sites:  # (removed meanwhile: its state went with it)
-                    state.save()
+                    await state.save_async()
                 for doc_id in s.get("doc_ids", []):
                     if self.doc_site.get(doc_id) == s["id"]:
                         del self.doc_site[doc_id]
@@ -800,8 +815,8 @@ class SiteManager:
                 found = next((x for x in crawler.sites.values() if x.seed is seeds[0]), None) if local else None
                 if found and found.address and not s.get("pinned"):  # its own postal address, looked up
                     s.update(lat=found.seed.lat, lon=found.seed.lon, address=found.address, located=True)
-                if not s.get("pinned"):
-                    self._locate(s)  # the website's address, if its pages now give one
+                if not s.get("pinned"):  # the website's address, if its pages now give one
+                    self._locate(s, await asyncio.to_thread(self._docs, list(s.get("doc_ids", []))))
                 self.running.pop(s["id"], None)
                 s["last_crawl"] = time.time()
                 if s["id"] in self.sites:

@@ -16,10 +16,12 @@ only the pages that changed since the last save are written.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import os
 import sqlite3
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -45,13 +47,17 @@ DEFAULT_REVISIT_HOURS = {
 
 class CrawlStore:
     """Crawl states on disk, in SQLite: per scope (a website's id on a node, "default" on the
-    command line) one row per page, and the feeds and hosts it knows. None: in memory only."""
+    command line) one row per page, and the feeds and hosts it knows. None: in memory only.
+
+    A node reads and writes it from worker threads (load_async, CrawlState.save_async), so a
+    slow disk never holds up the event loop: one connection, one call at a time (the lock)."""
 
     def __init__(self, path: str | Path | None):
         self.path = str(path) if path else ":memory:"
         if path:
             os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
         self.db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        self.lock = threading.Lock()
         self.db.executescript("""
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
@@ -62,40 +68,60 @@ class CrawlStore:
         """)
 
     def load(self, scope: str) -> dict:
-        out = {"pages": {u: json.loads(e) for u, e in
-                         self.db.execute("SELECT url, entry FROM pages WHERE scope = ?", (scope,))},
-               "feeds": {}, "sites": {}, "robots": {}}
-        for kind, key, value in self.db.execute("SELECT kind, key, value FROM extra WHERE scope = ?", (scope,)):
-            out.setdefault(kind, {})[key] = json.loads(value)
+        with self.lock:
+            out = {"pages": {u: json.loads(e) for u, e in
+                             self.db.execute("SELECT url, entry FROM pages WHERE scope = ?", (scope,))},
+                   "feeds": {}, "sites": {}, "robots": {}}
+            for kind, key, value in self.db.execute("SELECT kind, key, value FROM extra WHERE scope = ?", (scope,)):
+                out.setdefault(kind, {})[key] = json.loads(value)
         return out
 
+    async def load_async(self, scope: str) -> dict:
+        return await asyncio.to_thread(self.load, scope)
+
     def has(self, scope: str) -> bool:
-        return self.db.execute("SELECT 1 FROM pages WHERE scope = ? UNION ALL "
-                               "SELECT 1 FROM extra WHERE scope = ? LIMIT 1", (scope, scope)).fetchone() is not None
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM pages WHERE scope = ? UNION ALL SELECT 1 FROM extra "
+                                   "WHERE scope = ? LIMIT 1", (scope, scope)).fetchone() is not None
+
+    @staticmethod
+    def rows(scope: str, pages: dict[str, dict], gone: set[str], feeds: dict, sites: dict,
+             robots: dict | None = None) -> tuple[list, list, list]:
+        """What write() stores, as rows: made where the state is changed (the event loop), so
+        a worker thread writes a snapshot and never reads entries the crawl is changing."""
+        return ([(scope, u) for u in gone],
+                [(scope, u, json.dumps(e, ensure_ascii=False)) for u, e in pages.items()],
+                [(scope, kind, k, json.dumps(v, ensure_ascii=False))
+                 for kind, d in (("feeds", feeds), ("sites", sites), ("robots", robots or {})) for k, v in d.items()])
+
+    def write_rows(self, scope: str, rows: tuple[list, list, list]) -> None:
+        """One transaction: the pages that changed, those dropped, and all feeds, hosts and
+        robots.txt files (few)."""
+        gone, pages, extra = rows
+        with self.lock:
+            db = self.db
+            db.execute("BEGIN")
+            try:
+                db.executemany("DELETE FROM pages WHERE scope = ? AND url = ?", gone)
+                db.executemany("INSERT OR REPLACE INTO pages VALUES (?, ?, ?)", pages)
+                db.execute("DELETE FROM extra WHERE scope = ?", (scope,))
+                db.executemany("INSERT INTO extra VALUES (?, ?, ?, ?)", extra)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
 
     def write(self, scope: str, pages: dict[str, dict], gone: set[str], feeds: dict, sites: dict,
               robots: dict | None = None) -> None:
-        """One transaction: the pages that changed, those dropped, and all feeds, hosts and
-        robots.txt files (few)."""
-        db = self.db
-        db.execute("BEGIN")
-        try:
-            db.executemany("DELETE FROM pages WHERE scope = ? AND url = ?", [(scope, u) for u in gone])
-            db.executemany("INSERT OR REPLACE INTO pages VALUES (?, ?, ?)",
-                           [(scope, u, json.dumps(e, ensure_ascii=False)) for u, e in pages.items()])
-            db.execute("DELETE FROM extra WHERE scope = ?", (scope,))
-            db.executemany("INSERT INTO extra VALUES (?, ?, ?, ?)",
-                           [(scope, kind, k, json.dumps(v, ensure_ascii=False))
-                            for kind, d in (("feeds", feeds), ("sites", sites), ("robots", robots or {}))
-                            for k, v in d.items()])
-            db.execute("COMMIT")
-        except BaseException:
-            db.execute("ROLLBACK")
-            raise
+        self.write_rows(scope, self.rows(scope, pages, gone, feeds, sites, robots))
 
     def clear(self, scope: str) -> None:
-        self.db.execute("DELETE FROM pages WHERE scope = ?", (scope,))
-        self.db.execute("DELETE FROM extra WHERE scope = ?", (scope,))
+        with self.lock:
+            self.db.execute("DELETE FROM pages WHERE scope = ?", (scope,))
+            self.db.execute("DELETE FROM extra WHERE scope = ?", (scope,))
+
+    async def clear_async(self, scope: str) -> None:
+        await asyncio.to_thread(self.clear, scope)
 
 
 class _Pages(dict):
@@ -125,14 +151,17 @@ class _Pages(dict):
 class CrawlState:
     """path: a SQLite file (the command line; a .json file of before is taken over once).
     store + scope: a website's state in the node's store. data: a state as a dict (taken into
-    the store, if any: a state from before it was stored there)."""
+    the store, if any: a state from before it was stored there). stored: what the store holds
+    for scope, already loaded (CrawlStore.load_async: not on the event loop)."""
 
     def __init__(self, path: str | Path | None = None, data: dict | None = None,
-                 revisit_hours: dict | None = None, store: CrawlStore | None = None, scope: str = "default"):
+                 revisit_hours: dict | None = None, store: CrawlStore | None = None, scope: str = "default",
+                 stored: dict | None = None):
         self.revisit = {**DEFAULT_REVISIT_HOURS, **(revisit_hours or {})}
         self._claims: dict[str, set[str]] | None = None  # doc id -> pages that produce it (built when asked)
         self._dirty: set[str] = set()
         self._gone: set[str] = set()
+        self._writing: asyncio.Future | None = None  # the last save_async's write
         self.scope = scope
         self.store = store
         if path:
@@ -146,7 +175,7 @@ class CrawlState:
         self.path = Path(self.store.path) if self.store and self.store.path != ":memory:" else None
         imported = data is not None and self.store is not None
         if data is None:
-            data = self.store.load(scope) if self.store else {}
+            data = stored if stored is not None else self.store.load(scope) if self.store else {}
         self.pages: dict[str, dict] = _Pages(data.get("pages", {}), self)
         self.feeds: dict[str, dict] = data.get("feeds", {})   # feed url -> {host, local, fetched, etag, lm}
         self.sites: dict[str, dict] = data.get("sites", {})   # host -> {local, lat, lon}
@@ -173,14 +202,32 @@ class CrawlState:
     def to_dict(self) -> dict:
         return {"pages": self.pages, "feeds": self.feeds, "sites": self.sites, "robots": self.robots}
 
-    def save(self) -> None:
-        """Write what changed since the last save (nothing to do without a store)."""
-        if not self.store:
-            return
+    def _rows(self):
         dirty, gone = self._dirty, self._gone
         self._dirty, self._gone = set(), set()
-        self.store.write(self.scope, {u: self.pages[u] for u in dirty if u in self.pages}, gone,
-                         self.feeds, self.sites, self.robots)
+        return self.store.rows(self.scope, {u: self.pages[u] for u in dirty if u in self.pages}, gone,
+                               self.feeds, self.sites, self.robots)
+
+    def save(self) -> None:
+        """Write what changed since the last save (nothing to do without a store)."""
+        if self.store:
+            self.store.write_rows(self.scope, self._rows())
+
+    async def save_async(self) -> None:
+        """save(), with the writing in a worker thread: what changed is taken now, on the loop.
+        Writes go in order (each waits for the one before), and a cancelled caller does not
+        stop a write halfway."""
+        if not self.store:
+            return
+        rows, before = self._rows(), self._writing
+
+        async def write() -> None:
+            if before is not None:
+                await asyncio.gather(before, return_exceptions=True)
+            await asyncio.to_thread(self.store.write_rows, self.scope, rows)
+
+        self._writing = asyncio.ensure_future(write())
+        await asyncio.shield(self._writing)
 
     # ---- which pages produce a document ---------------------------------
     # The crawler changes pages through these, so the reverse map stays right and asking

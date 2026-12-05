@@ -811,7 +811,7 @@ class Crawler:
             while True:
                 await asyncio.sleep(progress_every)
                 log.info("%s queued=%d", self.stats, self.frontier.qsize())
-                self.state.save()
+                await self.state.save_async()
 
         tasks = [asyncio.create_task(worker()) for _ in range(self.c["concurrency"])]
         tasks.append(asyncio.create_task(progress()))
@@ -824,7 +824,7 @@ class Crawler:
                 if site.pending:
                     await self._release(site)
             await self.flush()
-            self.state.save()
+            await self.state.save_async()
         return self.stats
 
 
