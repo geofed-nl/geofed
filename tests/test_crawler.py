@@ -152,3 +152,22 @@ def test_writes_go_to_gemeente_nodes_only():
     assert reg.leaves_under(nb) == ["vught", "s-hertogenbosch"]
     time.sleep(0.35)
     assert reg.owner_for_point(51.65, 5.29).id == "vught"       # a gemeente that is down still owns its area
+
+def test_the_kept_junk_verdicts_match_working_them_out_afresh():
+    """is_junk and _in_junk are worked out once per element; they must say what the plain
+    definitions say, for every element (nested junk, a header inside an article, hidden parts)."""
+    from geofed.crawler import content as C
+    html = """<html><body><header class="site">Logo <nav><a href="/">Home</a></nav></header>
+      <main><article><header><h1>Titel</h1><time>1 dec</time></header>
+        <div class="content"><p>Tekst <span class="share">delen</span></p>
+          <div class="sidebar widget"><ul><li><a href="/x">x</a></li></ul>
+            <div class="content-related"><p>dieper</p></div></div>
+          <p hidden>verborgen <b>vet</b></p><p style="display: none">weg</p>
+          <div role="navigation"><p>menu</p></div></div></article></main>
+      <footer><p>adres <a href="/c">contact</a></p></footer></body></html>"""
+    root = C.parse(html)
+    plain_junk = C._is_junk
+    for e in root.iter():
+        plain = plain_junk(e) or any(plain_junk(p) for p in e.ancestors())
+        assert C._in_junk(e) == plain and C.is_junk(e) == plain_junk(e), e
+    assert C.main_content(C.parse(html)).text.startswith("Titel")

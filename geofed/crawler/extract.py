@@ -13,7 +13,6 @@ import html as htmllib
 import json
 import re
 from dataclasses import dataclass, field
-from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from . import content as C
@@ -91,9 +90,12 @@ class Page:
     frames: list[str] = field(default_factory=list)  # embedded pages (an agenda widget): part of this page
 
 
-class _Parser(HTMLParser):
+class _Parser(C.Builder):
+    """One pass over the HTML: the element tree (for the main content, events and news) and,
+    alongside, the title, meta tags, links, JSON-LD and the page's text."""
+
     def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
+        super().__init__()
         self.skip = 0
         self.in_title = False
         self.in_jsonld = False
@@ -108,7 +110,17 @@ class _Parser(HTMLParser):
         self.frames: list[str] = []
 
     def handle_starttag(self, tag, attrs):
-        a = {k.lower(): (v or "") for k, v in attrs}
+        self._start(tag, super().handle_starttag(tag, attrs).attrs)
+
+    def handle_startendtag(self, tag, attrs):
+        self._start(tag, super().handle_startendtag(tag, attrs).attrs)
+        self._end(tag)
+
+    def handle_endtag(self, tag):
+        super().handle_endtag(tag)
+        self._end(tag)
+
+    def _start(self, tag, a):
         if tag == "html" and a.get("lang"):
             self.lang = a["lang"].split("-")[0].lower()
         elif tag == "title":
@@ -133,7 +145,7 @@ class _Parser(HTMLParser):
         if tag in BLOCK_TAGS:
             self.text.append("\n")
 
-    def handle_endtag(self, tag):
+    def _end(self, tag):
         if tag == "title":
             self.in_title = False
         elif tag == "script":
@@ -142,6 +154,7 @@ class _Parser(HTMLParser):
             self.skip -= 1
 
     def handle_data(self, data):
+        super().handle_data(data)
         if self.in_title:
             self.title.append(data)
         elif self.in_jsonld:
@@ -296,7 +309,7 @@ def extract(html: str, url: str, today: dt.date | None = None,
     page.addresses += [a for a in text_addresses(text) if a not in page.addresses]
 
     # ---- structure: main content, events, news
-    root = C.parse(html)
+    root = p.root
     content = C.main_content(root)
     page.main_text = content.text
     path = urlsplit(url).path
