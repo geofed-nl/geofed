@@ -5,60 +5,75 @@ uses Python's own sqlite3, so there is nothing extra to install or run, and our 
 (not FTS5's), so a document is found and scored exactly as in the in-memory index: candidates
 come from SQL, rank() in index.py scores them.
 
-Tables:
-  docs      one row per document, with the fields the filters need as columns
-  postings  (term, doc, tf), with the document's freshness bucket and the posting's impact()
-            key, indexed by (term, bucket, impact) for top-k pruning (pruned_rank)
+Tables (words, buckets and documents are referred to by integer ids, so a posting is small):
+  docs      one row per document (rid: its integer id; id: the document's own), with the fields
+            the filters need as columns, and its words as (term id, tf) pairs (terms: a blob),
+            so its postings are deleted by key and a search by place reads its words here
+  data      per document (rid) its JSON, compressed (see _compress): apart, so docs stays small
+  postings  one row per word in a document: (term, bucket, impact, doc), all of it the key.
+            The key orders a word's postings by freshness bucket and impact() key, for top-k
+            pruning (pruned_rank); a search that scores every candidate reads the word's range
   terms     every indexed word with its document frequency and the word reversed (suffixes)
   deletes   every word filed under each of its one-letter deletions (spelling variants)
   owners    per owner the number of documents and their total length
-  buckets   per freshness bucket the number of documents
+  buckets   per freshness bucket (see bucket_of) the number of documents
   meta      ref_len: the average length the impact keys were computed with
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
+import logging
+import math
 import os
 import shutil
 import sqlite3
 import tempfile
 import threading
 import weakref
+import zlib
+from array import array
+from bisect import bisect_left
 from collections import Counter
 from typing import Iterable, Iterator
 
 from .geo import BBox
 from .index import (COMPOUND_EXTRA, PRUNE_MIN, Doc, RWLock, Stats, Stream, _cell, _deletes, as_hit,
-                    bucket_of, close_to, compound_range, doc_tokens, impact, near_keys, pick_variants,
-                    pruned_rank, query_groups, rank)
+                    bucket_of, close_to, compound_range, date_low, dated_rank, doc_tokens, impact,
+                    near_keys, pick_variants, pruned_rank, query_groups, rank)
 
+log = logging.getLogger(__name__)
+
+VERSION = 2  # PRAGMA user_version: 2 = integer ids, one copy of each posting
 SCHEMA = """
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS docs (
-    id TEXT PRIMARY KEY, owner TEXT NOT NULL, data TEXT NOT NULL, length INTEGER NOT NULL,
-    lat REAL, lon REAL, cell_lat INTEGER, cell_lon INTEGER,
-    kind TEXT NOT NULL, date TEXT, ends TEXT, bucket TEXT NOT NULL DEFAULT 'p');
+    rid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, length INTEGER NOT NULL, lat REAL, lon REAL, cell_lat INTEGER, cell_lon INTEGER,
+    kind TEXT NOT NULL, date TEXT, ends TEXT, bucket INTEGER NOT NULL, terms BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS docs_cell ON docs (cell_lat, cell_lon);
 CREATE INDEX IF NOT EXISTS docs_owner_lat ON docs (owner, lat);
 CREATE INDEX IF NOT EXISTS docs_owner_lon ON docs (owner, lon);
-CREATE INDEX IF NOT EXISTS docs_unlocated ON docs (id) WHERE lat IS NULL;
-CREATE INDEX IF NOT EXISTS docs_kind ON docs (kind);
+CREATE INDEX IF NOT EXISTS docs_unlocated ON docs (rid) WHERE lat IS NULL;
+CREATE INDEX IF NOT EXISTS docs_kind_date ON docs (kind, date);
+CREATE INDEX IF NOT EXISTS docs_kind_ends ON docs (kind, ends) WHERE ends IS NOT NULL;
+CREATE TABLE IF NOT EXISTS data (rid INTEGER PRIMARY KEY, data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS postings (
-    term TEXT NOT NULL, doc TEXT NOT NULL, tf INTEGER NOT NULL,
-    bucket TEXT NOT NULL DEFAULT 'p', impact REAL NOT NULL DEFAULT 0, PRIMARY KEY (term, doc)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS postings_doc ON postings (doc);
-CREATE TABLE IF NOT EXISTS terms (term TEXT PRIMARY KEY, df INTEGER NOT NULL, rev TEXT NOT NULL) WITHOUT ROWID;
+    term INTEGER NOT NULL, bucket INTEGER NOT NULL, impact INTEGER NOT NULL, doc INTEGER NOT NULL,
+    PRIMARY KEY (term, bucket, impact DESC, doc)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS terms (id INTEGER PRIMARY KEY, term TEXT NOT NULL UNIQUE, df INTEGER NOT NULL,
+                                  rev TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS terms_rev ON terms (rev);
-CREATE TABLE IF NOT EXISTS deletes (key TEXT NOT NULL, word TEXT NOT NULL, PRIMARY KEY (key, word)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS deletes (key TEXT NOT NULL, term INTEGER NOT NULL, PRIMARY KEY (key, term)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS alphabet (c TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS owners (owner TEXT PRIMARY KEY, n INTEGER NOT NULL, total_len INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS buckets (bucket TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS buckets (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, n INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 """
-IMPACT_INDEX = "CREATE INDEX IF NOT EXISTS postings_impact ON postings (term, bucket, impact DESC)"
 REKEY = 1.5  # the average length moved this factor away from the keys' ref_len: compute them again
 FILE = "index.sqlite"
 CHUNK = 900  # parameters per IN (...): well below SQLite's limit
+KEY_SCALE = 10_000  # postings.impact: impact() in ten-thousandths (see _key)
+DOC_COLS = "d.id, d.owner, d.length, d.lat, d.lon, d.kind, d.date, d.ends, d.terms"
 
 
 def _chunks(items: list, n: int = CHUNK) -> Iterator[list]:
@@ -68,6 +83,71 @@ def _chunks(items: list, n: int = CHUNK) -> Iterator[list]:
 
 def _marks(n: int) -> str:
     return ",".join("?" * n)
+
+
+_WIDTH = {1: "B", 2: "H", 4: "I"}
+
+
+def _width(top: int) -> int:
+    return 1 if top < 1 << 8 else 2 if top < 1 << 16 else 4
+
+
+def _pack(pairs: Iterable[tuple[int, int]]) -> bytes:
+    """A document's words as (term id, tf) pairs, for docs.terms: one byte with the widths,
+    the term ids in order, then their tf's, each array as narrow as its largest value allows.
+    Read back in C (array), and a word's tf found by bisection: no loop over the words."""
+    pairs = sorted(pairs)
+    if not pairs:
+        return b"\x11"
+    ids, tfs = array(_WIDTH[wi := _width(pairs[-1][0])], [t for t, _ in pairs]), \
+        array(_WIDTH[wt := _width(max(n for _, n in pairs))], [n for _, n in pairs])
+    return bytes([wi << 4 | wt]) + ids.tobytes() + tfs.tobytes()
+
+
+def _arrays(blob: bytes) -> tuple[array, array]:
+    wi, wt = blob[0] >> 4, blob[0] & 15
+    n = (len(blob) - 1) // (wi + wt)
+    ids, tfs = array(_WIDTH[wi]), array(_WIDTH[wt])
+    ids.frombytes(blob[1:1 + n * wi])
+    tfs.frombytes(blob[1 + n * wi:])
+    return ids, tfs
+
+
+def _unpack(blob: bytes) -> list[tuple[int, int]]:
+    return list(zip(*_arrays(blob)))
+
+
+def _tf(blob: bytes, wanted: dict[int, str]) -> dict[str, int]:
+    """The tf's of these words (term id -> word) in a document's blob (read in place)."""
+    wi, wt = blob[0] >> 4, blob[0] & 15
+    n = (len(blob) - 1) // (wi + wt)
+    mv = memoryview(blob)
+    ids, out = mv[1:1 + n * wi].cast(_WIDTH[wi]), {}
+    for t, w in wanted.items():
+        i = bisect_left(ids, t)
+        if i < n and ids[i] == t:
+            out[w] = mv[1 + n * wi:].cast(_WIDTH[wt])[i]
+    return out
+
+
+def _key(tf: int, length: int, ref: float) -> int:
+    """A posting's impact() key as stored: in ten-thousandths, rounded up (so it still bounds
+    what the word adds; two bytes instead of eight)."""
+    return math.ceil(impact(tf, length, ref) * KEY_SCALE + 1e-6)
+
+
+ZDICT_AFTER = 500  # documents: then a zlib dictionary is made from a sample of them (see _compress)
+
+
+def _compress(data: dict, zdict: bytes | None) -> bytes:
+    """docs.data: the document as JSON, compressed. A first byte says how: 0 plain zlib, 1 with
+    the index's dictionary (meta 'zdict', made once from its first documents: small documents
+    share their field names and common words, which plain zlib cannot use)."""
+    raw = json.dumps(data).encode()
+    if zdict:
+        c = zlib.compressobj(9, zdict=zdict)
+        return b"\x01" + c.compress(raw) + c.flush()
+    return b"\x00" + zlib.compress(raw, 9)
 
 
 class _DocsView:
@@ -106,9 +186,10 @@ class _DocsView:
 
 
 class _Postings(Stream):
-    """A word's postings in one bucket, highest key first, read from SQL as they are needed."""
+    """A word's postings in one bucket, highest key first, read from SQL as they are needed
+    (the order of the postings table's key: no sorting)."""
 
-    def __init__(self, db: sqlite3.Connection, term: str, bucket: str, ref: float):
+    def __init__(self, db: sqlite3.Connection, term: int, bucket: int, ref: float):
         super().__init__([], [], ref)
         self.cur = db.execute("SELECT impact, doc FROM postings WHERE term = ? AND bucket = ? "
                               "ORDER BY impact DESC", (term, bucket))
@@ -121,7 +202,7 @@ class _Postings(Stream):
                 self.done = True
                 self.cur.close()
             for key, doc in rows:
-                self.keys.append(key)
+                self.keys.append(key / KEY_SCALE)  # at least impact(): rounded up when stored
                 self.ids.append(doc)
 
     def close(self) -> None:
@@ -143,18 +224,20 @@ class SqliteIndex:
         self._local = threading.local()
         self._lock = RWLock()
         self.docs = _DocsView(self)
-        self.prune = True  # top-k pruning (pruned_rank); off: score every candidate
+        self.prune = True  # top-k shortcuts (pruned_rank, dated_rank); off: score every candidate
+        old = self._older_file()
         db = self._db()
         db.executescript(SCHEMA)
-        if "impact" not in {r[1] for r in db.execute("PRAGMA table_info(postings)")}:
-            self._add_impact(db)  # made before top-k pruning
-        db.execute(IMPACT_INDEX)
-        row = db.execute("SELECT value FROM meta WHERE key = 'ref_len'").fetchone()
-        self._ref = row[0] if row else None
-        log = os.path.join(data_dir, "docs.jsonl")
-        if os.path.exists(log):  # coming from the in-memory index: take its documents over once
-            self._import_log(log)
-            os.replace(log, log + ".imported")
+        db.execute(f"PRAGMA user_version = {VERSION}")
+        self._ref = self._stored_ref(db)
+        row = db.execute("SELECT value FROM meta WHERE key = 'zdict'").fetchone()
+        self._zdict: bytes | None = row[0] if row else None
+        if old:
+            self._import_older(old)
+        log_file = os.path.join(data_dir, "docs.jsonl")
+        if os.path.exists(log_file):  # coming from the in-memory index: take its documents over once
+            self._import_log(log_file)
+            os.replace(log_file, log_file + ".imported")
 
     # ---- connection ---------------------------------------------------
     def _db(self) -> sqlite3.Connection:
@@ -166,23 +249,65 @@ class SqliteIndex:
             self._local.db = db
         return db
 
-    def _add_impact(self, db: sqlite3.Connection) -> None:
-        """Buckets and impact keys for an index made before there were any."""
-        db.execute("BEGIN")
+    def _data(self, blob: bytes) -> dict:
+        """A document's data from docs.data (see _compress)."""
+        if blob[0] == 1:
+            d = zlib.decompressobj(zdict=self._zdict)
+            return json.loads(d.decompress(blob[1:]) + d.flush())
+        return json.loads(zlib.decompress(blob[1:]))
+
+    def _make_zdict(self, db: sqlite3.Connection) -> None:
+        """The dictionary for compressing documents, once there are enough of them: the end of
+        a sample of their JSON (zlib uses at most 32 KB, the end most)."""
+        rows = db.execute("SELECT data FROM data ORDER BY rid LIMIT 400").fetchall()
+        if len(rows) < ZDICT_AFTER * 0.8:
+            return
+        zdict = b"".join(json.dumps(self._data(r[0])).encode() for r in rows)[-32768:]
+        db.execute("INSERT INTO meta VALUES ('zdict', ?)", (zdict,))
+        self._zdict = zdict
+
+    @staticmethod
+    def _stored_ref(db: sqlite3.Connection) -> float | None:
+        row = db.execute("SELECT value FROM meta WHERE key = 'ref_len'").fetchone()
+        return row[0] if row else None
+
+    def _older_file(self) -> str | None:
+        """An index file of an earlier layout (text ids, postings stored three times) is moved
+        aside, to be read into a new one (_import_older). Its name, or None."""
+        if not os.path.exists(self.path):
+            return None
+        db = sqlite3.connect(self.path)
         try:
-            db.execute("ALTER TABLE docs ADD COLUMN bucket TEXT NOT NULL DEFAULT 'p'")
-            db.execute("ALTER TABLE postings ADD COLUMN bucket TEXT NOT NULL DEFAULT 'p'")
-            db.execute("ALTER TABLE postings ADD COLUMN impact REAL NOT NULL DEFAULT 0")
-            db.create_function("geofed_bucket", 2, lambda kind, date: bucket_of({"kind": kind, "date": date}),
-                               deterministic=True)
-            db.execute("UPDATE docs SET bucket = geofed_bucket(kind, date)")
-            db.execute("UPDATE postings SET bucket = (SELECT bucket FROM docs WHERE id = postings.doc)")
-            db.execute("INSERT INTO buckets SELECT bucket, COUNT(*) FROM docs GROUP BY bucket")
-            self._rekey(db)
-            db.execute("COMMIT")
-        except BaseException:
-            db.execute("ROLLBACK")
-            raise
+            cols = {r[1] for r in db.execute("PRAGMA table_info(docs)")}
+            if not cols or "rid" in cols:
+                return None
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # everything in the file itself
+        finally:
+            db.close()
+        old = self.path + ".v1"
+        os.replace(self.path, old)
+        for ext in ("-wal", "-shm"):
+            if os.path.exists(self.path + ext):
+                os.remove(self.path + ext)
+        return old
+
+    def _import_older(self, old: str) -> None:
+        """The documents of an index file of an earlier layout, indexed again (once)."""
+        src = sqlite3.connect(old)
+        try:
+            n, batch, owner = 0, [], None
+            for doc_owner, data in src.execute("SELECT owner, data FROM docs ORDER BY owner"):
+                if batch and (doc_owner != owner or len(batch) >= 2000):
+                    self.put_many(batch, owner)
+                    n, batch = n + len(batch), []
+                owner = doc_owner
+                batch.append(json.loads(data))
+            if batch:
+                self.put_many(batch, owner)
+                n += len(batch)
+        finally:
+            src.close()
+        log.info("index: %d documents taken over from %s (the old file can be removed)", n, old)
 
     def _avgdl(self, db: sqlite3.Connection) -> float | None:
         n, total = db.execute("SELECT SUM(n), SUM(total_len) FROM owners").fetchone()
@@ -193,9 +318,11 @@ class SqliteIndex:
         ref = self._avgdl(db)
         if ref is None:
             return
-        db.create_function("geofed_impact", 3, impact, deterministic=True)
-        db.execute("UPDATE postings SET impact = geofed_impact(tf, (SELECT length FROM docs WHERE id = postings.doc), ?)",
-                   (ref,))
+        db.execute("DELETE FROM postings")  # and made again from each document's words, with the new keys
+        for rows in iter(lambda c=db.execute("SELECT rid, length, bucket, terms FROM docs"): c.fetchmany(2000), []):
+            db.executemany("INSERT INTO postings VALUES (?,?,?,?)",
+                           [(t, bucket, _key(n, length, ref), rid) for rid, length, bucket, blob in rows
+                            for t, n in _unpack(blob)])
         db.execute("INSERT OR REPLACE INTO meta VALUES ('ref_len', ?)", (ref,))
         self._ref = ref
 
@@ -228,9 +355,14 @@ class SqliteIndex:
                 avg = self._avgdl(db)
                 if avg and (self._ref is None or not 1 / REKEY <= avg / self._ref <= REKEY):
                     self._rekey(db)  # the keys stay valid, but would no longer be tight
+                if self._zdict is None and sum(n for n, _ in self._owners().values()) >= ZDICT_AFTER:
+                    self._make_zdict(db)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
+                self._ref = self._stored_ref(db)  # as it was (a rekey or dictionary may have been undone)
+                row = db.execute("SELECT value FROM meta WHERE key = 'zdict'").fetchone()
+                self._zdict = row[0] if row else None
                 raise
 
     def delete(self, doc_id: str) -> bool:
@@ -245,45 +377,73 @@ class SqliteIndex:
                 raise
             return ok
 
+    def _term_ids(self, db: sqlite3.Connection, words: Iterable[str]) -> dict[str, int]:
+        """Each word's id, made for new words; every word's df goes up by one."""
+        ids, new = {}, []
+        for t in words:
+            row = db.execute("SELECT id FROM terms WHERE term = ?", (t,)).fetchone()
+            if row:
+                ids[t] = row[0]
+            else:
+                new.append(t)
+        db.executemany("UPDATE terms SET df = df + 1 WHERE id = ?", [(i,) for i in ids.values()])
+        for t in new:
+            ids[t] = db.execute("INSERT INTO terms (term, df, rev) VALUES (?, 1, ?)", (t, t[::-1])).lastrowid
+        if new:
+            db.executemany("INSERT OR IGNORE INTO deletes VALUES (?,?)", [(k, ids[t]) for t in new for k in _deletes(t)])
+            db.executemany("INSERT OR IGNORE INTO alphabet VALUES (?)", [(c,) for c in set("".join(new))])
+        return ids
+
+    def _bucket_id(self, db: sqlite3.Connection, name: str) -> int:
+        db.execute("INSERT INTO buckets (name, n) VALUES (?, 1) ON CONFLICT (name) DO UPDATE SET n = n + 1", (name,))
+        return db.execute("SELECT id FROM buckets WHERE name = ?", (name,)).fetchone()[0]
+
     def _put(self, db: sqlite3.Connection, doc: dict, owner: str) -> None:
         tokens = doc_tokens(doc)
         tf = Counter(tokens)
+        length = len(tokens)
+        if self._ref is None:  # the first document: keys need some average length to start with
+            self._ref = float(length or 1)
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('ref_len', ?)", (self._ref,))
         loc = doc.get("location")
         lat, lon = (loc["lat"], loc["lon"]) if loc else (None, None)
         cell = _cell(lat, lon) if loc else (None, None)
-        bucket, ref = bucket_of(doc), self._ref or len(tokens) or 1.0
-        db.execute("INSERT INTO docs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (doc["id"], owner, json.dumps(doc), len(tokens), lat, lon, *cell,
-                    doc.get("kind") or "page", doc.get("date"), doc.get("ends"), bucket))
-        db.executemany("INSERT INTO postings VALUES (?,?,?,?,?)",
-                       [(t, doc["id"], n, bucket, impact(n, len(tokens), ref)) for t, n in tf.items()])
-        db.execute("INSERT INTO buckets VALUES (?, 1) ON CONFLICT (bucket) DO UPDATE SET n = n + 1", (bucket,))
-        new = [t for t in tf if not db.execute("SELECT 1 FROM terms WHERE term = ?", (t,)).fetchone()]
-        db.executemany("UPDATE terms SET df = df + 1 WHERE term = ?", [(t,) for t in tf if t not in new])
-        if new:
-            db.executemany("INSERT INTO terms VALUES (?, 1, ?)", [(t, t[::-1]) for t in new])
-            db.executemany("INSERT OR IGNORE INTO deletes VALUES (?,?)",
-                           [(k, t) for t in new for k in _deletes(t)])
-            db.executemany("INSERT OR IGNORE INTO alphabet VALUES (?)", [(c,) for c in set("".join(new))])
+        bucket = self._bucket_id(db, bucket_of(doc))
+        ids = self._term_ids(db, tf)
+        rid = db.execute("INSERT INTO docs (id, owner, length, lat, lon, cell_lat, cell_lon, kind, date, "
+                         "ends, bucket, terms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (doc["id"], owner, length, lat, lon, *cell, doc.get("kind") or "page",
+                          doc.get("date"), doc.get("ends"), bucket, _pack((ids[t], n) for t, n in tf.items()))).lastrowid
+        db.execute("INSERT INTO data VALUES (?, ?)", (rid, _compress(doc, self._zdict)))
+        db.executemany("INSERT INTO postings VALUES (?,?,?,?)",
+                       [(ids[t], bucket, _key(n, length, self._ref), rid) for t, n in tf.items()])
         db.execute("INSERT INTO owners VALUES (?, 1, ?) ON CONFLICT (owner) DO UPDATE "
-                   "SET n = n + 1, total_len = total_len + excluded.total_len", (owner, len(tokens)))
+                   "SET n = n + 1, total_len = total_len + excluded.total_len", (owner, length))
 
     def _delete(self, db: sqlite3.Connection, doc_id: str) -> bool:
-        row = db.execute("SELECT owner, length, bucket FROM docs WHERE id = ?", (doc_id,)).fetchone()
+        row = db.execute("SELECT rid, owner, length, bucket, terms FROM docs WHERE id = ?", (doc_id,)).fetchone()
         if not row:
             return False
-        owner, length, bucket = row
-        db.execute("UPDATE buckets SET n = n - 1 WHERE bucket = ?", (bucket,))
-        db.execute("DELETE FROM buckets WHERE bucket = ? AND n <= 0", (bucket,))
-        terms = [r[0] for r in db.execute("SELECT term FROM postings WHERE doc = ?", (doc_id,))]
-        db.execute("DELETE FROM postings WHERE doc = ?", (doc_id,))
-        db.execute("DELETE FROM docs WHERE id = ?", (doc_id,))
-        db.executemany("UPDATE terms SET df = df - 1 WHERE term = ?", [(t,) for t in terms])
-        gone = [t for t in terms if db.execute("SELECT df FROM terms WHERE term = ?", (t,)).fetchone()[0] <= 0]
+        rid, owner, length, bucket, blob = row
+        pairs = _unpack(blob)
+        # by key: the impact is what _put or the last _rekey computed, with the same ref_len
+        done = db.executemany("DELETE FROM postings WHERE term = ? AND bucket = ? AND impact = ? AND doc = ?",
+                              [(t, bucket, _key(n, length, self._ref), rid) for t, n in pairs]).rowcount
+        if done < len(pairs):  # (should not happen) the slow way: within the word's bucket
+            db.executemany("DELETE FROM postings WHERE term = ? AND bucket = ? AND doc = ?",
+                           [(t, bucket, rid) for t, _ in pairs])
+        db.execute("DELETE FROM docs WHERE rid = ?", (rid,))
+        db.execute("DELETE FROM data WHERE rid = ?", (rid,))
+        db.execute("UPDATE buckets SET n = n - 1 WHERE id = ?", (bucket,))
+        db.execute("DELETE FROM buckets WHERE id = ? AND n <= 0", (bucket,))
+        term_ids = [t for t, _ in pairs]
+        db.executemany("UPDATE terms SET df = df - 1 WHERE id = ?", [(t,) for t in term_ids])
+        gone = []
+        for part in _chunks(term_ids):
+            gone += db.execute(f"SELECT id, term FROM terms WHERE df <= 0 AND id IN ({_marks(len(part))})", part).fetchall()
         if gone:
-            db.executemany("DELETE FROM terms WHERE term = ?", [(t,) for t in gone])
-            db.executemany("DELETE FROM deletes WHERE key = ? AND word = ?",
-                           [(k, t) for t in gone for k in _deletes(t)])
+            db.executemany("DELETE FROM deletes WHERE key = ? AND term = ?", [(k, i) for i, t in gone for k in _deletes(t)])
+            db.executemany("DELETE FROM terms WHERE id = ?", [(i,) for i, _ in gone])
         db.execute("UPDATE owners SET n = n - 1, total_len = total_len - ? WHERE owner = ?", (length, owner))
         db.execute("DELETE FROM owners WHERE owner = ? AND n <= 0", (owner,))
         return True
@@ -295,21 +455,30 @@ class SqliteIndex:
     def _covers(self, owners: set[str] | None) -> bool:
         return owners is None or all(o in owners for o in self._owners())
 
+    def _terms(self, db: sqlite3.Connection, words: Iterable[str]) -> dict[str, tuple[int, int]]:
+        """The indexed ones of these words: word -> (id, df)."""
+        words, out = list(set(words)), {}
+        for part in _chunks(words):
+            out.update({t: (i, df) for t, i, df in
+                        db.execute(f"SELECT term, id, df FROM terms WHERE term IN ({_marks(len(part))})", part)})
+        return out
+
     def _df_many(self, terms: Iterable[str], owners: set[str] | None) -> dict[str, int]:
         terms = list(set(terms))
         out = dict.fromkeys(terms, 0)
         db = self._db()
-        every = self._covers(owners)
-        for part in _chunks(terms):
-            if every:
-                rows = db.execute(f"SELECT term, df FROM terms WHERE term IN ({_marks(len(part))})", part)
-            else:
-                own = sorted(owners)
-                rows = db.execute(
-                    f"SELECT p.term, COUNT(*) FROM postings p JOIN docs d ON d.id = p.doc "
+        known = self._terms(db, terms)
+        if self._covers(owners):
+            out.update({t: df for t, (_, df) in known.items()})
+            return out
+        word = {i: t for t, (i, _) in known.items()}
+        own = sorted(owners)
+        for part in _chunks(list(word), CHUNK - len(own)):
+            for i, n in db.execute(
+                    f"SELECT p.term, COUNT(*) FROM postings p JOIN docs d ON d.rid = p.doc "
                     f"WHERE p.term IN ({_marks(len(part))}) AND d.owner IN ({_marks(len(own))}) GROUP BY p.term",
-                    part + own)
-            out.update(dict(rows.fetchall()))
+                    part + own):
+                out[word[i]] = n
         return out
 
     def count(self, owners: set[str] | None = None) -> int:
@@ -358,7 +527,8 @@ class SqliteIndex:
                 for part in _chunks(keys):
                     m = _marks(len(part))
                     cands |= {r[0] for r in db.execute(f"SELECT term FROM terms WHERE term IN ({m})", part)}
-                    cands |= {r[0] for r in db.execute(f"SELECT word FROM deletes WHERE key IN ({m})", part)}
+                    cands |= {r[0] for r in db.execute(f"SELECT t.term FROM deletes x JOIN terms t ON t.id = x.term "
+                                                       f"WHERE x.key IN ({m})", part)}
                 return close_to(t, cands, maxd)
 
             found = {t: (longer(t), near(t, 2 if len(t) >= 8 else 1)) for t in set(terms)
@@ -373,11 +543,18 @@ class SqliteIndex:
         db = self._db()
         out = []
         for part in _chunks(ids):
-            rows = db.execute(f"SELECT id, owner, data, length, lat, lon FROM docs WHERE id IN ({_marks(len(part))})", part)
-            docs = {r[0]: Doc(r[0], r[1], json.loads(r[2]), r[3], Counter(), r[4], r[5]) for r in rows}
-            if with_tf and docs:
-                for i, t, n in db.execute(f"SELECT doc, term, tf FROM postings WHERE doc IN ({_marks(len(docs))})", list(docs)):
-                    docs[i].tf[t] = n
+            rows = db.execute(f"SELECT d.id, d.owner, x.data, d.length, d.lat, d.lon, d.terms FROM docs d "
+                              f"JOIN data x ON x.rid = d.rid "
+                              f"WHERE d.id IN ({_marks(len(part))})", part).fetchall()
+            docs = {r[0]: Doc(r[0], r[1], self._data(r[2]), r[3], Counter(), r[4], r[5]) for r in rows}
+            if with_tf and rows:
+                pairs = {r[0]: _unpack(r[6]) for r in rows}
+                tids = list({t for ps in pairs.values() for t, _ in ps})
+                word = {}
+                for p in _chunks(tids):
+                    word.update(db.execute(f"SELECT id, term FROM terms WHERE id IN ({_marks(len(p))})", p).fetchall())
+                for i, ps in pairs.items():
+                    docs[i].tf.update({word[t]: n for t, n in ps})
             out += [docs[i] for i in part if i in docs]
         return out
 
@@ -396,6 +573,7 @@ class SqliteIndex:
             if circle and not bbox:
                 bbox = BBox.around(*circle)
             where, args = [], []
+            box = None
             if bbox:
                 lat0, lon0 = _cell(bbox.min_lat, bbox.min_lon)
                 lat1, lon1 = _cell(bbox.max_lat, bbox.max_lon)
@@ -409,69 +587,109 @@ class SqliteIndex:
             if kind:
                 where.append("d.kind = ?")
                 args.append(kind)
-            cols = "d.id, d.owner, d.length, d.lat, d.lon, d.kind, d.date, d.ends"
+            known = self._terms(db, terms)  # word -> (id, df); words found nowhere have no postings
+            word = {i: t for t, (i, _) in known.items()}
             docs: dict[str, Doc] = {}
 
-            def doc(r) -> Doc:
+            def doc(r) -> Doc | None:
+                """A row of DOC_COLS as Doc, with the query's words from its blob (None: it has
+                none of them, so it is no candidate of a search with words)."""
                 d = docs.get(r[0])
                 if d is None:
+                    tf = _tf(r[8], word) if word else {}
+                    if terms and not tf:
+                        return None
                     data = {"kind": r[5]}
                     if r[6] is not None:
                         data["date"] = r[6]
                     if r[7] is not None:
                         data["ends"] = r[7]
-                    d = docs[r[0]] = Doc(r[0], r[1], data, r[2], Counter(), r[3], r[4])
+                    d = docs[r[0]] = Doc(r[0], r[1], data, r[2], tf, r[3], r[4])  # tf: only the query's words
                 return d
 
             filters = dict(owners=owners, bbox=bbox, circle=circle, near=near, half_life_km=half_life_km,
                            kind=kind, date_from=date_from, past_events=past_events, area_in=area_in)
-            if terms:
-                # start from the place when the box holds fewer documents than the words do
-                # (CROSS JOIN keeps that order); otherwise from the words' postings
-                postings = sum(self._df_many(terms, None).values())
+            today = today or dt.date.today()
+            if self.prune and not terms and kind and sort in ("soonest", "newest"):
+                top = self._dated(db, where, args, kind, sort, k, today, date_from, past_events, doc, groups, filters)
+            elif terms:
+                postings = sum(df for _, df in known.values())
                 in_box = db.execute("SELECT COUNT(*) FROM docs d WHERE " + box, args[:4]).fetchone()[0] \
                     if bbox is not None and not area_in else None
-                by_place = in_box is not None and in_box < postings
                 if (self.prune and sort == "relevance" and postings >= PRUNE_MIN and self._ref
                         and (in_box is None or in_box >= max(PRUNE_MIN, sum(n for n, _ in self._owners().values()) // 2))):
                     # many documents have the words, and the place (if any) holds at least half of
                     # all documents: a smaller one narrows the candidates down better than pruning
-                    top = self._pruned(db, terms, groups, stats or self._stats(terms, owners), k, today,
-                                       doc, cols, filters)
+                    top = self._pruned(db, terms, word, groups, stats or self._stats(terms, owners), k, today,
+                                       doc, filters)
                     full = {d.id: d.data for d in self._load([x[2].id for x in top])}
                     return [as_hit(x, groups, explain, full[x[2].id]) for x in top]
-                order = "docs d CROSS JOIN postings p" if by_place else "postings p JOIN docs d"
-                for part in _chunks(terms, CHUNK - len(args)):
-                    sql = (f"SELECT {cols}, p.term, p.tf FROM {order} ON d.id = p.doc "
-                           f"WHERE p.term IN ({_marks(len(part))})" + "".join(f" AND {w}" for w in where))
-                    for r in db.execute(sql, part + args):
-                        doc(r).tf[r[8]] = r[9]
+                if in_box is not None and in_box < postings:
+                    # fewer documents in the box than postings of the words: from the place, with
+                    # each document's words from its row
+                    for r in db.execute(f"SELECT {DOC_COLS} FROM docs d WHERE " + " AND ".join(where), args):
+                        doc(r)
+                else:
+                    for part in _chunks(list(word), CHUNK - len(args)):
+                        sql = (f"SELECT {DOC_COLS} FROM postings p JOIN docs d ON d.rid = p.doc "
+                               f"WHERE p.term IN ({_marks(len(part))})" + "".join(f" AND {w}" for w in where))
+                        for r in db.execute(sql, part + args):
+                            doc(r)
+                top = None
             else:
-                sql = f"SELECT {cols} FROM docs d" + (" WHERE " + " AND ".join(where) if where else "")
+                sql = f"SELECT {DOC_COLS} FROM docs d" + (" WHERE " + " AND ".join(where) if where else "")
                 for r in db.execute(sql, args):
                     doc(r)
-            stats = stats or self._stats(terms, owners)
-            top = rank(docs.values(), terms, groups, stats, k=k, sort=sort, today=today, **filters)
+                top = None
+            if top is None:
+                stats = stats or self._stats(terms, owners)
+                top = rank(docs.values(), terms, groups, stats, k=k, sort=sort, today=today, **filters)
             full = {d.id: d.data for d in self._load([x[2].id for x in top])}
             return [as_hit(x, groups, explain, full[x[2].id]) for x in top]
 
-    def _pruned(self, db: sqlite3.Connection, terms: list[str], groups, stats: Stats, k: int, today,
-                doc, cols: str, filters: dict) -> list[tuple]:
+    def _dated(self, db: sqlite3.Connection, where: list[str], args: list, kind: str, sort: str, k: int,
+               today, date_from, past_events, doc, groups, filters) -> list[tuple]:
+        """dated_rank over the documents of this kind by date (index docs_kind_date, read as far
+        as needed): from the first day they may end on, plus those that began before it and
+        still run (index docs_kind_ends)."""
+        low = date_low(kind, today.isoformat(), date_from, past_events)
+        rest = "".join(f" AND {w}" for w in where[:-1])  # where ends with the kind (asked here)
+        rest_args = args[:-1]
+        order = "ASC" if sort == "soonest" else "DESC"
+        cond, params = "d.kind = ? AND d.date IS NOT NULL", [kind]
+        extra = []
+        if low:
+            cond += " AND d.date >= ?"
+            params.append(low)
+            extra = [doc(r) for r in db.execute(
+                f"SELECT {DOC_COLS} FROM docs d WHERE d.kind = ? AND d.ends >= ? AND d.date < ?{rest}",
+                [kind, low, low] + rest_args)]
+        cur = db.execute(f"SELECT {DOC_COLS} FROM docs d INDEXED BY docs_kind_date WHERE {cond}{rest} "
+                         f"ORDER BY d.kind {order}, d.date {order}", params + rest_args)
+
+        def batches():
+            size = max(k * 2, 32)
+            try:
+                while rows := cur.fetchmany(size):
+                    yield [doc(r) for r in rows]
+                    size = min(size * 2, 4096)
+            finally:
+                cur.close()
+        return dated_rank(batches(), extra, [], groups, Stats(), k=k, sort=sort, today=today, **filters)
+
+    def _pruned(self, db: sqlite3.Connection, terms: list[str], word: dict[int, str], groups, stats: Stats,
+                k: int, today, doc, filters: dict) -> list[tuple]:
         """pruned_rank over the postings by (term, bucket, impact); doc: a row as Doc."""
         kind = filters["kind"]
-        buckets = [r[0] for r in db.execute("SELECT bucket FROM buckets")
-                   if not kind or r[0] == "p" or r[0][0] == kind[0]]
-        streams = {b: {t: _Postings(db, t, b, self._ref) for t in terms} for b in buckets}
+        buckets = [(i, name) for i, name in db.execute("SELECT id, name FROM buckets")
+                   if not kind or name == "p" or name[0] == kind[0]]
+        streams = {name: {t: _Postings(db, i, b, self._ref) for i, t in word.items()} for b, name in buckets}
 
-        def fetch(ids: list[str]) -> list[Doc]:
+        def fetch(rids: list[int]) -> list[Doc]:
             found: list[Doc] = []
-            for part in _chunks(ids, CHUNK - len(terms)):
-                m = _marks(len(part))
-                by_id = {r[0]: doc(r) for r in db.execute(f"SELECT {cols} FROM docs d WHERE d.id IN ({m})", part)}
-                for i, t, n in db.execute(f"SELECT doc, term, tf FROM postings WHERE term IN ({_marks(len(terms))}) "
-                                          f"AND doc IN ({m})", terms + part):
-                    by_id[i].tf[t] = n
-                found += by_id.values()
+            for part in _chunks(rids):
+                found += [d for r in db.execute(f"SELECT {DOC_COLS} FROM docs d WHERE d.rid IN ({_marks(len(part))})", part)
+                          if (d := doc(r)) is not None]
             return found
 
         try:

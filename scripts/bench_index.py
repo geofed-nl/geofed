@@ -66,6 +66,7 @@ QUERIES = {
     "word + small box": dict(terms=["concert"], bbox=BBox(5.30, 51.650, 5.31, 51.656)),
     "box only": dict(terms=[], bbox=BBox(5.30, 51.650, 5.31, 51.656)),
     "events, soonest": dict(terms=[], kind="event", sort="soonest"),
+    "news, newest": dict(terms=[], kind="news", sort="newest"),
 }
 
 

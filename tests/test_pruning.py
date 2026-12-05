@@ -1,4 +1,4 @@
-"""Top-k pruning (pruned_rank): the same hits and scores as scoring every candidate."""
+"""Top-k shortcuts (pruned_rank, dated_rank): the same hits and scores as scoring every candidate."""
 import datetime as dt
 import random
 
@@ -177,20 +177,98 @@ def test_sqlite_pruning_reads_only_a_part(tmp_path):
     assert [h["score"] for h in ix.search(["kermis"], None, k=10)] == [h["score"] for h in hits]
 
 
-def test_an_sqlite_index_from_before_pruning_gets_its_keys(tmp_path):
-    ix = open_index(str(tmp_path), "sqlite")
-    ix.put_many(list(corpus(3000)), "vught")
-    want = (ix.__setattr__("prune", False), ix.search(["kermis"], None, k=10, today=TODAY))[1]
-    db = ix._db()  # as it was made before: no buckets, no keys
-    db.executescript("DROP INDEX postings_impact; ALTER TABLE postings DROP COLUMN impact; "
-                     "ALTER TABLE postings DROP COLUMN bucket; ALTER TABLE docs DROP COLUMN bucket; "
-                     "DROP TABLE buckets; DROP TABLE meta;")
+OLD_LAYOUT = """
+CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, data TEXT NOT NULL, length INTEGER NOT NULL,
+    lat REAL, lon REAL, cell_lat INTEGER, cell_lon INTEGER, kind TEXT NOT NULL, date TEXT, ends TEXT);
+CREATE TABLE postings (term TEXT NOT NULL, doc TEXT NOT NULL, tf INTEGER NOT NULL, PRIMARY KEY (term, doc)) WITHOUT ROWID;
+CREATE TABLE terms (term TEXT PRIMARY KEY, df INTEGER NOT NULL, rev TEXT NOT NULL) WITHOUT ROWID;
+"""
+
+
+def test_an_sqlite_index_of_an_older_layout_is_taken_over(tmp_path):
+    """Text ids and postings stored three times (before #64, also from before pruning): its
+    documents are indexed again into the new layout, once."""
+    import json
+    import sqlite3
+    docs = list(corpus(3000))
+    db = sqlite3.connect(tmp_path / "index.sqlite")
+    db.executescript(OLD_LAYOUT)
+    db.executemany("INSERT INTO docs VALUES (?,?,?,0,NULL,NULL,NULL,NULL,'page',NULL,NULL)",
+                   [(d["id"], "vught", json.dumps(d)) for d in docs])
+    db.commit()
     db.close()
     again = open_index(str(tmp_path), "sqlite")
-    assert again._ref and again._db().execute("SELECT COUNT(*) FROM postings WHERE impact = 0").fetchone()[0] == 0
-    same_top(want, again.search(["kermis"], None, k=10, today=TODAY))
+    assert (tmp_path / "index.sqlite.v1").exists() and again.count() == 3000
+    fresh = open_index(None, "memory")
+    fresh.put_many(docs, "vught")
+    for q in (dict(terms=["kermis"]), dict(terms=["markt", "zondag"], k=30), dict(terms=[], kind="event", sort="soonest")):
+        same_top(run(fresh, q, prune=False), run(again, q, prune=True))
     again.put({"id": "nieuw", "kind": "news", "date": "2026-12-01", "title": "kermis kermis kermis"}, "vught")
-    assert again._db().execute("SELECT n FROM buckets WHERE bucket = 'n2026-12'").fetchone()[0] >= 1
+    assert again._db().execute("SELECT n FROM buckets WHERE name = 'n2026-12'").fetchone()[0] >= 1
+    assert open_index(str(tmp_path), "sqlite").count() == 3001  # taken over once, not again
+
+
+DATED = [
+    dict(kind="event", sort="soonest"),
+    dict(kind="event", sort="soonest", k=1),
+    dict(kind="event", sort="soonest", k=300),
+    dict(kind="event", sort="newest"),
+    dict(kind="event", sort="soonest", past_events=True),
+    dict(kind="event", sort="newest", past_events=True, k=40),
+    dict(kind="event", sort="soonest", date_from="2027-02-01"),
+    dict(kind="event", sort="soonest", today=dt.date(2025, 1, 1)),
+    dict(kind="event", sort="soonest", today=dt.date(2029, 1, 1), empty=True),  # every event has ended
+    dict(kind="news", sort="newest"),
+    dict(kind="news", sort="newest", k=200),
+    dict(kind="news", sort="soonest", date_from="2026-06-01"),
+    dict(kind="news", sort="newest", near=(51.65, 5.3)),             # ties on date: by score
+    dict(kind="event", sort="soonest", bbox=BBox(5.25, 51.62, 5.33, 51.68)),
+    dict(kind="event", sort="soonest", circle=(51.65, 5.3, 3.0), area_in=True),
+    dict(kind="page", sort="newest", empty=True),                    # pages have no date: nothing
+]
+
+
+@pytest.mark.parametrize("q", DATED)
+def test_by_date_finds_what_sorting_everything_finds(ix, q):
+    q = {"terms": [], "k": 10, **q}
+    empty = q.pop("empty", False)
+    a, b = run(ix, q, prune=False), run(ix, q, prune=True)
+    assert [(h["date"], h["score"]) for h in a] == [(h["date"], h["score"]) for h in b]
+    assert bool(a) != empty
+
+
+def test_by_date_stays_right_as_documents_come_and_go(ix):
+    rnd = random.Random(5)
+    docs = [d for d in corpus(9000, seed=13) if d.get("kind") in ("news", "event")]
+    for step in range(5):
+        run(ix, dict(terms=[], kind="event", sort="soonest"), prune=True)  # builds the order (memory)
+        for d in rnd.sample(docs, 60 * (step + 1)):
+            ix.put({**d, "id": f"d{rnd.randrange(9000)}"}, "vught")  # new ones, and changed kinds and dates
+        for _ in range(30):
+            ix.delete(f"d{rnd.randrange(9000)}")
+        for q in (dict(kind="event", sort="soonest"), dict(kind="news", sort="newest", k=50),
+                  dict(kind="event", sort="newest", past_events=True)):
+            q = {"terms": [], "k": 10, **q}
+            assert [(h["id"], h["score"]) for h in run(ix, q, prune=False)] == \
+                   [(h["id"], h["score"]) for h in run(ix, q, prune=True)] or \
+                   [(h["date"], h["score"]) for h in run(ix, q, prune=False)] == \
+                   [(h["date"], h["score"]) for h in run(ix, q, prune=True)]
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_by_date_reads_only_a_part(backend):
+    import geofed.index as index
+    ix = open_index(None, backend)
+    ix.put_many([{"id": str(i), "title": "agenda", "kind": "event",
+                  "date": (TODAY + dt.timedelta(days=i % 400 - 100)).isoformat()} for i in range(20_000)], "vught")
+    seen = []
+    real = index.rank
+    index.rank = lambda docs, *a, **kw: real(seen.extend(docs) or docs, *a, **kw)
+    try:
+        hits = ix.search([], None, kind="event", sort="soonest", k=10, today=TODAY)
+    finally:
+        index.rank = real
+    assert [h["date"] for h in hits] == [TODAY.isoformat()] * 10 and len(seen) < 1000
 
 
 def test_sqlite_keys_follow_the_average_length(tmp_path):
