@@ -384,3 +384,36 @@ def test_which_pages_produce_a_document_stays_right_without_walking_all_pages():
 
     small, large = per_check(2_000), per_check(50_000)
     assert large < 3 * small + 0.00005  # 25 times the pages; scanning them was 25 times the time
+
+
+def test_the_crawl_state_is_stored_in_sqlite_and_saved_incrementally(tmp_path):
+    old = tmp_path / "vught.state.json"
+    old.write_text(json.dumps({"pages": {f"https://v.example/{i}": {"v": 7, "fetched": 1.0, "docs": [f"d{i}"]}
+                                         for i in range(100)},
+                               "feeds": {"https://v.example/feed": {"local": True}},
+                               "sites": {"v.example": {"local": True, "lat": 51.6, "lon": 5.3}}}))
+    state = CrawlState(old)                                  # a state from before: taken over once
+    assert state.path == tmp_path / "vught.state.sqlite" and (tmp_path / "vught.state.json.imported").exists()
+    assert len(state.pages) == 100 and state.claimed("d7") and state.sites["v.example"]["lat"] == 51.6
+
+    written = []
+    real = state.store.write
+    state.store.write = lambda scope, pages, gone, feeds, sites: (written.append((set(pages), gone)),
+                                                                  real(scope, pages, gone, feeds, sites))
+    state.save()
+    assert written[-1] == (set(), set())                     # nothing changed: nothing written
+    state.put_page("https://v.example/new", {"v": 7, "fetched": 2.0, "docs": ["dn"]})
+    state.pages["https://v.example/3"]["fetched"] = 3.0
+    state.touch("https://v.example/3")
+    state.set_docs("https://v.example/4", ["d4", "agenda"])
+    state.drop_page("https://v.example/5")
+    state.feeds["https://v.example/feed"]["fetched"] = 9.0
+    state.save()
+    assert written[-1] == ({"https://v.example/new", "https://v.example/3", "https://v.example/4"},
+                           {"https://v.example/5"})              # only what changed
+
+    again = CrawlState(tmp_path / "vught.state.json")        # the same path: now the SQLite file
+    assert len(again.pages) == 100 and "https://v.example/5" not in again.pages
+    assert again.pages["https://v.example/3"]["fetched"] == 3.0 and again.pages["https://v.example/4"]["docs"] == ["d4", "agenda"]
+    assert again.feeds["https://v.example/feed"]["fetched"] == 9.0 and again.claimed("dn") and not again.claimed("d5")
+    assert CrawlState().save() is None                        # without a store: nothing to save

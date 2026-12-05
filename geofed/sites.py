@@ -42,7 +42,7 @@ from pydantic import BaseModel, Field
 from .sitetypes import TYPES, TypeError_, clean, profile
 from .crawler.lookup import candidates
 from .crawler.crawl import Crawler
-from .crawler.state import CrawlState
+from .crawler.state import CrawlState, CrawlStore
 from .crawler.discover import SiteSeed
 from .crawler.extract import normalize_url
 from .crawler.geoparse import Gazetteer, PinnedPlacer, PlaceListPlacer
@@ -164,6 +164,8 @@ class SiteManager:
         self.running: dict[str, Crawler] = {}
         self.tasks: dict[str, asyncio.Task] = {}
         self._sem = asyncio.Semaphore(parallel)
+        # what each website's crawls found (pages, validators, documents): crawl.sqlite next to sites.json
+        self.crawl_store = CrawlStore(self.path.with_name("crawl.sqlite") if self.path else None)
         if self.path and self.path.exists():
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(data, list):           # older files: just the list of manual sites
@@ -184,6 +186,16 @@ class SiteManager:
             self.area_version = data.get("area_version", 0)
             self.suggestions = data.get("suggestions", {})
             self.dismissed = set(data.get("dismissed", []))
+            if any("crawl_state" in s for s in self.sites.values()):  # from when sites.json held them
+                for s in self.sites.values():
+                    if "crawl_state" in s:
+                        self._crawl_state(s)
+                self._save()
+
+    def _crawl_state(self, s: dict, revisit_hours: dict | None = None) -> CrawlState:
+        """A website's crawl state from the store (one still in its entry is moved there first)."""
+        legacy = s.pop("crawl_state", None)
+        return CrawlState(data=legacy, store=self.crawl_store, scope=s["id"], revisit_hours=revisit_hours)
 
     # ---- storage ------------------------------------------------------
     def _save(self) -> None:
@@ -442,6 +454,7 @@ class SiteManager:
         if (s.get("local", True), s.get("pinned"), s.get("lat"), s.get("lon")) != before:
             # where pages go has changed: the next crawl indexes every page again, unchanged ones too
             s.pop("crawl_state", None)
+            self.crawl_store.clear(s["id"])
         self._save()
         return self.public(s)
 
@@ -469,6 +482,7 @@ class SiteManager:
                               "max_pages": s.get("max_pages"), "types": s.get("types") or [],
                               "pin": [s["lat"], s["lon"]] if s.get("pinned") else None, "at": time.time()})
         del self.sites[site_id]
+        self.crawl_store.clear(site_id)
         self._save()
         return {"removed": site_id, "docs_removed": removed}
 
@@ -684,7 +698,7 @@ class SiteManager:
                         self._attach(s, d["id"])
 
             # what this site's earlier crawls found, so this one only does new work
-            state = CrawlState(data=s.get("crawl_state") or {}, revisit_hours=prof["revisit"])
+            state = self._crawl_state(s, prof["revisit"])
             # crawled before state was kept: old documents this crawl does not produce again go
             legacy = set(s.get("doc_ids", [])) if not state.pages else set()
             if local:
@@ -724,7 +738,7 @@ class SiteManager:
                     # the real website remembers this address, also once this entry is removed
                     if s["host"] not in main.setdefault("redirected_from", []):
                         main["redirected_from"].append(s["host"])
-                    produced = CrawlState(data=main.get("crawl_state") or {}).doc_ids()
+                    produced = self._crawl_state(main).doc_ids()
                     stale = []
                     for doc_id in list(s.get("doc_ids", [])):
                         if doc_id in produced:
@@ -761,7 +775,8 @@ class SiteManager:
                 log.exception("crawl of %s failed", s["url"])
                 s["state"], s["error"] = "error", f"{type(exc).__name__}: {exc}"
             finally:
-                s["crawl_state"] = state.to_dict()
+                if s["id"] in self.sites:  # (removed meanwhile: its state went with it)
+                    state.save()
                 for doc_id in s.get("doc_ids", []):
                     if self.doc_site.get(doc_id) == s["id"]:
                         del self.doc_site[doc_id]

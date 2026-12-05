@@ -486,6 +486,7 @@ class Crawler:
         now = time.time()
         if res.status == 304 and entry:
             entry["fetched"] = now
+            self.state.touch(url)
             self.stats.not_modified += 1
             return
         if res.status in (404, 410):
@@ -496,6 +497,7 @@ class Crawler:
         if res.status != 200 or res.body is None:
             if entry:
                 entry.update(fetched=now, status=res.status)
+                self.state.touch(url)
             return
         final_url = normalize_url(res.url) or url
         if host_of(final_url) != host and self._skipped_host(host_of(final_url)):
@@ -697,6 +699,7 @@ class Crawler:
                         self.near.add(h, doc["id"])
                         if url in self.state.pages:
                             self.state.pages[url]["sim"] = h
+                            self.state.touch(url)
                     if doc["kind"] == "news":
                         self.stats.news += 1
                 ids.append(doc["id"])
