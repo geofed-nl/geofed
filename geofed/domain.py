@@ -2,7 +2,7 @@
 
     geofed.nl                        the root (Nederland)
     noord-brabant.geofed.nl          a region below it
-    vught.noord-brabant.geofed.nl    a crawl node below that (the gemeente Vught)
+    vught.noord-brabant.geofed.nl    a crawl node below that (f.i. Vught)
 
 GEOFED_DOMAIN is the federation's domain. Whoever controls its DNS decides who runs
 which name, so the domain is the anchor of trust:

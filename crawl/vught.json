@@ -52,7 +52,7 @@
     "concurrency": 8,
     "timeout_s": 15,
     "max_bytes": 2000000,
-    "user_agent": "geofed-crawler/0.1 (+https://example.org/geofed; local search for gemeente Vught)",
+    "user_agent": "geofed-crawler/0.1 (+https://example.org/geofed; local search for Vught)",
     "skip_hosts": ["facebook.com", "instagram.com", "twitter.com", "x.com", "linkedin.com",
                    "youtube.com", "google.com", "maps.google.com", "goo.gl", "tiktok.com",
                    "pinterest.com", "whatsapp.com"]
