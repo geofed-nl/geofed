@@ -948,7 +948,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def list_sites(rid: str, request: Request):
         async def local():
             return {"region": node.id, "sites": node.sites.list(), "excluded": node.sites.excluded,
-                    "suggestions": node.sites.suggestion_list()}
+                    "suggestions": node.sites.suggestion_list(), "dismissed": node.sites.dismissed_list()}
         return await at_region(rid, request, local)
 
     @app.post("/regions/{rid}/sites/suggestions/dismiss", dependencies=ADMIN)
@@ -956,6 +956,13 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         """A suggested website that does not belong in the list: no longer suggested."""
         async def local():
             return node.sites.dismiss(body.host)
+        return await at_region(rid, request, local)
+
+    @app.post("/regions/{rid}/sites/suggestions/undismiss", dependencies=ADMIN)
+    async def undismiss_suggestion(rid: str, body: HostIn, request: Request):
+        """A dismissed suggestion back among the suggestions."""
+        async def local():
+            return node.sites.undismiss(body.host)  # not dismissed: 404
         return await at_region(rid, request, local)
 
     @app.post("/regions/{rid}/sites", dependencies=ADMIN)

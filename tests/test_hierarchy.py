@@ -367,3 +367,23 @@ def test_a_gemeente_that_is_always_slow_earns_more_time():
     for _ in range(50):
         lat.record("a", 1.5)
     assert lat.deadlines("a", 2.0) == (1.5, None)  # ... until it gets the full timeout again
+
+
+def test_dismissed_suggestions_are_listed_and_can_be_put_back(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    for i in range(120):
+        nodes["vught"].sites.suggestions[f"site{i}.example"] = {"url": f"https://site{i}.example/", "n": i, "from": []}
+
+    async def go():
+        async with client("vught") as c:
+            r = (await c.get("/regions/vught/sites")).json()
+            assert len(r["suggestions"]) == 120 and r["dismissed"] == []
+            assert (await c.post("/regions/vught/sites/suggestions/dismiss", json={"host": "site3.example"})).status_code == 200
+            r = (await c.get("/regions/vught/sites")).json()
+            assert len(r["suggestions"]) == 119 and [x["host"] for x in r["dismissed"]] == ["site3.example"]
+            assert (await c.post("/regions/vught/sites/suggestions/undismiss", json={"host": "site3.example"})).status_code == 200
+            assert (await c.post("/regions/vught/sites/suggestions/undismiss", json={"host": "site3.example"})).status_code == 404
+            r = (await c.get("/regions/vught/sites")).json()
+            assert len(r["suggestions"]) == 120 and r["dismissed"] == []
+
+    asyncio.run(go())

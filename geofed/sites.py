@@ -567,21 +567,35 @@ class SiteManager:
         finally:
             await client.aclose()
 
+    def _suggestion(self, host: str, e: dict) -> dict:
+        names = [self.sites[i].get("name") or self.sites[i]["host"] for i in e.get("from", []) if i in self.sites]
+        return {"host": host, "url": e.get("url") or f"https://{host}", "links": e.get("n", 0), "from": names}
+
     def suggestion_list(self) -> list[dict]:
-        out = []
-        for host, e in self.suggestions.items():
-            if self._known_host(host):
-                continue
-            names = [self.sites[i].get("name") or self.sites[i]["host"] for i in e["from"] if i in self.sites]
-            out.append({"host": host, "url": e["url"], "links": e["n"], "from": names})
-        return sorted(out, key=lambda x: (-len(x["from"]), -x["links"], x["host"]))[:100]
+        """Every suggestion (the page shows them in pages, so its count is the real one)."""
+        out = [self._suggestion(h, e) for h, e in self.suggestions.items() if not self._known_host(h)]
+        return sorted(out, key=lambda x: (-len(x["from"]), -x["links"], x["host"]))
+
+    def dismissed_list(self) -> list[dict]:
+        """The suggestions the operator turned down, so they can be put back."""
+        return sorted((self._suggestion(h, self.suggestions.get(h, {})) for h in self.dismissed),
+                      key=lambda x: x["host"])
 
     def dismiss(self, host: str) -> dict:
+        """No longer suggested. What was found about it is kept, for "Terugzetten"."""
         host = host.strip().lower()
         self.dismissed.add(host)
-        self.suggestions.pop(host, None)
         self._save()
         return {"dismissed": host}
+
+    def undismiss(self, host: str) -> dict:
+        """A dismissed suggestion back among the suggestions."""
+        host = host.strip().lower()
+        if host not in self.dismissed:
+            raise KeyError(host)
+        self.dismissed.discard(host)
+        self._save()
+        return {"undismissed": host}
 
     def types_of_doc(self, doc_id: str) -> list[str]:
         """The types of the website a document comes from (shown with search results)."""

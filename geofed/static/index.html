@@ -152,7 +152,7 @@
     grid-template-columns:minmax(180px, 2.2fr) max-content max-content max-content minmax(120px, 1.6fr) max-content }
   .stable-head, .srow.site { grid-column:1 / -1; display:grid; grid-template-columns:subgrid; row-gap:2px; align-items:center }
   .stabs .n { color:var(--mute); font-size:12px; margin-left:3px } .stabs .n:empty { display:none }
-  .stable.t-sugg, .stable.t-ex { grid-template-columns:minmax(160px, 1.2fr) minmax(0, 2fr) max-content max-content }
+  .stable.t-sugg, .stable.t-dis, .stable.t-ex { grid-template-columns:minmax(160px, 1.2fr) minmax(0, 2fr) max-content max-content }
   .stable-head .th { background:none; border:0; padding:0; color:inherit; font:inherit; letter-spacing:inherit; text-transform:inherit; cursor:pointer; text-align:left }
   .stable-head .th:hover, .stable-head .th.on { color:var(--ink) }
   .c-clip { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
@@ -413,7 +413,7 @@
       <div class="meta" id="s-msg" style="margin-top:12px"></div>
       </div>
       <div class="s-main">
-        <nav class="types stabs" id="s-tabs" hidden><a data-tab="sites" class="on">Crawllijst <span class="n" id="t-sites"></span></a><a data-tab="sugg" class="manage">Voorgestelde websites <span class="n" id="t-sugg"></span></a><a data-tab="ex" class="manage">Uitgesloten <span class="n" id="t-ex"></span></a></nav>
+        <nav class="types stabs" id="s-tabs" hidden><a data-tab="sites" class="on">Crawllijst <span class="n" id="t-sites"></span></a><a data-tab="sugg" class="manage">Voorgestelde websites <span class="n" id="t-sugg"></span></a><a data-tab="dis" class="manage">Genegeerd <span class="n" id="t-dis"></span></a><a data-tab="ex" class="manage">Uitgesloten <span class="n" id="t-ex"></span></a></nav>
         <div class="slist-head" id="s-head" hidden>
           <h3 id="s-count"></h3>
           <button class="sec admin" id="s-all">Alles indexeren</button>
@@ -1143,6 +1143,7 @@ async function loadSites() {
     if (want !== region) return;
     if (!res.ok) { $("s-list").innerHTML = `<div class="f err">${esc(errText(r))}</div>`; return; }
     busy = r.sites.some(s => s.state === "crawling" || s.state === "queued");
+    lastDismissed = r.dismissed || [];
     renderSites(r.sites, r.excluded || [], false, r.suggestions || []);
   } catch { $("s-list").innerHTML = `<div class="f err">node niet bereikbaar</div>`; }
   finally {
@@ -1396,11 +1397,12 @@ function siteRow(s) {
 
 // three lists in tabs (the crawl list, suggested and excluded websites), each sorted by a column
 // and in pages; the filter works on all three. Page and sort survive the refreshes during a crawl.
-let lastSites = [], lastExcluded = [], lastSuggestions = [], siteTab = "sites";
-const SIZE_KEY = { sites: "sitePageSize", sugg: "suggPageSize", ex: "exPageSize" };
+let lastSites = [], lastExcluded = [], lastSuggestions = [], lastDismissed = [], siteTab = "sites";
+const SIZE_KEY = { sites: "sitePageSize", sugg: "suggPageSize", dis: "disPageSize", ex: "exPageSize" };
 const LISTS = {
   sites: { page: 0, sort: "name", dir: 1 },
   sugg: { page: 0, sort: "links", dir: -1 },
+  dis: { page: 0, sort: "host", dir: 1 },
   ex: { page: 0, sort: "at", dir: -1 },
 };
 for (const n in LISTS) LISTS[n].size = +(localStorage.getItem(SIZE_KEY[n]) || 10);
@@ -1409,6 +1411,7 @@ const SORT_KEYS = {
            pages: s => s.doc_count || 0, crawled: s => s.last_crawl || 0,
            settings: s => `${s.local === false ? 1 : 0} ${(s.types || []).join(",")}` },
   sugg: { host: x => x.host, from: x => x.from.length, links: x => x.links },
+  dis: { host: x => x.host, from: x => x.from.length, links: x => x.links },
   ex: { name: e => (e.name || e.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), url: e => e.url, at: e => e.at || 0 },
 };
 const DESC_FIRST = new Set(["pages", "crawled", "from", "links", "at"]);  // numbers and dates: highest first
@@ -1455,6 +1458,15 @@ function suggRow(x) {
       <button class="sec" data-dismiss="${esc(x.host)}">Negeren</button></div>
   </div>`;
 }
+function disRow(x) {
+  const from = x.from.join(", ");
+  return `<div class="srow site">
+    <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.host)}</a></div></div>
+    <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
+    <div class="c-num">${x.links || ""}</div>
+    <div class="acts admin"><button class="sec" data-undismiss="${esc(x.host)}">Terugzetten</button></div>
+  </div>`;
+}
 function exRow(e) {
   const at = e.at ? new Date(e.at * 1000).toLocaleString(LOCALE, { dateStyle: "short", timeStyle: "short" }) : "";
   return `<div class="srow site">
@@ -1476,24 +1488,22 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   const lists = {
     sites: sites.filter(s => match(`${s.name} ${s.url} ${(s.types || []).map(t => SITE_TYPES[t]?.[0] || t).join(" ")}`)),
     sugg: suggestions.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")}`)),
+    dis: lastDismissed.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")}`)),
     ex: excluded.filter(e => match(`${e.name || ""} ${e.url}`)),
   };
-  const totals = { sites: sites.length, sugg: suggestions.length, ex: excluded.length };
-  if (siteTab !== "sites" && !totals[siteTab]) siteTab = "sites";  // its last entry went
+  const totals = { sites: sites.length, sugg: suggestions.length, dis: lastDismissed.length, ex: excluded.length };
   $("s-head").hidden = false;
-  $("s-tabs").hidden = !totals.sugg && !totals.ex;
-  for (const n in LISTS) {
-    $("t-" + n).textContent = q ? `${lists[n].length}/${totals[n]}` : totals[n] || "";
-    document.querySelector(`#s-tabs a[data-tab="${n}"]`).hidden = n !== "sites" && !totals[n];
-  }
+  $("s-tabs").hidden = false;  // the other tabs are for managing (.manage): always there, also when empty
+  for (const n in LISTS) $("t-" + n).textContent = q ? `${lists[n].length}/${totals[n]}` : totals[n] || "";
   document.querySelectorAll("#s-tabs a").forEach(a => a.classList.toggle("on", a.dataset.tab === siteTab));
-  const shown = lists[siteTab], noun = { sites: "website", sugg: "voorgestelde website", ex: "uitgesloten website" }[siteTab];
+  const shown = lists[siteTab], noun = { sites: "website", sugg: "voorgestelde website", dis: "genegeerde website", ex: "uitgesloten website" }[siteTab];
   const count = totals[siteTab];
   $("s-count").textContent = q ? `${shown.length} van ${count} ${noun}s` : `${count} ${noun}${count === 1 ? "" : "s"}`;
   $("s-all").hidden = siteTab !== "sites" || !sites.length; $("s-all").disabled = busy === sites.length;
   $("s-busy").textContent = siteTab === "sites" && busy ? `${busy} bezig` : "";
   const { slice, pager: pg } = inPages(siteTab, sortList(siteTab, shown));
-  const empty = !count ? `<div class="f">Nog geen websites in de lijst.</div>`
+  const empty = !count ? `<div class="f">${{ sites: "Nog geen websites in de lijst.", sugg: "Geen voorgestelde websites.",
+                                             dis: "Geen genegeerde websites.", ex: "Geen uitgesloten websites." }[siteTab]}</div>`
     : !shown.length ? `<div class="f">Geen ${noun}s gevonden voor “${esc(q)}”.</div>` : "";
   let html;
   if (siteTab === "sites") {
@@ -1503,6 +1513,10 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     const head = `<div class="stable-head">${th("sugg", "host", "Website")}${th("sugg", "from", "Gelinkt vanaf")}${th("sugg", "links", "Links")}<div></div></div>`;
     html = `<div class="hint">Websites waar de lokale websites naar linken. Ze worden niet gecrawld: voeg ze toe als ze bij deze gemeente horen, of negeer ze.</div>` +
       (empty || `<div class="stable t-sugg">${head}${slice.map(suggRow).join("")}</div>` + pg);
+  } else if (siteTab === "dis") {
+    const head = `<div class="stable-head">${th("dis", "host", "Website")}${th("dis", "from", "Gelinkt vanaf")}${th("dis", "links", "Links")}<div></div></div>`;
+    html = `<div class="hint">Voorgestelde websites die je hebt genegeerd. Ze worden niet meer voorgesteld; <b>Terugzetten</b> zet ze terug bij de voorgestelde websites.</div>` +
+      (empty || `<div class="stable t-dis">${head}${slice.map(disRow).join("")}</div>` + pg);
   } else {
     const head = `<div class="stable-head">${th("ex", "name", "Website")}${th("ex", "url", "Adres")}${th("ex", "at", "Uitgesloten op")}<div></div></div>`;
     html = `<div class="hint">Verwijderd uit de lijst: hun pagina’s worden niet meer geïndexeerd, ook niet vanaf de commandoregel. <b>Weer toestaan</b> zet een site terug in de lijst met zijn oude instellingen; <b>Definitief verwijderen</b> vergeet hem helemaal.</div>` +
@@ -1525,6 +1539,12 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   list.querySelectorAll("[data-dismiss]").forEach(b => b.onclick = async () => {
     await fetch(`/regions/${encodeURIComponent(region)}/sites/suggestions/dismiss`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ host: b.dataset.dismiss }) });
+    loadSites();
+  });
+  list.querySelectorAll("[data-undismiss]").forEach(b => b.onclick = async () => {
+    const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/suggestions/undismiss`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ host: b.dataset.undismiss }) });
+    if (!res.ok) msg(errText(await res.json()), "err"); else msg(`${b.dataset.undismiss} staat weer bij de voorgestelde websites.`, "ok");
     loadSites();
   });
   list.querySelectorAll("[data-page]").forEach(b => b.onclick = () => {

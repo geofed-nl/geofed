@@ -137,6 +137,22 @@ def test_links_to_other_websites_become_suggestions(node):
     assert sugg[0]["from"] == ["club.example"] and sugg[0]["url"] == "https://www.sponsor.example/"
     node.sites.dismiss("sponsor.example")
     assert node.sites.suggestion_list() == []
+    # a dismissed suggestion is kept, listed apart, and can be put back
+    assert node.sites.dismissed_list() == sugg
+    node.sites.undismiss("sponsor.example")
+    assert node.sites.suggestion_list() == sugg and node.sites.dismissed_list() == []
+    with pytest.raises(KeyError):
+        node.sites.undismiss("sponsor.example")
+
+
+def test_every_suggestion_is_listed(node):
+    """Not only the first 100: the page shows them in pages, and its count is the real one."""
+    for i in range(150):
+        node.sites.suggestions[f"site{i}.example"] = {"url": f"https://site{i}.example/", "n": 1, "from": []}
+    assert len(node.sites.suggestion_list()) == 150
+    node.sites.dismiss("site7.example")
+    assert len(node.sites.suggestion_list()) == 149
+    assert [x["host"] for x in node.sites.dismissed_list()] == ["site7.example"]
 
 
 def test_the_place_list_needs_a_strong_name(node):
