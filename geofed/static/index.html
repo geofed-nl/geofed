@@ -777,21 +777,35 @@ const hasTime = iso => iso.length > 10;
 const LOCALE = "nl-NL";
 const fmtDate = iso => dayOf(iso).toLocaleDateString(LOCALE, { day: "numeric", month: "short", year: "numeric" });
 const fmtTime = iso => iso.slice(11, 16);
-const todayIso = () => new Date().toISOString().slice(0, 10);
+const isoDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const todayIso = () => isoDay(new Date());  // the local day, not UTC's
+// When an event really ends: an end at midnight on a later day is the end of the day before
+// (visitvught.nl: a run on 20 Dec "ends" 21 Dec 00:00), so that day, without a time.
+function endOf(h) {
+  if (!h.ends) return null;
+  if (fmtTime(h.ends) === "00:00" && h.ends.slice(0, 10) > h.date.slice(0, 10)) {
+    const d = dayOf(h.ends); d.setDate(d.getDate() - 1); return isoDay(d);
+  }
+  return h.ends;
+}
+const lastDay = h => (endOf(h) || h.date).slice(0, 10);
 function dateTile(h) {
-  const d = dayOf(h.date), past = (h.ends || h.date).slice(0, 10) < todayIso();
-  return `<div class="tile${past ? " past" : ""}" title="${esc(fmtDate(h.date))}">
-    <div class="m">${esc(d.toLocaleDateString(LOCALE, { month: "short" }).replace(".", ""))}</div>
+  const start = h.date.slice(0, 10), last = lastDay(h), today = todayIso();
+  // started and still running (an exhibition, a market until February): until when, not a day gone by
+  const running = start < today && last >= today;
+  const d = dayOf(running ? last : start), month = esc(d.toLocaleDateString(LOCALE, { month: "short" }).replace(".", ""));
+  return `<div class="tile${last < today ? " past" : ""}" title="${esc(fmtDate(start) + (last > start ? " t/m " + fmtDate(last) : ""))}">
+    <div class="m">${running ? "t/m" : month}</div>
     <div class="d">${d.getDate()}</div>
-    <div class="w">${esc(d.toLocaleDateString(LOCALE, { weekday: "short" }))}</div></div>`;
+    <div class="w">${running ? month : esc(d.toLocaleDateString(LOCALE, { weekday: "short" }))}</div></div>`;
 }
 function eventLine(h) {
-  const parts = [];
-  const allDay = fmtTime(h.date) === "00:00" && (!h.ends || fmtTime(h.ends) === "23:59");
+  const parts = [], end = endOf(h);
+  const allDay = fmtTime(h.date) === "00:00" && (!end || !hasTime(end) || fmtTime(end) === "23:59");
   let when = fmtDate(h.date) + (allDay ? " · hele dag" : hasTime(h.date) ? " · " + fmtTime(h.date) : "");
-  if (allDay) { if (h.ends && h.ends.slice(0, 10) !== h.date.slice(0, 10)) when += " – " + fmtDate(h.ends); }
-  else if (h.ends && h.ends !== h.date && hasTime(h.ends)) when += (h.ends.slice(0, 10) === h.date.slice(0, 10) ? "–" : " – " + fmtDate(h.ends) + " ") + fmtTime(h.ends);
-  else if (h.ends && h.ends.slice(0, 10) !== h.date.slice(0, 10)) when += " – " + fmtDate(h.ends);
+  if (allDay) { if (end && end.slice(0, 10) !== h.date.slice(0, 10)) when += " – " + fmtDate(end); }
+  else if (end && end !== h.date && hasTime(end)) when += (end.slice(0, 10) === h.date.slice(0, 10) ? "–" : " – " + fmtDate(end) + " ") + fmtTime(end);
+  else if (end && end.slice(0, 10) !== h.date.slice(0, 10)) when += " – " + fmtDate(end);
   parts.push(esc(when));
   if (h.venue) parts.push(esc(h.venue));
   const cancelled = (h.tags || []).includes("cancelled") ? `<span class="badge">Geannuleerd</span> · ` : "";
