@@ -225,6 +225,8 @@ class SqliteIndex:
         self._lock = RWLock()
         self.docs = _DocsView(self)
         self.prune = True  # top-k shortcuts (pruned_rank, dated_rank); off: score every candidate
+        self.version = 0  # goes up with every write (see LocalIndex._changed)
+        self.on_change = None  # called with the new version after a write, in the writer's thread
         old = self._older_file()
         db = self._db()
         db.executescript(SCHEMA)
@@ -358,6 +360,8 @@ class SqliteIndex:
                 if self._zdict is None and sum(n for n, _ in self._owners().values()) >= ZDICT_AFTER:
                     self._make_zdict(db)
                 db.execute("COMMIT")
+                if docs:
+                    self._changed()
             except BaseException:
                 db.execute("ROLLBACK")
                 self._ref = self._stored_ref(db)  # as it was (a rekey or dictionary may have been undone)
@@ -372,10 +376,17 @@ class SqliteIndex:
             try:
                 ok = self._delete(db, doc_id)
                 db.execute("COMMIT")
+                if ok:
+                    self._changed()
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
             return ok
+
+    def _changed(self) -> None:
+        self.version += 1
+        if self.on_change:
+            self.on_change(self.version)
 
     def _term_ids(self, db: sqlite3.Connection, words: Iterable[str]) -> dict[str, int]:
         """Each word's id, made for new words; every word's df goes up by one."""

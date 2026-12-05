@@ -36,10 +36,10 @@ class Router(httpx.AsyncBaseTransport):
         return await self.transports[request.url.host].handle_async_request(request)
 
 
-def federation(monkeypatch, tmp_path):
+def federation(monkeypatch, tmp_path, cache=True):
     apps = {}
     for nid, (region, children) in TREE.items():
-        for k, v in {"GEOFED_NODE_ID": nid, "GEOFED_URL": f"http://{nid}", "GEOFED_CHILDREN": children,
+        for k, v in {"GEOFED_RESULT_CACHE": "256" if cache else "0", "GEOFED_NODE_ID": nid, "GEOFED_URL": f"http://{nid}", "GEOFED_CHILDREN": children,
                      "GEOFED_REGION": str(ROOT / "regions" / f"{region}.geojson"),
                      "GEOFED_DATA_DIR": str(tmp_path / nid)}.items():
             monkeypatch.setenv(k, v)
@@ -90,7 +90,7 @@ def test_only_gemeenten_store_and_aggregators_fan_out(monkeypatch, tmp_path):
         assert found["vught"] == ({"Kerstmarkt Vught"}, {"vught"})          # never asks higher levels
         assert found["s-hertogenbosch"] == ({"Kerstmarkt Den Bosch"}, {"s-hertogenbosch"})
 
-        # no caching: a new document is found by the next search
+        # a new document is found by the next search (no answer from before it, from a cache)
         async with client("vught") as c:
             await c.post("/documents", json={"title": "Kerstconcert", "body": "kerstmarkt en concert",
                                              "location": {"lat": 51.65, "lon": 5.3}})
@@ -306,7 +306,7 @@ def test_spelling_variants_only_for_a_word_that_occurs_nowhere(monkeypatch, tmp_
 
 
 def test_a_search_does_not_wait_for_a_slow_gemeente(monkeypatch, tmp_path):
-    nodes, router, client = federation(monkeypatch, tmp_path)
+    nodes, router, client = federation(monkeypatch, tmp_path, cache=False)  # the same search, every time asked
     _fill(nodes)
 
     async def go():
@@ -387,3 +387,71 @@ def test_dismissed_suggestions_are_listed_and_can_be_put_back(monkeypatch, tmp_p
             assert len(r["suggestions"]) == 120 and r["dismissed"] == []
 
     asyncio.run(go())
+
+
+def test_a_repeated_search_is_answered_from_the_cache_until_a_gemeente_changes(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    _fill(nodes)
+    fan_out = lambda: [a for a in router.asked if a[1] == "/internal/search"]
+
+    async def go():
+        async with client("nederland") as c:
+            first = await c.get("/search", params={"q": "zwemmen"})
+            etag = first.headers["etag"]
+            assert first.json()["etag"] and not first.json().get("cached")
+            router.asked.clear()
+            again = await c.get("/search", params={"q": "zwemmen"})
+            assert again.json()["cached"] and fan_out() == []  # nothing below changed: no one asked
+            assert again.json()["hits"] == first.json()["hits"] and again.headers["etag"] == etag
+            # another k, sort or filter is another answer
+            assert not (await c.get("/search", params={"q": "zwemmen", "k": 3})).json().get("cached")
+            # the browser's copy is still good: 304, without searching
+            router.asked.clear()
+            r = await c.get("/search", params={"q": "zwemmen"}, headers={"If-None-Match": etag})
+            assert r.status_code == 304 and r.headers["etag"] == etag and fan_out() == []
+
+        # a write in one gemeente: Vught tells Noord-Brabant, Noord-Brabant tells Nederland
+        async with client("vught") as c:
+            await c.post("/documents", json={"id": "v-new", "title": "Zwembad open", "body": "zwemmen",
+                                             "location": VUGHT})
+        async with client("nederland") as c:
+            router.asked.clear()
+            r = await c.get("/search", params={"q": "zwemmen"}, headers={"If-None-Match": etag})
+            assert r.status_code == 200 and r.headers["etag"] != etag and fan_out()
+            assert "v-new" in {h["id"] for h in r.json()["hits"]} and not r.json().get("cached")
+            assert (await c.get("/search", params={"q": "zwemmen"})).json()["cached"]
+        # and a delete, in the other gemeente, the same
+        async with client("s-hertogenbosch") as c:
+            await c.delete("/documents/b0")
+        async with client("nederland") as c:
+            router.asked.clear()
+            res = (await c.get("/search", params={"q": "zwemmen"})).json()
+            assert fan_out() and "b0" not in {h["id"] for h in res["hits"]}
+
+        # an answer without one of the gemeenten is not kept: the next search asks again
+        router.down.add("s-hertogenbosch")
+        async with client("noord-brabant") as c:
+            res = (await c.get("/search", params={"q": "lezing"})).json()
+            assert res["partial"] and res["etag"] is None
+            router.down.clear()
+            router.asked.clear()
+            res = (await c.get("/search", params={"q": "lezing"})).json()
+            assert not res["partial"] and not res.get("cached") and fan_out()
+            assert {h["id"] for h in res["hits"]} == {"b1", "b2", "b3"}
+
+    asyncio.run(go())
+
+
+def test_index_versions_only_go_forward(monkeypatch, tmp_path):
+    nodes, router, client = federation(monkeypatch, tmp_path)
+    reg = nodes["noord-brabant"].registry
+    vught = reg.peers["vught"]
+    boot = vught.index_v[0]  # when Vught started: its versions are (boot, writes since)
+    entry = lambda hb, v: {**nodes["vught"].registry.me.to_digest(), "heartbeat": hb, "index_v": v}
+    reg.merge([entry(5, [boot, 5])])
+    assert vught.index_v == (boot, 5)
+    assert not vught.newer_index([boot, 4])   # a push that arrives after a later one: ignored
+    reg.merge([entry(6, [boot, 3])])          # old news in gossip
+    assert vught.index_v == (boot, 5)
+    assert vught.newer_index([boot + 1000, 0])  # restarted: its counter starts again, its boot is later
+    assert vught.index_v == (boot + 1000, 0)

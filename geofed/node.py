@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
 import re
 import time
 import uuid
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -121,6 +122,11 @@ class Gossip(BaseModel):
     sender: str = ""  # the address of the node gossiping: it holds the outlines it tells about
 
 
+class Changed(BaseModel):
+    """Index versions pushed up by a child: {gemeente id: [boot ms, writes]}."""
+    changes: dict[str, list[int]] = Field(default_factory=dict, max_length=10_000)
+
+
 # ---------------------------------------------------------------- config
 class Config:
     def __init__(self) -> None:
@@ -161,6 +167,8 @@ class Config:
         self.gossip_interval = float(e("GEOFED_GOSSIP_INTERVAL", "1.0"))
         self.fail_after = float(e("GEOFED_FAIL_AFTER", "5.0"))
         self.timeout = float(e("GEOFED_TIMEOUT", "2.0"))
+        # searches answered from memory while no gemeente below changed (0: none)
+        self.result_cache = int(e("GEOFED_RESULT_CACHE", "256"))
         self.sites_file = None if self.role == "aggregator" else e("GEOFED_SITES_FILE") or (
             os.path.join(self.data_dir, "sites.json") if self.data_dir else None)
         # the aggregator this node asked to join (membership.py)
@@ -240,6 +248,15 @@ class Node:
                                      cfg.children if cfg.role == "aggregator" else [])
         self.http: httpx.AsyncClient | None = None
         self.latency = Latency()  # each child's recent answer times, to stop waiting for a slow one
+        # ---- result cache (see search): keyed by the index versions of the gemeenten asked
+        self._boot_ms = time.time_ns() // 1_000_000  # so a restarted gemeente's versions are higher
+        self._loop: asyncio.AbstractEventLoop | None = None  # where index writes are announced
+        self._results: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+        self._announced: dict[str, tuple[int, int]] = {}  # index versions still to tell the parents
+        self._pusher: asyncio.Task | None = None
+        if self.is_leaf:
+            self.registry.me.index_v = (self._boot_ms, self.index.version)
+            self.index.on_change = self._index_changed
         self.settings = NodeSettings(cfg.settings_file, cfg.url, crawl_settings()["user_agent"])
         self.geocoder = ReverseGeocoder(self, os.path.join(cfg.data_dir, "geocache.json") if cfg.data_dir else None,
                                         os.environ.get("GEOFED_NOMINATIM", "https://nominatim.openstreetmap.org/reverse"),
@@ -274,6 +291,7 @@ class Node:
             self.registry.me.doc_count = sum(reg.peers[i].doc_count for i in reg.leaves_under(reg.me))
 
     async def gossip_loop(self) -> None:
+        self._loop = asyncio.get_running_loop()  # index writes in worker threads announce here
         while True:
             try:
                 self.registry.tick()
@@ -342,6 +360,7 @@ class Node:
     async def ingest(self, docs: list[dict], adopt: bool = True) -> dict:
         """adopt: attach documents to the entry for their website in the Sites list (a crawl
         started here attaches them to its own site instead)."""
+        self._loop = asyncio.get_running_loop()
         result: dict = {"stored": {}, "rejected": {}, "ids": []}
         stored = []
         for d in docs:
@@ -355,13 +374,98 @@ class Node:
             result["stored"][self.id] = result["stored"].get(self.id, 0) + 1
         if stored:  # tokenising and writing: in a worker thread, so searches and gossip go on
             await asyncio.to_thread(self.index.put_many, stored, self.id)
+            await self._parents_heard()
         if adopt and stored:
             self.sites.adopt(stored)
         return result
 
     async def delete_everywhere(self, doc_id: str) -> dict:
         """Remove a document from this gemeente's index (the only place it is kept)."""
-        return {self.id: await asyncio.to_thread(self.index.delete, doc_id)} if self.is_leaf else {}
+        return {self.id: await self.delete_docs([doc_id]) == 1} if self.is_leaf else {}
+
+    async def delete_docs(self, ids: list[str]) -> int:
+        """Remove these documents from the index; how many there were."""
+        self._loop = asyncio.get_running_loop()
+        removed = await asyncio.to_thread(lambda: sum(self.index.delete(i) for i in ids))
+        if removed:
+            await self._parents_heard()
+        return removed
+
+    # ---- index versions: what the result cache keys on ------------------
+    # A gemeente's index version goes up with every write. It tells its parents at once (they
+    # tell theirs), so a node never answers from its cache with results from before a write
+    # below it; gossip carries the versions too, for a push that did not arrive.
+    def _index_changed(self, version: int) -> None:
+        """The index was written (called in the writer's thread)."""
+        self.registry.me.index_v = (self._boot_ms, version)
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._announce, self.id, self.registry.me.index_v)
+            except RuntimeError:  # the loop has just stopped
+                pass
+
+    def _announce(self, node_id: str, version: tuple[int, int]) -> None:
+        """Tell the parents (soon, together with other changes) that node_id's index changed."""
+        if version > self._announced.get(node_id, (0, 0)):
+            self._announced[node_id] = version
+        if self._pusher is None or self._pusher.done():
+            self._pusher = asyncio.ensure_future(self._push_versions())
+
+    def _parents(self) -> set[str]:
+        """Who asks this node in a search: the nodes that list it as a child, and the one it joined."""
+        urls = {p.url for p in self.registry.peers.values() if p is not self.registry.me and self.id in p.children}
+        if self.membership.parent_url:
+            urls.add(self.membership.parent_url)
+        return urls
+
+    async def _push_versions(self) -> None:
+        while self._announced and self.http is not None:
+            changes, self._announced = self._announced, {}
+            body = {"changes": {i: list(v) for i, v in changes.items()}}
+            await asyncio.gather(*(self._call(u, "/federation/changed", body, 1.0) for u in self._parents()))
+
+    async def _parents_heard(self, wait: float = 2.0) -> None:
+        """Wait (a little) until the parents have been told of the latest index versions, so a
+        search right after a write finds it, also where a parent had the answer cached."""
+        await asyncio.sleep(0)  # the write's announcement (queued from the worker thread) first
+        if self._pusher is not None and not self._pusher.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self._pusher), wait)
+            except Exception:
+                pass  # too slow or failed: gossip tells them soon
+
+    def changed_below(self, changes: dict[str, list[int]]) -> None:
+        """Index versions pushed up by a child: kept, and passed on to this node's parents."""
+        below = set(self.registry.leaves_under(self.registry.me))
+        for node_id, v in changes.items():
+            p = self.registry.peers.get(node_id)
+            if node_id in below and p is not None and p is not self.registry.me and p.newer_index(v):
+                self._announce(node_id, p.index_v)
+
+    def _cache_key(self, q: InternalQuery) -> str | None:
+        """What a search's answer depends on: the query, and which gemeenten it reaches with their
+        index versions (and which children could not be asked). None: not known well enough to
+        cache (a child or gemeente not in gossip yet, or one without a version)."""
+        reg = self.registry
+        if self.is_leaf:
+            parts = [[self.id, list(reg.me.index_v)]]
+        else:
+            ask, skipped = self._children(q)
+            parts = [["skipped", sorted((c, v["status"]) for c, v in skipped.items())]]
+            for cid, url in ask:
+                p = reg.peers.get(cid)
+                if p is None:
+                    return None
+                parts.append(["child", cid, url])
+                for leaf in reg.leaves_under(p):
+                    v = reg.peers[leaf].index_v
+                    if v == (0, 0):
+                        return None
+                    parts.append([leaf, list(v)])
+        query = q.model_dump(exclude={"timeout", "path"})
+        raw = json.dumps([query, parts], sort_keys=True, separators=(",", ":"))
+        return hashlib.sha1(raw.encode()).hexdigest()[:20]
 
     # ---- federated search ----------------------------------------------
     # A search runs in two phases over the tree below this node: (1) term statistics, summed
@@ -570,9 +674,15 @@ class Node:
         return {"hits": merge_hits(hits, q.sort, q.k * OVERSAMPLE), "nodes": nodes,
                 "stats": stats.to_dict(), "expanded": expanded, "fuzzy": fuzzy}
 
+    RESULT_TTL = 300.0  # seconds: a cached answer is not kept longer than this in any case
+
     async def search(self, q: str, bbox: BBox | None, circle, near, half_life_km: float,
                      k: int, timeout: float, kind: str | None = None, sort: str = "relevance",
-                     upcoming: bool = False, past_events: bool = False) -> dict:
+                     upcoming: bool = False, past_events: bool = False, if_none_match: str | None = None) -> dict:
+        """The search, answered from the result cache while no gemeente it reaches has changed.
+        "etag" in the answer: its cache key (None: not cacheable); with if_none_match equal to
+        it, {"not_modified": True, "etag": …} instead, without searching."""
+        self._loop = asyncio.get_running_loop()
         t0 = time.perf_counter()
         terms = tokenize(q)
         if circle and not near and not terms:
@@ -585,6 +695,24 @@ class Node:
             kind=kind, sort=sort, today=today, date_from=today if upcoming else None,
             past_events=past_events)
 
+        key = self._cache_key(base) if self.cfg.result_cache > 0 else None
+        if key is not None:
+            if if_none_match and if_none_match.strip('"W/ ') == key:
+                return {"not_modified": True, "etag": key}
+            hit = self._results.get(key)
+            if hit and time.monotonic() - hit[0] < self.RESULT_TTL:
+                self._results.move_to_end(key)
+                return {**hit[1], "took_ms": round((time.perf_counter() - t0) * 1000, 1), "cached": True}
+        out = await self._search(base, q, terms, sort, k, t0)
+        out["etag"] = None if out["partial"] else key
+        if key is not None and not out["partial"]:  # a partial answer is not kept: the missing one may be back
+            self._results[key] = (time.monotonic(), out)
+            self._results.move_to_end(key)
+            while len(self._results) > self.cfg.result_cache:
+                self._results.popitem(last=False)
+        return out
+
+    async def _search(self, base: InternalQuery, q: str, terms: list[str], sort: str, k: int, t0: float) -> dict:
         # one round: every gemeente expands and scores itself, every level scores again with the
         # statistics of its subtree, so here they are the whole tree's (see tree_search)
         res = await self.tree_search(base)
@@ -802,6 +930,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         node.registry.merge(g.peers, source=g.sender)
         return {"peers": node.registry.snapshot(to=g.sender or None)}
 
+    @app.post("/federation/changed")
+    async def changed(c: Changed):
+        """A gemeente below wrote to its index: what this node cached for it is out of date."""
+        node._loop = asyncio.get_running_loop()
+        node.changed_below(c.changes)
+        await node._parents_heard()  # and on up, before the gemeente's write returns
+        return {"ok": True}
+
     # -- the gemeente's place names (places.py): which articles of general websites count
     def leaf_only():
         if not node.is_leaf:
@@ -924,12 +1060,12 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.post("/documents/delete", dependencies=ADMIN)
     async def delete_many(body: DeleteIn):
         gemeente_only("delete documents")
-        return {"removed": sum(node.index.delete(i) for i in body.ids)}
+        return {"removed": await node.delete_docs(body.ids)}
 
     @app.delete("/documents/{doc_id}", dependencies=ADMIN)
     async def delete(doc_id: str):
         gemeente_only("delete documents")
-        return {"removed": {node.id: node.index.delete(doc_id)}}
+        return {"removed": await node.delete_everywhere(doc_id)}
 
     # -- the crawl list. A node manages and crawls only its own sites: there is no
     #    forwarding, so no node can start a crawl on another, and aggregators have none.
@@ -1036,6 +1172,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         sort: Literal["relevance", "newest", "soonest"] = "relevance",
         upcoming: bool = Query(False, description="events: only those that have not ended"),
         past_events: bool = Query(False, description="also return events that ended before today"),
+        request: Request = None, response: Response = None,
     ):
         try:
             b = BBox.parse(bbox) if bbox else None
@@ -1049,8 +1186,16 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             circle = (lat, lon, radius_km)
         if not q and not b and not circle and not kind:
             raise HTTPException(400, "give q, kind, bbox or lat/lon/radius_km")
-        return await node.search(q, b, circle, near_pt, half_life_km, k, timeout or cfg.timeout,
-                                 kind, sort, upcoming, past_events)
+        res = await node.search(q, b, circle, near_pt, half_life_km, k, timeout or cfg.timeout,
+                                kind, sort, upcoming, past_events,
+                                if_none_match=request.headers.get("if-none-match") if request else None)
+        # the ETag stands for the index versions of the gemeenten asked: the same until one changes
+        headers = {"ETag": f'"{res["etag"]}"', "Cache-Control": "no-cache"} if res.get("etag") else {}
+        if res.get("not_modified"):
+            return Response(status_code=304, headers=headers)
+        if response is not None:
+            response.headers.update(headers)
+        return res
 
     return app
 
