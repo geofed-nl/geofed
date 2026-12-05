@@ -398,8 +398,8 @@ def test_the_crawl_state_is_stored_in_sqlite_and_saved_incrementally(tmp_path):
 
     written = []
     real = state.store.write
-    state.store.write = lambda scope, pages, gone, feeds, sites: (written.append((set(pages), gone)),
-                                                                  real(scope, pages, gone, feeds, sites))
+    state.store.write = lambda scope, pages, gone, *rest: (written.append((set(pages), gone)),
+                                                           real(scope, pages, gone, *rest))
     state.save()
     assert written[-1] == (set(), set())                     # nothing changed: nothing written
     state.put_page("https://v.example/new", {"v": 7, "fetched": 2.0, "docs": ["dn"]})
@@ -416,4 +416,7 @@ def test_the_crawl_state_is_stored_in_sqlite_and_saved_incrementally(tmp_path):
     assert len(again.pages) == 100 and "https://v.example/5" not in again.pages
     assert again.pages["https://v.example/3"]["fetched"] == 3.0 and again.pages["https://v.example/4"]["docs"] == ["d4", "agenda"]
     assert again.feeds["https://v.example/feed"]["fetched"] == 9.0 and again.claimed("dn") and not again.claimed("d5")
+    again.robots["https://v.example"] = {"text": "User-agent: *\n", "fetched": 5.0, "etag": '"x"', "lm": None}
+    again.save()                                              # robots.txt is kept with the state too
+    assert CrawlState(tmp_path / "vught.state.sqlite").robots["https://v.example"]["etag"] == '"x"'
     assert CrawlState().save() is None                        # without a store: nothing to save

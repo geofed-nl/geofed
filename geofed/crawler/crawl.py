@@ -39,7 +39,7 @@ from .extract import Event, Page, extract, host_of, normalize_url
 from .feeds import parse_feed
 from .lookup import parse_sitemap
 from .geoparse import Gazetteer
-from .state import EXTRACTOR_VERSION, CrawlState
+from .state import EXTRACTOR_VERSION, HOUR, ROBOTS_TTL_H, CrawlState
 
 log = logging.getLogger("geofed.crawler")
 # pages where a website gives its own address
@@ -91,6 +91,7 @@ class CrawlStats:
     unchanged: int = 0          # fetched, but the content was the same
     not_due: int = 0            # known page, not revisited yet (revisit policy)
     sitemap_unchanged: int = 0  # known page, unchanged according to the website's sitemap: not asked
+    robots_cached: int = 0      # robots.txt from the crawl state (fresh, or answered 304)
     sitemap_urls: int = 0       # URLs taken from sitemaps
     removed: int = 0            # documents deleted: page gone, or no longer on the page
     feeds: int = 0
@@ -177,6 +178,25 @@ class Frontier:
         return sum(len(h) for h in self.urls.values())
 
 
+def _has_h2() -> bool:
+    try:
+        import h2  # noqa: F401  (httpx[http2])
+        return True
+    except ImportError:
+        return False
+
+
+def crawl_client(c: dict) -> httpx.AsyncClient:
+    """The crawler's HTTP client: HTTP/2 where the server offers it (crawl.http2, on by default;
+    requests to one host share a connection) and connections limited to what the workers use."""
+    n = max(1, int(c.get("concurrency", 4)))
+    return httpx.AsyncClient(
+        follow_redirects=True, timeout=c["timeout_s"], http2=bool(c.get("http2", True)) and _has_h2(),
+        limits=httpx.Limits(max_connections=4 * n, max_keepalive_connections=2 * n, keepalive_expiry=30),
+        headers={"User-Agent": c["user_agent"], "Accept": "text/html,application/xhtml+xml",
+                 "Accept-Language": "nl,en;q=0.5"})
+
+
 MAX_SITEMAP_FILES = 10  # sitemaps read per website (an index and its parts)
 
 
@@ -246,11 +266,7 @@ class Crawler:
         self.venues = venues or gazetteer  # checks event venues (place names, postcodes)
         # a postal address → (lat, lon) inside the region, or None (e.g. the node's Nominatim lookup)
         self.geocoder = geocoder
-        self.client = client or httpx.AsyncClient(
-            follow_redirects=True, timeout=self.c["timeout_s"],
-            headers={"User-Agent": self.c["user_agent"],
-                     "Accept": "text/html,application/xhtml+xml",
-                     "Accept-Language": "nl,en;q=0.5"})
+        self.client = client or crawl_client(self.c)
         self.ua = self.c["user_agent"]
         self.client.headers["User-Agent"] = self.ua  # also on a client handed in
         self.sites: dict[str, Site] = {}
@@ -319,31 +335,60 @@ class Crawler:
     # ---- politeness ---------------------------------------------------
     async def _robots(self, site: Site, url: str) -> bool:
         if site.robots is None:
-            rp = urllib.robotparser.RobotFileParser()
             scheme = url.split("://", 1)[0]
             netloc = url.split("://", 1)[1].split("/", 1)[0]
-            try:
-                r = await self.client.get(f"{scheme}://{netloc}/robots.txt")
-                if r.status_code in (401, 403):
-                    # the server refuses us outright (usually a firewall); treat as disallowed
-                    rp.disallow_all = True
-                    self.stats.refused += 1
-                    log.warning("%s refuses the crawler (HTTP %s on robots.txt)", netloc, r.status_code)
-                elif r.status_code >= 400:
-                    rp.allow_all = True
-                else:
-                    rp.parse(r.text.splitlines())
-            except httpx.HTTPError:
-                rp.allow_all = True
+            text, refused = await self._robots_txt(f"{scheme}://{netloc}")
+            rp = urllib.robotparser.RobotFileParser()
+            if refused:
+                # the server refuses us outright (usually a firewall); treat as disallowed
+                rp.disallow_all = True
+                self.stats.refused += 1
+                log.warning("%s refuses the crawler (HTTP %s on robots.txt)", netloc, refused)
+            elif text is None:
+                rp.allow_all = True  # none, or not reachable: everything may be fetched
+            else:
+                rp.parse(text.splitlines())
             site.robots = rp
-            text = r.text if rp.disallow_all is False and not rp.allow_all else ""
             cd = rp.crawl_delay(self.ua)
-            if cd is None and not rp.disallow_all and not rp.allow_all:
-                cd = _decimal_crawl_delay(r.text, self.ua)  # robotparser takes whole seconds only
+            if cd is None and text:
+                cd = _decimal_crawl_delay(text, self.ua)  # robotparser takes whole seconds only
             if cd:
                 site.delay = max(site.delay, float(cd))
-            site.sitemaps = re.findall(r"(?im)^\s*sitemap:\s*(\S+)", text) or [f"{scheme}://{netloc}/sitemap.xml"]
+            site.sitemaps = re.findall(r"(?im)^\s*sitemap:\s*(\S+)", text or "") or [f"{scheme}://{netloc}/sitemap.xml"]
         return site.robots.can_fetch(self.ua, url)
+
+    async def _robots_txt(self, origin: str) -> tuple[str | None, int | None]:
+        """A website's robots.txt: (its text, or None if it has none; the HTTP status if it
+        refuses us). Kept in the crawl state and used for ROBOTS_TTL_H hours without asking;
+        after that asked again with its validators, so an unchanged one answers 304. A refusal
+        or an unreachable server is not kept: the next crawl asks again."""
+        known = self.state.robots.get(origin)
+        now = time.time()
+        if known and now - known.get("fetched", 0) < ROBOTS_TTL_H * HOUR:
+            self.stats.robots_cached += 1
+            return known.get("text"), None
+        headers = {}
+        if known and known.get("etag"):
+            headers["If-None-Match"] = known["etag"]
+        if known and known.get("lm"):
+            headers["If-Modified-Since"] = known["lm"]
+        try:
+            r = await self.client.get(f"{origin}/robots.txt", headers=headers)
+        except httpx.HTTPError:
+            return None, None
+        if r.status_code == 304 and known:
+            known["fetched"] = now
+            self.stats.robots_cached += 1
+            return known.get("text"), None
+        if r.status_code in (401, 403):
+            self.state.robots.pop(origin, None)
+            return None, r.status_code
+        if r.status_code >= 500:
+            return (known or {}).get("text"), None  # a server error: what we had, if anything
+        text = r.text if r.status_code < 400 else None
+        self.state.robots[origin] = {"text": text, "fetched": now, "etag": r.headers.get("etag"),
+                                     "lm": r.headers.get("last-modified")}
+        return text, None
 
     async def _read_sitemaps(self, site: Site, sitemaps: list[str]) -> None:
         """A local website's sitemaps: its pages go into the frontier (also those no link

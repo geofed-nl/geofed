@@ -110,7 +110,8 @@ The method is recorded as a `geo:*` tag.
 - The crawl state is kept in SQLite, one row per page, and saved incrementally during a crawl: on a node per website in `crawl.sqlite` next to `sites.json`, on the command line in `<config>.state.sqlite`. States from before (in `sites.json`, or a `.state.json`) are taken over once.
 
 **Politeness:**
-- robots.txt is respected, including Crawl-delay.
+- robots.txt is respected, including Crawl-delay (also with a fraction, `Crawl-delay: 0.5`). It is kept with the crawl state and used for 24 hours, then asked again with its validators; a refusal (401/403) is not kept.
+- HTTP/2 where the server offers it, so requests to one host share a connection (`crawl.http2`, on by default).
 - One request at a time per host, with `per_host_delay_s` between requests.
 - `noindex` and `nofollow` are respected.
 - Size and page limits apply, and social media hosts are skipped.
