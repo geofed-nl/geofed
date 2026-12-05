@@ -163,6 +163,7 @@
   .srow.site .c-name .u a { color:var(--mute); font-size:12px } .srow.site .c-mute { color:var(--mute); font-size:12.5px }
   .srow.site .c-num { font-variant-numeric:tabular-nums } .srow.site .acts { margin:0; justify-content:flex-end }
   .srow.site .full { grid-column:1 / -1 } .srow.site .full.err { color:var(--bad); font-size:12.5px }
+  .srow.site .full.also { color:var(--mute); font-size:12.5px }
   .srow.site .full.same { color:#f2d48a; font-size:12.5px } .srow.site .full.same a { color:inherit; text-decoration:underline; cursor:pointer }
   .srow.site .sedit { max-width:920px; margin:8px 0 6px; display:grid; gap:10px }
   .sedit-grid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:14px }
@@ -1299,6 +1300,12 @@ function sameText(host, o) {
     : o.how === "redirected" ? `Zelfde website als ${other}, dat hierheen doorstuurt.`
     : `Zelfde website als ${other}.`;
 }
+// the other addresses of this website that are not in the list themselves (bezoekvught.nl → visitvught.nl)
+function alsoAt(s) {
+  const listed = new Set(lastSites.map(x => x.host));
+  const hosts = (s.redirected_from || []).filter(h => !listed.has(h));
+  return hosts.length ? `<div class="full also">Ook bereikbaar als ${hosts.map(esc).join(", ")}: ${hosts.length === 1 ? "stuurt" : "sturen"} hierheen door.</div>` : "";
+}
 function siteRow(s) {
   const place = sitePlace(s);
   const host = s.url.replace(/^https?:\/\//, "").replace(/\/$/, "");
@@ -1355,6 +1362,7 @@ function siteRow(s) {
     </div>`}
     ${s.error ? `<div class="full err">${esc(s.error)}</div>` : ""}
     ${(s.same_as || []).map(o => `<div class="full same">${sameText(host, o)}</div>`).join("")}
+    ${alsoAt(s)}
     ${form ? `<div class="full">${form}</div>` : ""}
   </div>`;
 }
