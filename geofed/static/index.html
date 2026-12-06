@@ -130,6 +130,7 @@
   .setup a { color:#ffe2a0; text-decoration:underline }
   .fed-state { margin:6px 0 } .fed-state b { color:var(--ink) }
   body:not(.locked) .visitor { display:none !important }
+  body.locked .setup, body.locked #nav-settings { display:none !important }  /* Instellingen: only for the operator */
   #voorstellen { display:grid; gap:8px; max-width:640px; margin:0 0 18px; padding:12px 14px; border:1px solid var(--line); border-radius:8px }
   #voorstellen h3 { font-size:15px; margin:0 } #voorstellen .row { display:flex; gap:6px } #voorstellen .row input { flex:1; min-width:0 }
   .hp { position:absolute; left:-9999px; width:1px; height:1px; opacity:0 }
@@ -318,7 +319,6 @@
 
     <section id="v-settings" class="sites" hidden>
       <h2 id="set-title">Instellingen</h2>
-      <p class="f lock-note">Alleen-lezen. <a href="#" data-login>Log in</a> als beheerder om iets te wijzigen.</p>
       <div id="rg">
         <h3>Gebied</h3>
         <div class="hint">De contour van deze node op de kaart. Een node met een eigen index neemt alleen documenten aan die erbinnen liggen; andere nodes krijgen de nieuwe contour via gossip. Documenten die al in de index staan blijven staan.</div>
@@ -695,7 +695,13 @@ function fromUrl() {
   if (location.pathname === "/contact" || p.get("view") === "contact") setView("contact");
   else if (p.get("view") === "sites") setView("sites");
   else if (p.get("view") === "status") setView("status");
-  else if (p.get("view") === "settings" && !phone.matches) setView("settings");  // no managing the node on a phone
+  else if (p.get("view") === "settings" && !phone.matches && !document.body.classList.contains("locked")) setView("settings");  // no managing the node on a phone
+  else if (p.get("view") === "settings" && !phone.matches) {  // only for the operator: log in first, then it opens
+    history.replaceState(null, "", "/"); setView("search");
+    login("Instellingen zijn alleen voor de beheerder van deze node.").then(ok => {
+      if (ok) { history.replaceState(null, "", "/?view=settings"); fromUrl(); }
+    });
+  }
   else { setView("search"); k = PAGE; if ($("q").value.trim() || type) search(null, true); }
 }
 document.querySelectorAll("#types a, .quick a").forEach(a => a.addEventListener("click", ev => {
@@ -2167,6 +2173,7 @@ $("nav-login").onclick = async ev => {
   ev.preventDefault();
   if (!admin.logged_in) return login();
   await realFetch("/admin/logout", { method: "POST" });
+  if (view === "settings") history.replaceState(null, "", "/");  // Instellingen is only for the operator
   await loadAdmin(); fromUrl();
 };
 document.addEventListener("click", ev => { if (ev.target.closest("[data-login]")) { ev.preventDefault(); login(); } });
