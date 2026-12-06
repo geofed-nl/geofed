@@ -542,28 +542,46 @@ def test_visitors_propose_websites_and_the_operator_decides(tmp_path, monkeypatc
             out["bad"] = [(await add({"url": u})).status_code for u in ("localhost", "http://10.0.0.1/", "geen adres")]
             await c.post("/regions/vught/sites", json={"url": "www.bieb.example", "crawl": False}, headers=op)
             out["listed"] = (await add({"url": "bieb.example"})).json()
+            bieb = next(x for x in node.sites.sites.values() if x["host"] == "bieb.example")
+            bieb.setdefault("redirected_from", []).append("debieb.example")       # an alias of an entry
+            out["alias"] = (await add({"url": "debieb.example"})).json()
             await c.post("/regions/vught/sites/suggestions/dismiss", json={"host": "nee.example"}, headers=op)
-            out["dismissed"] = (await add({"url": "nee.example"})).json()
+            out["dismissed"] = [(await add({"url": "nee.example", "note": "toch handig"})).json() for _ in range(2)]
+            weg = (await c.post("/regions/vught/sites", json={"url": "weg.example", "crawl": False}, headers=op)).json()
+            await c.delete(f"/regions/vught/sites/{weg['id']}", headers=op)       # removed: Uitgesloten
+            out["excluded"] = (await add({"url": "https://weg.example/", "note": "weer actief"})).json()
             out["more"] = [(await add({"url": f"site{i}.example"})).status_code for i in range(3)]
-            out["public"] = (await c.get("/regions/vught/sites")).json()["suggestions"]
-            out["operator"] = (await c.get("/regions/vught/sites", headers=op)).json()["suggestions"]
+            out["visitor_view"] = (await c.get("/regions/vught/sites")).json()
+            full = (await c.get("/regions/vught/sites", headers=op)).json()
+            out["operator"], out["dis"], out["ex"] = full["suggestions"], full["dismissed"], full["excluded"]
             await c.post("/regions/vught/sites", json={"url": "repaircafevught.nl", "crawl": False}, headers=op)
             out["after"] = [x["host"] for x in (await c.get("/regions/vught/sites", headers=op)).json()["suggestions"]]
         await node.http.aclose()
         return out
 
     out = asyncio.run(go())
-    assert out["first"] == {"status": "received", "host": "repaircafevught.nl"} and out["again"]["status"] == "received"
+    assert out["first"] == {"status": "received", "host": "repaircafevught.nl"} and out["again"]["status"] == "again"
     assert out["bot"]["status"] == "received" and out["bad"] == [400, 400, 400]
-    assert out["listed"]["status"] == "listed" and out["dismissed"]["status"] == "received"
+    assert out["listed"]["status"] == "listed"
+    assert out["alias"] == {"status": "listed", "host": "debieb.example", "name": "bieb.example"}
+    assert [r["status"] for r in out["dismissed"]] == ["known", "known"] and out["excluded"]["status"] == "known"
     assert out["more"] == [200, 200, 429]       # 3 an hour: repaircafe, site0, site1, then busy
     rc = next(x for x in out["operator"] if x["host"] == "repaircafevught.nl")
     assert out["operator"][0]["host"] == "repaircafevught.nl"   # proposed by visitors: first
     assert rc["visitor"]["times"] == 2 and rc["visitor"]["name"] == "Repair Café"
     assert rc["visitor"]["notes"] == ["elke eerste zaterdag in de bieb", "ook op de markt"]
-    pub = next(x for x in out["public"] if x["host"] == "repaircafevught.nl")
-    assert "notes" not in pub["visitor"]                          # notes only for the operator
+    # visitors see the crawl list only
+    vv = out["visitor_view"]
+    assert vv["suggestions"] == [] and vv["dismissed"] == [] and vv["excluded"] == [] and vv["sites"]
+    # turned down and removed websites stay where they are, and show that visitors want them
+    nee = next(x for x in out["dis"] if x["host"] == "nee.example")
+    assert nee["visitor"]["times"] == 2 and nee["visitor"]["notes"] == ["toch handig", "toch handig"]
+    weg = next(x for x in out["ex"] if x["host"] == "weg.example")
+    assert weg["visitor"]["times"] == 1 and weg["visitor"]["notes"] == ["weer actief"]
     hosts = {x["host"] for x in out["operator"]}
     assert not hosts & {"spam.example", "nee.example", "bieb.example", "site2.example"}
     assert "repaircafevught.nl" not in out["after"]               # added: no longer a suggestion
     assert not asked                                               # nothing fetched on a visitor's word
+    again = SiteManager(node, node.cfg.sites_file)                 # the counts survive a restart
+    assert next(x for x in again.excluded if x["host"] == "weg.example")["visitor"]["times"] == 1
+    assert again.suggestions["nee.example"]["visitor"]["times"] == 2 and "nee.example" in again.dismissed

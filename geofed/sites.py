@@ -739,26 +739,25 @@ class SiteManager:
         finally:
             await client.aclose()
 
-    def _suggestion(self, host: str, e: dict, operator: bool = False) -> dict:
+    def _suggestion(self, host: str, e: dict) -> dict:
         names = [self.sites[i].get("name") or self.sites[i]["host"] for i in e.get("from", []) if i in self.sites]
         out = {"host": host, "url": e.get("url") or f"https://{host}", "links": e.get("n", 0), "from": names}
-        v = e.get("visitor")
-        if v:  # proposed by visitors: how often, the name they gave; their notes only for the operator
-            out["visitor"] = {"times": v.get("times", 1), "at": v.get("at"), "name": v.get("name", ""),
-                              **({"notes": v.get("notes", [])} if operator else {})}
+        if e.get("visitor"):  # proposed by visitors: how often, the name they gave, their notes
+            out["visitor"] = e["visitor"]
         return out
 
-    def suggestion_list(self, operator: bool = False) -> list[dict]:
+    def suggestion_list(self) -> list[dict]:
         """Every suggestion (the page shows them in pages, so its count is the real one); the
         ones visitors proposed first."""
-        out = [self._suggestion(h, e, operator) for h, e in self.suggestions.items() if not self._known_host(h)]
+        out = [self._suggestion(h, e) for h, e in self.suggestions.items() if not self._known_host(h)]
         return sorted(out, key=lambda x: (-("visitor" in x), -len(x["from"]), -x["links"], x["host"]))
 
     def propose(self, body: ProposalIn) -> dict:
         """A visitor proposes a website: it joins the suggestions, marked as proposed, for the
         operator to add or turn down. Nothing is fetched on a visitor's word. "status":
-        "received", or "listed" when it is in the crawl list already. A website that was
-        removed or turned down gets the same thanks, and stays as it is."""
+        "listed": in the crawl list already (also as an alias of an entry); "again": proposed
+        before, counted once more; "known": turned down (Genegeerd) or removed (Uitgesloten)
+        before, it stays there but the proposal counts; "received": a new proposal."""
         self._crawl_node_only()
         raw = body.url.strip()
         url = normalize_url(raw if "://" in raw else "https://" + raw)
@@ -772,29 +771,42 @@ class SiteManager:
         listed = next((x for x in self.sites.values()
                        if x["host"] == host or host in x.get("redirected_from", []) or host in x.get("aliases", [])), None)
         if listed:
+            listed = self.alias_of(listed) or listed  # an alias entry: the website it stands for
             return {"status": "listed", "host": host, "name": listed.get("name") or listed["host"]}
-        if host in self.dismissed or any(e["host"] == host for e in self.excluded):
-            return {"status": "received", "host": host}
+        removed = next((x for x in self.excluded if x["host"] == host), None)
+        if removed is not None or host in self.dismissed:
+            # the operator decided before: it stays where it is, but they see that visitors want it
+            target = removed if removed is not None else self.suggestions.setdefault(
+                host, {"url": url, "n": 0, "from": [], "at": time.time(), "probed": time.time()})
+            self._count(target, body)
+            return {"status": "known", "host": host}
         e = self.suggestions.get(host)
-        if not (e and e.get("visitor")):  # a new proposal: within the limits
-            now = time.time()
-            self._proposed = [t for t in getattr(self, "_proposed", []) if now - t < 3600]
-            waiting = sum(1 for h, x in self.suggestions.items() if x.get("visitor") and not self._known_host(h))
-            if len(self._proposed) >= PROPOSALS_PER_HOUR or waiting >= PROPOSALS_WAITING:
-                raise Busy()
-            self._proposed.append(now)
+        if e and e.get("visitor"):
+            self._count(e, body)
+            return {"status": "again", "host": host}
+        # a new proposal: within the limits
+        now = time.time()
+        self._proposed = [t for t in getattr(self, "_proposed", []) if now - t < 3600]
+        waiting = sum(1 for h, x in self.suggestions.items() if x.get("visitor") and not self._known_host(h))
+        if len(self._proposed) >= PROPOSALS_PER_HOUR or waiting >= PROPOSALS_WAITING:
+            raise Busy()
+        self._proposed.append(now)
         if e is None:
             # never asked by the server: the address is only shown to the operator
             e = self.suggestions[host] = {"url": url, "n": 0, "from": [], "at": time.time(), "probed": time.time()}
+        self._count(e, body)
+        return {"status": "received", "host": host}
+
+    def _count(self, e: dict, body: ProposalIn) -> None:
+        """One more visitor wants this website: how often, the name they gave, their notes."""
         v = e.setdefault("visitor", {"times": 0, "notes": []})
-        v["times"] += 1
+        v["times"] = v.get("times", 0) + 1
         v["at"] = time.time()
         if body.name.strip() and not v.get("name"):
             v["name"] = body.name.strip()
         if body.note.strip():
             v["notes"] = (v.get("notes", []) + [body.note.strip()])[-PROPOSAL_NOTES:]
         self._save()
-        return {"status": "received", "host": host}
 
     def dismissed_list(self) -> list[dict]:
         """The suggestions the operator turned down, so they can be put back."""
