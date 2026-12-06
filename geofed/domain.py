@@ -46,11 +46,14 @@ class Domain:
 
     def name_ok(self, host: str, node_id: str) -> bool:
         """Is this the right kind of name for this node: the domain itself (the root),
-        or a name under it whose first label is the node's id?"""
-        host = (host or "").lower()
-        if host == self.base:
+        or a name under it whose first label is the node's id? Without a domain any name is."""
+        base = self.base
+        if base is None:
             return True
-        return host.endswith("." + self.base) and host.split(".", 1)[0] == node_id
+        host = (host or "").lower()
+        if host == base:
+            return True
+        return host.endswith("." + base) and host.split(".", 1)[0] == node_id
 
     def child_url(self, child_id: str) -> str:
         """Where a child lives: one label below this node's own name."""
