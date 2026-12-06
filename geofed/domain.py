@@ -21,6 +21,7 @@ from the child list, as before.
 """
 from __future__ import annotations
 
+from typing import Any
 from urllib.parse import urlsplit
 
 
@@ -88,7 +89,7 @@ class Domain:
                 or host == parent                              # its parent
                 or (host.split(".", 1)[1] if "." in host else "") == parent)  # a sibling
 
-    def accepts(self, entry: dict) -> bool:
+    def accepts(self, entry: dict[str, Any]) -> bool:
         """Gossip about a node is believed only if its address fits the domain."""
         if not self.enabled:
             return True
