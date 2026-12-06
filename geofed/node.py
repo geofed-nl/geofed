@@ -135,7 +135,8 @@ class Changed(BaseModel):
 # ---------------------------------------------------------------- config
 GZIP_MIN = 1000  # bytes; smaller answers are sent as they are
 STATIC = Path(__file__).parent / "static"
-ASSETS = {"app.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8"}
+ASSETS = {"app.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
+          "theme.js": "text/javascript; charset=utf-8"}
 
 
 def version_of(body: bytes) -> str:
