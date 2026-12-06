@@ -1,42 +1,79 @@
-const COLORS = ["#5fd3a6", "#f2b25c", "#7aa7ff", "#e57ab4", "#c3e66d", "#ff8a65"];
+// light, dark or the system's (theme.js); a stand-in that keeps the page working if it did not load
+const theme = window.geofedTheme ?? { choice: () => "system", isDark: () => true, set() {}, onChange() {} };
+// Each region gets one of six colours, in the order the page meets them. The page uses them as CSS
+// variables (--c0 to --c5 in app.css, so they follow the theme); the map, which cannot read those,
+// gets the same colours from PALETTE.
+const PALETTE = { dark: ["#5fd3a6", "#f2b25c", "#7aa7ff", "#e57ab4", "#c3e66d", "#ff8a65"],
+                  light: ["#11815b", "#b86e00", "#3566d1", "#bd3d86", "#5a8712", "#cf4f28"] };
 const colorOf = {}; let ci = 0;
-const color = id => colorOf[id] ??= COLORS[ci++ % COLORS.length];
+const colorIndex = id => colorOf[id] ??= ci++ % PALETTE.dark.length;
+const color = id => `var(--c${colorIndex(id)})`;
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
 const errText = r => typeof r?.detail === "string" ? r.detail
   : Array.isArray(r?.detail) ? r.detail.map(d => `${d.loc?.at(-1)}: ${d.msg}`).join("; ") : "verzoek mislukt";
 
 // ---------------------------------------------------------------- map
-// Basemap: OpenFreeMap (free vector tiles from OpenStreetMap data, no API key). Other styles:
-// liberty, bright, positron, fiord. Search still works if MapLibre can't load (offline, blocked CDN).
-const MAP_STYLE = "https://tiles.openfreemap.org/styles/dark";
+// Basemap: OpenFreeMap (free vector tiles from OpenStreetMap data, no API key): dark, or positron
+// in the light theme. Other styles: liberty, bright, fiord. Search still works if MapLibre can't load
+// (offline, blocked CDN).
+const mapStyle = () => `https://tiles.openfreemap.org/styles/${theme.isDark() ? "dark" : "positron"}`;
+// the colours of what geofed draws on the map, per theme (the page's --bg and --accent)
+const mapColors = () => theme.isDark() ? { bg: "#0f1418", accent: "#5fd3a6" } : { bg: "#ffffff", accent: "#11815b" };
+function mapPaint(m) {
+  const pal = ["at", ["get", "ci"], ["literal", PALETTE[theme.isDark() ? "dark" : "light"]]], { bg, accent } = mapColors();
+  const set = (layer, prop, v) => { if (m.getLayer(layer)) m.setPaintProperty(layer, prop, v); };
+  set("region-fill", "fill-color", pal); set("region-line", "line-color", pal); set("region-line-down", "line-color", pal);
+  set("hit-circle", "circle-color", pal); set("hit-circle", "circle-stroke-color", bg);
+  set("edit-fill", "fill-color", accent); set("edit-line", "line-color", accent);
+  set("edit-mid", "circle-color", bg); set("edit-mid", "circle-stroke-color", accent);
+  set("edit-vert", "circle-color", accent); set("edit-vert", "circle-stroke-color", bg);
+  set("g-fill", "fill-color", accent); set("g-line", "line-color", accent);
+}
+// Dutch place names where OpenStreetMap has them, otherwise the local name
+const dutchNames = layers => layers.map(l => l.type === "symbol" && l.layout?.["text-field"]
+  ? { ...l, layout: { ...l.layout, "text-field": ["coalesce", ["get", "name:nl"], ["get", "name"]] } } : l);
+// Another theme: the other basemap, with geofed's own sources and layers (and their data) carried
+// over. They are taken from the last style that had finished loading, so switching again while the
+// new basemap still loads (clicking through the themes) keeps them too.
+const OWN_SOURCES = new Set(["regions", "hits", "edit-shape", "edit-verts", "edit-mids", "area"]);
+const ownStyle = new WeakMap();
+function restyle(m) {
+  if (!m) return;
+  const st = m.getStyle();  // tiles may still be loading: what counts is that geofed's layers are in it
+  if (st?.layers?.some(l => OWN_SOURCES.has(l.source)))
+    ownStyle.set(m, { sources: Object.fromEntries(Object.entries(st.sources).filter(([k]) => OWN_SOURCES.has(k))),
+                      layers: st.layers.filter(l => OWN_SOURCES.has(l.source)) });
+  const own = ownStyle.get(m);
+  m.once("style.load", () => mapPaint(m));
+  m.setStyle(mapStyle(), { diff: false, transformStyle: (_, next) => own
+    ? { ...next, sources: { ...next.sources, ...own.sources }, layers: [...dutchNames(next.layers), ...own.layers] }
+    : next });
+}
 const HAS_MAP = !!window.maplibregl;
 const empty = () => ({ type: "FeatureCollection", features: [] });
 let map = null, mapReady = Promise.resolve();
 let view = "search";
 if (HAS_MAP) {
-  map = new maplibregl.Map({ container: "map", style: MAP_STYLE, center: [10, 30], zoom: 0.4, attributionControl: { compact: true } });
+  map = new maplibregl.Map({ container: "map", style: mapStyle(), center: [10, 30], zoom: 0.4, attributionControl: { compact: true } });
   map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
   // The OpenFreeMap style references a few icons its sprite lacks; fill them with a blank image to silence warnings.
   map.on("styleimagemissing", e => map.addImage(e.id, { width: 1, height: 1, data: new Uint8Array(4) }));
   mapReady = new Promise(resolve => map.on("load", () => {
     // the map card is small: start with the attribution collapsed to its (i) button
     document.querySelector(".maplibregl-ctrl-attrib")?.classList.remove("maplibregl-compact-show");
-    // Dutch place names where OpenStreetMap has them, otherwise the local name
-    for (const l of map.getStyle().layers)
-      if (l.type === "symbol" && l.layout?.["text-field"])
-        map.setLayoutProperty(l.id, "text-field", ["coalesce", ["get", "name:nl"], ["get", "name"]]);
+    for (const l of dutchNames(map.getStyle().layers))
+      if (l.type === "symbol" && l.layout?.["text-field"]) map.setLayoutProperty(l.id, "text-field", l.layout["text-field"]);
     map.addSource("regions", { type: "geojson", data: empty() });
     map.addSource("hits", { type: "geojson", data: empty() });
     map.addLayer({ id: "region-fill", type: "fill", source: "regions",
-      paint: { "fill-color": ["get", "color"], "fill-opacity": ["case", ["get", "alive"], 0.07, 0.02] } });
+      paint: { "fill-opacity": ["case", ["get", "alive"], 0.07, 0.02] } });
     map.addLayer({ id: "region-line", type: "line", source: "regions", filter: ["get", "alive"],
-      paint: { "line-color": ["get", "color"], "line-width": ["case", ["get", "self"], 2.6, 1.2] } });
+      paint: { "line-width": ["case", ["get", "self"], 2.6, 1.2] } });
     map.addLayer({ id: "region-line-down", type: "line", source: "regions", filter: ["!", ["get", "alive"]],
-      paint: { "line-color": ["get", "color"], "line-width": 1.2, "line-dasharray": [3, 3] } });
+      paint: { "line-width": 1.2, "line-dasharray": [3, 3] } });
     map.addLayer({ id: "hit-circle", type: "circle", source: "hits",
-      paint: { "circle-radius": 6, "circle-color": ["get", "color"], "circle-opacity": 0.85,
-               "circle-stroke-color": "#0f1418", "circle-stroke-width": 1.5 } });
+      paint: { "circle-radius": 6, "circle-opacity": 0.85, "circle-stroke-width": 1.5 } });
 
     // Region tooltip on hover. Regions nest (e.g. vught inside noord-brabant), so list every region under the cursor.
     const tip = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 12 });
@@ -46,7 +83,7 @@ if (HAS_MAP) {
       const seen = new Set(), lines = [];
       for (const f of e.features) {
         const p = f.properties; if (seen.has(p.id)) continue; seen.add(p.id);
-        lines.push(`<span class="dot" style="background:${p.color}"></span>${esc(regionName(peers[p.id]))} — ${p.alive ? "online" : "OFFLINE"} · ${p.doc_count} documenten${isCrawlNode(p.id) ? "" : " in " + leavesUnder(p.id).length + " nodes"}`);
+        lines.push(`<span class="dot" style="background:var(--c${p.ci})"></span>${esc(regionName(peers[p.id]))} — ${p.alive ? "online" : "OFFLINE"} · ${p.doc_count} documenten${isCrawlNode(p.id) ? "" : " in " + leavesUnder(p.id).length + " nodes"}`);
       }
       tip.setLngLat(e.lngLat).setHTML(lines.join("<br>")).addTo(map);
     });
@@ -63,12 +100,11 @@ if (HAS_MAP) {
     map.on("mouseleave", "hit-circle", () => map.getCanvas().style.cursor = "");
     // region editor (Instellingen): the outline being edited, its corners and the midpoints between them
     for (const s of ["edit-shape", "edit-verts", "edit-mids"]) map.addSource(s, { type: "geojson", data: empty() });
-    map.addLayer({ id: "edit-fill", type: "fill", source: "edit-shape", paint: { "fill-color": "#5fd3a6", "fill-opacity": 0.12 } });
-    map.addLayer({ id: "edit-line", type: "line", source: "edit-shape", paint: { "line-color": "#5fd3a6", "line-width": 2 } });
-    map.addLayer({ id: "edit-mid", type: "circle", source: "edit-mids",
-      paint: { "circle-radius": 3.5, "circle-color": "#0f1418", "circle-stroke-color": "#5fd3a6", "circle-stroke-width": 1.5 } });
-    map.addLayer({ id: "edit-vert", type: "circle", source: "edit-verts",
-      paint: { "circle-radius": 6, "circle-color": "#5fd3a6", "circle-stroke-color": "#0f1418", "circle-stroke-width": 1.5 } });
+    map.addLayer({ id: "edit-fill", type: "fill", source: "edit-shape", paint: { "fill-opacity": 0.12 } });
+    map.addLayer({ id: "edit-line", type: "line", source: "edit-shape", paint: { "line-width": 2 } });
+    map.addLayer({ id: "edit-mid", type: "circle", source: "edit-mids", paint: { "circle-radius": 3.5, "circle-stroke-width": 1.5 } });
+    map.addLayer({ id: "edit-vert", type: "circle", source: "edit-verts", paint: { "circle-radius": 6, "circle-stroke-width": 1.5 } });
+    mapPaint(map);  // the colours, in the current theme
     // Grabbing a corner: decided before MapLibre sees the press (capture phase), so the map's own
     // drag-to-pan never starts; panning elsewhere on the map keeps working.
     const grab = ev => {
@@ -120,7 +156,7 @@ if (HAS_MAP) {
     resolve();
   }));
 } else {
-  $("map").innerHTML = '<p style="padding:20px;color:#8a9aa3">Kaart niet beschikbaar — zoeken werkt nog wel.</p>';
+  $("map").innerHTML = '<p style="padding:20px;color:var(--mute)">Kaart niet beschikbaar — zoeken werkt nog wel.</p>';
 }
 let popup = null;
 function showPopup(lngLat, html) {
@@ -312,7 +348,7 @@ async function loadPeers() {
       if (p.id === r.self && !nodeReady) continue;  // not set up: its "region" is the whole world
       for (const f of featuresOf(p.region))
         features.push({ type: "Feature", geometry: f.geometry,
-          properties: { id: p.id, alive: p.alive, doc_count: p.doc_count, color: color(p.id), self: p.id === r.self } });
+          properties: { id: p.id, alive: p.alive, doc_count: p.doc_count, ci: colorIndex(p.id), self: p.id === r.self } });
     }
     if (peers[r.self]) showSelf(peers[r.self]);
     fillRegionSelect(r.self);
@@ -494,7 +530,7 @@ async function search(ev, frame = !!ev) {
     if (!h.location) return;
     const lngLat = [h.location.lon, h.location.lat];
     hitFeatures.push({ type: "Feature", geometry: { type: "Point", coordinates: lngLat },
-      properties: { idx: i, title: h.title, url: h.url || "", owner: h.owner, color: color(h.owner) } });
+      properties: { idx: i, title: h.title, url: h.url || "", owner: h.owner, ci: colorIndex(h.owner) } });
     const btn = list.querySelector(`button[data-i="${i}"]`);
     if (btn) btn.onclick = () => {
       map.flyTo({ center: lngLat, zoom: Math.max(map.getZoom(), 12) });
@@ -634,20 +670,20 @@ function pickLocation(current, label) {
   $("lm-addr").value = ""; $("lm-addr-res").innerHTML = "";
   $("lm-out").textContent = lmChoice ? coords(lmChoice) : "nog niets";
   dlg.showModal();
-  if (!HAS_MAP) { $("lm-map").innerHTML = '<p style="padding:20px;color:#8a9aa3">Kaart niet beschikbaar.</p>'; }
+  if (!HAS_MAP) { $("lm-map").innerHTML = '<p style="padding:20px;color:var(--mute)">Kaart niet beschikbaar.</p>'; }
   else {
     if (!lmMap) {
-      lmMap = new maplibregl.Map({ container: "lm-map", style: MAP_STYLE, center: [5.3, 51.65], zoom: 11, attributionControl: { compact: true } });
+      lmMap = new maplibregl.Map({ container: "lm-map", style: mapStyle(), center: [5.3, 51.65], zoom: 11, attributionControl: { compact: true } });
       lmMap.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
       lmMap.dragRotate.disable(); lmMap.touchZoomRotate.disableRotation();
       lmMap.on("styleimagemissing", e => lmMap.addImage(e.id, { width: 1, height: 1, data: new Uint8Array(4) }));
       lmMap.on("load", () => {
-        for (const l of lmMap.getStyle().layers)
-          if (l.type === "symbol" && l.layout?.["text-field"])
-            lmMap.setLayoutProperty(l.id, "text-field", ["coalesce", ["get", "name:nl"], ["get", "name"]]);
+        for (const l of dutchNames(lmMap.getStyle().layers))
+          if (l.type === "symbol" && l.layout?.["text-field"]) lmMap.setLayoutProperty(l.id, "text-field", l.layout["text-field"]);
         lmMap.addSource("area", { type: "geojson", data: empty() });
-        lmMap.addLayer({ id: "g-fill", type: "fill", source: "area", paint: { "fill-color": "#5fd3a6", "fill-opacity": 0.06 } });
-        lmMap.addLayer({ id: "g-line", type: "line", source: "area", paint: { "line-color": "#5fd3a6", "line-width": 2 } });
+        lmMap.addLayer({ id: "g-fill", type: "fill", source: "area", paint: { "fill-opacity": 0.06 } });
+        lmMap.addLayer({ id: "g-line", type: "line", source: "area", paint: { "line-width": 2 } });
+        mapPaint(lmMap);
         lmShowArea();
       });
       lmMap.on("click", e => lmSet({ lat: +e.lngLat.lat.toFixed(6), lon: +e.lngLat.wrap().lng.toFixed(6) }));
@@ -669,7 +705,7 @@ async function lmSet(loc, check = true) {
   lmChoice = loc;
   if (!lmMap) {  // no map: an address found by search still works
   } else if (!lmMarker) {
-    lmMarker = new maplibregl.Marker({ color: "#5fd3a6", draggable: true }).setLngLat([loc.lon, loc.lat]).addTo(lmMap);
+    lmMarker = new maplibregl.Marker({ color: mapColors().accent, draggable: true }).setLngLat([loc.lon, loc.lat]).addTo(lmMap);
     lmMarker.on("dragend", () => { const p = lmMarker.getLngLat().wrap(); lmSet({ lat: +p.lat.toFixed(6), lon: +p.lng.toFixed(6) }); });
   } else lmMarker.setLngLat([loc.lon, loc.lat]);
   $("lm-ok").disabled = true;
@@ -1700,6 +1736,25 @@ window.fetch = async (url, opts = {}) => {
   }
   return res;
 };
+
+// ---------------------------------------------------------------- theme switch: system → light → dark
+const THEME_NEXT = { system: "light", light: "dark", dark: "system" };
+const THEME_NAME = { system: "systeem", light: "licht", dark: "donker" };
+const svg = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const THEME_ICON = {
+  system: svg('<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/>'),
+  light: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
+  dark: svg('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>'),
+};
+function themeButton() {
+  const t = theme.choice(), b = $("theme");
+  b.innerHTML = THEME_ICON[t];
+  b.title = `Thema: ${THEME_NAME[t]} (klik voor ${THEME_NAME[THEME_NEXT[t]]})`;
+  b.setAttribute("aria-label", b.title);
+}
+$("theme").addEventListener("click", () => theme.set(THEME_NEXT[theme.choice()]));
+theme.onChange(() => { themeButton(); restyle(map); restyle(lmMap); });
+themeButton();
 
 loadPeers();
 // an aggregator's map shows the regions below it live (online, documents); a crawl node shows

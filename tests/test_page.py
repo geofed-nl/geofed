@@ -14,8 +14,8 @@ def test_the_page_asks_for_its_assets_by_content_hash() -> None:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as c:
             r = await c.get("/")
             assert r.status_code == 200 and r.headers["cache-control"] == "no-cache"
-            found = dict(re.findall(r'"/static/(app\.(?:css|js))\?v=([0-9a-f]{12})"', r.text))
-            assert set(found) == {"app.css", "app.js"}
+            found = dict(re.findall(r'"/static/((?:app|theme)\.(?:css|js))\?v=([0-9a-f]{12})"', r.text))
+            assert set(found) == {"app.css", "app.js", "theme.js"}
             assert "<style>" not in r.text and "<script>" not in r.text  # nothing left inline
             assert (await c.get("/contact")).text == r.text
 
