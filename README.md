@@ -36,6 +36,7 @@ Search is organised like the country itself. **Crawl nodes** each hold the index
 pip install -r requirements.txt
 python scripts/demo.py --keep --data ./data   # Nederland :8001, Noord-Brabant :8002, 's-Hertogenbosch :8003, Vught :8004
 pytest -q tests
+pip install "pyright[nodejs]==1.1.414" && pyright   # strict type check, as in CI (pyrightconfig.json)
 ```
 
 Open any node in the browser: each shows its own region next to the logo and searches its own part of the tree.
