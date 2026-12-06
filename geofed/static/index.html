@@ -13,194 +13,194 @@
 <header class="top">
   <div class="brand"><a class="logo" id="logo" href="/">geo<span>fed</span></a><a class="here" id="here" href="/" hidden></a></div>
   <form id="f" role="search">
-    <input type="search" id="q" placeholder="{{top.zoeken}}" autocomplete="off" aria-label="{{top.zoeken}}" autofocus>
-    <button title="{{top.zoeken}}" aria-label="{{top.zoeken}}"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
+    <input type="search" id="q" placeholder="{{top.search}}" autocomplete="off" aria-label="{{top.search}}" autofocus>
+    <button title="{{top.search}}" aria-label="{{top.search}}"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
   </form>
-  <div class="tagline" id="tagline">{{top.gefedereerd_zoeken_over_regio}}</div>
+  <div class="tagline" id="tagline">{{top.tagline}}</div>
   <div class="quick">{{top.quick}}</div>
-  <nav class="nav"><a href="/" id="nav-search" class="on">{{top.home}}</a><a href="/?view=status" id="nav-status" hidden>{{top.status}}</a><a href="/?view=sites" id="nav-sites">{{top.index}}</a><a href="/?view=settings" id="nav-settings">{{top.instellingen}}</a><a href="/contact" id="nav-contact">{{top.contact}}</a><a href="#" id="nav-login" hidden>{{top.inloggen}}</a><button type="button" id="theme"></button>{{languages}}</nav>
+  <nav class="nav"><a href="/" id="nav-search" class="on">{{nav.home}}</a><a href="/?view=status" id="nav-status" hidden>{{nav.status}}</a><a href="/?view=sites" id="nav-sites">{{nav.index}}</a><a href="/?view=settings" id="nav-settings">{{nav.settings}}</a><a href="/contact" id="nav-contact">{{nav.contact}}</a><a href="#" id="nav-login" hidden>{{nav.login}}</a><button type="button" id="theme"></button>{{languages}}</nav>
 </header>
 <p class="setup" id="setup" hidden>{{setup.text}}</p>
 
 <main>
   <div>
     <section id="v-search">
-      <nav class="types" id="types"><a data-type="">{{search.alles}}</a><a data-type="news">{{search.nieuws}}</a><a data-type="event">{{search.evenementen}}</a></nav>
+      <nav class="types" id="types"><a data-type="">{{search.type.all}}</a><a data-type="news">{{search.type.news}}</a><a data-type="event">{{search.type.event}}</a></nav>
       <div class="meta" id="meta"></div>
       <div id="hits"></div>
-      <button class="more" id="more" hidden>{{search.meer_resultaten}}</button>
+      <button class="more" id="more" hidden>{{search.more}}</button>
     </section>
 
     <section id="v-status" class="sites" hidden>
-      <h2 id="st-title">{{status.status}}</h2>
-      <p class="lead">{{status.alle_regio_s_onder}}</p>
+      <h2 id="st-title">{{status.title}}</h2>
+      <p class="lead">{{status.lead}}</p>
       <div class="st-sum" id="st-sum"></div>
       <div id="st-tree"></div>
       <div id="st-missed" class="admin" hidden>
-        <h3>{{status.gemist}}</h3>
-        <div class="hint">{{status.missed_hint}}</div>
+        <h3>{{status.missed.title}}</h3>
+        <div class="hint">{{status.missed.hint}}</div>
         <div id="st-missed-list"></div>
       </div>
       <div id="st-req" hidden>
-        <h3>{{status.aanmeldingen}}</h3>
-        <div class="hint">{{status.requests_hint}}</div>
+        <h3>{{status.requests.title}}</h3>
+        <div class="hint">{{status.requests.hint}}</div>
         <div id="st-req-list"></div>
       </div>
       <form id="c-form" class="admin">
-        <h3 id="c-title">{{status.regio_toevoegen}}</h3>
-        <div class="hint">{{status.een_node_met_een}}</div>
+        <h3 id="c-title">{{status.child.title}}</h3>
+        <div class="hint">{{status.child.hint}}</div>
         <div class="row">
-          <input type="text" id="c-id" placeholder="{{status.id_bijv_tilburg}}" autocomplete="off" required>
-          <input type="text" id="c-name" placeholder="{{status.naam_bijv_gemeente_tilburg}}" autocomplete="off">
+          <input type="text" id="c-id" placeholder="{{status.child.id.placeholder}}" autocomplete="off" required>
+          <input type="text" id="c-name" placeholder="{{status.child.name.placeholder}}" autocomplete="off">
         </div>
-        <input type="text" id="c-url" placeholder="{{status.adres_van_de_node}}" autocomplete="off">
+        <input type="text" id="c-url" placeholder="{{status.child.url.placeholder}}" autocomplete="off">
         <div class="hint" id="c-derived" hidden></div>
-        <div class="row" style="flex:none"><button class="btn" id="c-save">{{status.toevoegen}}</button>
-          <button type="button" class="sec" id="c-cancel" hidden>{{status.annuleren}}</button></div>
+        <div class="row" style="flex:none"><button class="btn" id="c-save">{{status.child.add}}</button>
+          <button type="button" class="sec" id="c-cancel" hidden>{{status.child.cancel}}</button></div>
       </form>
       <div class="meta" id="c-msg" style="margin-top:12px"></div>
     </section>
 
     <section id="v-contact" class="sites" hidden>
-      <h2 id="ct-title">{{contact.contact}}</h2>
-      <p class="lead">{{contact.deze_node_van_geofed}}</p>
+      <h2 id="ct-title">{{contact.title}}</h2>
+      <p class="lead">{{contact.lead}}</p>
       <dl class="ct" id="ct-who"></dl>
       <div id="ct-crawler"></div>
-      <div id="ct-log"><h3>{{contact.zoekopdrachten}}</h3>
-        <p>{{contact.zoekopdrachten_die_niets_of}}</p></div>
+      <div id="ct-log"><h3>{{contact.log.title}}</h3>
+        <p>{{contact.log.text}}</p></div>
     </section>
 
     <section id="v-settings" class="sites" hidden>
-      <h2 id="set-title">{{settings.instellingen}}</h2>
+      <h2 id="set-title">{{settings.title}}</h2>
       <div id="rg">
-        <h3>{{settings.gebied}}</h3>
-        <div class="hint">{{settings.de_contour_van_deze}}</div>
+        <h3>{{settings.region.title}}</h3>
+        <div class="hint">{{settings.region.hint}}</div>
         <div class="f" id="rg-info"></div>
         <div class="acts admin" id="rg-acts">
-          <button type="button" class="sec" id="rg-edit">{{settings.contour_bewerken_op_de}}</button>
-          <button type="button" class="sec" id="rg-upload">{{settings.geojson_uploaden}}</button>
-          <button type="button" class="sec danger" id="rg-reset" hidden>{{settings.oorspronkelijk_gebied_herstellen}}</button>
+          <button type="button" class="sec" id="rg-edit">{{settings.region.edit}}</button>
+          <button type="button" class="sec" id="rg-upload">{{settings.region.upload}}</button>
+          <button type="button" class="sec danger" id="rg-reset" hidden>{{settings.region.reset}}</button>
           <input type="file" id="rg-file" accept=".geojson,.json,application/geo+json,application/json" hidden>
         </div>
         <div id="rg-choose" hidden>
           <div class="hint" id="rg-choose-why"></div>
-          <div class="addr"><select id="rg-feature"></select><button type="button" class="btn" id="rg-use">{{settings.dit_gebied_gebruiken}}</button>
-            <button type="button" class="sec" id="rg-choose-cancel">{{settings.annuleren}}</button></div>
+          <div class="addr"><select id="rg-feature"></select><button type="button" class="btn" id="rg-use">{{settings.region.use}}</button>
+            <button type="button" class="sec" id="rg-choose-cancel">{{settings.cancel}}</button></div>
         </div>
         <div id="rg-editing" hidden>
-          <div class="hint">{{settings.editing_hint}}</div>
-          <div class="acts"><button type="button" class="btn" id="rg-save">{{settings.contour_opslaan}}</button>
-            <button type="button" class="sec" id="rg-cancel">{{settings.annuleren}}</button></div>
+          <div class="hint">{{settings.region.editing_hint}}</div>
+          <div class="acts"><button type="button" class="btn" id="rg-save">{{settings.region.save}}</button>
+            <button type="button" class="sec" id="rg-cancel">{{settings.cancel}}</button></div>
         </div>
         <div class="meta" id="rg-msg"></div>
       </div>
       <form id="set-form">
-        <h3>{{settings.naam}}</h3>
-        <input type="text" id="set-nodename" placeholder="{{settings.naam_van_de_node}}" autocomplete="off" maxlength="120" required>
-        <div class="hint">{{settings.name_hint}}</div>
-        <h3>{{settings.beheerder_van_deze_node}}</h3>
-        <div class="hint">{{settings.owner_hint}}</div>
+        <h3>{{settings.name.title}}</h3>
+        <input type="text" id="set-nodename" placeholder="{{settings.name.placeholder}}" autocomplete="off" maxlength="120" required>
+        <div class="hint">{{settings.name.hint}}</div>
+        <h3>{{settings.owner.title}}</h3>
+        <div class="hint">{{settings.owner.hint}}</div>
         <div class="row">
-          <input type="text" id="set-name" placeholder="{{settings.contactpersoon}}" autocomplete="off">
-          <input type="text" id="set-organisation" placeholder="{{settings.organisatie_bijv_gemeente_vught}}" autocomplete="off">
+          <input type="text" id="set-name" placeholder="{{settings.owner.name.placeholder}}" autocomplete="off">
+          <input type="text" id="set-organisation" placeholder="{{settings.owner.organisation.placeholder}}" autocomplete="off">
         </div>
         <div class="row">
-          <input type="email" id="set-email" placeholder="{{settings.e_mail}}" autocomplete="off">
-          <input type="tel" id="set-phone" placeholder="{{settings.telefoon_optioneel}}" autocomplete="off">
+          <input type="email" id="set-email" placeholder="{{settings.owner.email.placeholder}}" autocomplete="off">
+          <input type="tel" id="set-phone" placeholder="{{settings.owner.phone.placeholder}}" autocomplete="off">
         </div>
-        <input type="url" id="set-website" placeholder="{{settings.website_bijv_https_www}}" autocomplete="off">
+        <input type="url" id="set-website" placeholder="{{settings.owner.website.placeholder}}" autocomplete="off">
         <div id="set-crawler">
-          <h3>{{settings.crawler}}</h3>
-          <div class="hint">{{settings.zo_stelt_de_crawler}}</div>
+          <h3>{{settings.crawler.title}}</h3>
+          <div class="hint">{{settings.crawler.hint}}</div>
           <input type="text" id="set-ua" autocomplete="off" spellcheck="false">
-          <div class="f">{{settings.ua_now}}</div>
+          <div class="f">{{settings.crawler.now}}</div>
         </div>
-        <div class="admin"><button class="btn" id="set-save">{{settings.opslaan}}</button></div>
+        <div class="admin"><button class="btn" id="set-save">{{settings.save}}</button></div>
       </form>
       <div class="meta" id="set-msg" style="margin-top:12px"></div>
       <div id="pl" hidden>
-        <h3>{{settings.plaatsen}}</h3>
-        <div class="hint">{{settings.places_hint}}</div>
-        <div class="addr admin"><input type="text" id="pl-code" placeholder="{{settings.gemeentecode_bijv_gm0865_leeg}}" autocomplete="off">
-          <button type="button" class="sec" id="pl-fetch">{{settings.ophalen_bij_cbs_en}}</button></div>
+        <h3>{{settings.places.title}}</h3>
+        <div class="hint">{{settings.places.hint}}</div>
+        <div class="addr admin"><input type="text" id="pl-code" placeholder="{{settings.places.code.placeholder}}" autocomplete="off">
+          <button type="button" class="sec" id="pl-fetch">{{settings.places.fetch}}</button></div>
         <div class="f" id="pl-info"></div>
         <div id="pl-list"></div>
-        <div class="addr admin"><input type="text" id="pl-new" placeholder="{{settings.eigen_naam_toevoegen_bijv}}" autocomplete="off">
-          <button type="button" class="sec" id="pl-add">{{settings.toevoegen}}</button></div>
-        <label class="fld">{{settings.postcodes_van_het_gebied}}<input type="text" id="pl-pc" placeholder="{{settings.bijv_5261_5262_5268}}" autocomplete="off"></label>
-        <div class="admin" style="margin-top:8px"><button type="button" class="btn" id="pl-save">{{settings.plaatsen_opslaan}}</button></div>
+        <div class="addr admin"><input type="text" id="pl-new" placeholder="{{settings.places.new.placeholder}}" autocomplete="off">
+          <button type="button" class="sec" id="pl-add">{{settings.places.add}}</button></div>
+        <label class="fld">{{settings.places.postcodes}}<input type="text" id="pl-pc" placeholder="{{settings.places.postcodes.placeholder}}" autocomplete="off"></label>
+        <div class="admin" style="margin-top:8px"><button type="button" class="btn" id="pl-save">{{settings.places.save}}</button></div>
         <div class="meta" id="pl-msg"></div>
       </div>
       <div id="fed">
-        <h3>{{settings.federatie}}</h3>
+        <h3>{{settings.federation.title}}</h3>
         <div class="hint" id="fed-role"></div>
         <div class="fed-state" id="fed-state"></div>
         <form id="fed-form" class="admin">
-          <div class="addr"><input type="url" id="fed-url" placeholder="{{settings.adres_van_de_bovenliggende}}" autocomplete="off">
-            <button class="btn" id="fed-go">{{settings.aanmelden}}</button>
-            <button type="button" class="sec danger" id="fed-leave" hidden>{{settings.loskoppelen}}</button></div>
-          <div class="hint">{{settings.de_bovenliggende_node_moet}}</div>
+          <div class="addr"><input type="url" id="fed-url" placeholder="{{settings.federation.url.placeholder}}" autocomplete="off">
+            <button class="btn" id="fed-go">{{settings.federation.join}}</button>
+            <button type="button" class="sec danger" id="fed-leave" hidden>{{settings.federation.leave}}</button></div>
+          <div class="hint">{{settings.federation.hint}}</div>
         </form>
         <div class="meta" id="fed-msg"></div>
       </div>
       <div id="sys" class="admin" hidden>
-        <h3>{{settings.systeem}}</h3>
-        <div class="hint">{{settings.alleen_voor_de_beheerder}}</div>
+        <h3>{{settings.system.title}}</h3>
+        <div class="hint">{{settings.system.hint}}</div>
         <div id="sys-body"></div>
       </div>
     </section>
 
     <section id="v-sites" class="sites" hidden>
-      <h2 id="s-title">{{sites.crawllijst}}</h2>
-      <p class="lead" id="s-lead">{{sites.de_websites_die_deze}}</p>
+      <h2 id="s-title">{{sites.title}}</h2>
+      <p class="lead" id="s-lead">{{sites.lead}}</p>
       <div id="s-elsewhere" class="f" hidden></div>
       <p class="f lock-note">{{sites.lock_note}}</p>
       <div class="s-layout">
       <div class="s-side admin">
       <form id="s-form">
-        <h3>{{sites.website_toevoegen}}</h3>
-        <input type="text" id="s-url" placeholder="{{sites.website_bijv_vught_nu}}" autocomplete="off" required>
-        <input type="text" id="s-name" placeholder="{{sites.naam_optioneel}}" autocomplete="off">
-        <div class="lbl">{{sites.soort_website}}</div>
+        <h3>{{sites.add.title}}</h3>
+        <input type="text" id="s-url" placeholder="{{sites.url.placeholder}}" autocomplete="off" required>
+        <input type="text" id="s-name" placeholder="{{sites.name.placeholder}}" autocomplete="off">
+        <div class="lbl">{{sites.types.title}}</div>
         <div class="tpick" id="s-types"></div>
-        <div class="hint">{{sites.bepaalt_hoeveel_pagina_s}}</div>
-        <div class="lbl">{{sites.bron}}</div>
+        <div class="hint">{{sites.types.hint}}</div>
+        <div class="lbl">{{sites.kind.title}}</div>
         <div class="tpick" id="s-kind">
-          <label class="tchip"><input type="radio" name="s-kind" value="local" checked>{{sites.lokale_website}}</label>
-          <label class="tchip"><input type="radio" name="s-kind" value="general">{{sites.algemene_website}}</label>
+          <label class="tchip"><input type="radio" name="s-kind" value="local" checked>{{sites.kind.local}}</label>
+          <label class="tchip"><input type="radio" name="s-kind" value="general">{{sites.kind.general}}</label>
         </div>
         <div class="hint" id="s-kind-hint"></div>
         <div id="s-loc">
-          <div class="lbl">{{sites.locatie}}</div>
-          <div class="pin"><b id="s-pin">{{sites.het_hele_gebied}}</b> <button type="button" class="sec" id="s-pick">{{sites.locatie_kiezen}}</button>
-            <button type="button" class="sec" id="s-pin-clear" hidden>{{sites.geen_vaste_plek}}</button></div>
-          <div class="hint">{{sites.zonder_vaste_plek_hoort}}</div>
+          <div class="lbl">{{sites.pin.title}}</div>
+          <div class="pin"><b id="s-pin">{{sites.pin.none}}</b> <button type="button" class="sec" id="s-pick">{{sites.pin.choose}}</button>
+            <button type="button" class="sec" id="s-pin-clear" hidden>{{sites.pin.clear}}</button></div>
+          <div class="hint">{{sites.pin.hint}}</div>
         </div>
         <div class="row">
-          <input type="number" id="s-max" min="1" max="5000" placeholder="{{sites.max_pagina_s_50}}">
-          <input type="text" id="s-scope" placeholder="{{sites.padvoorvoegsel_bijv_nieuws}}" autocomplete="off">
+          <input type="number" id="s-max" min="1" max="5000" placeholder="{{sites.max_pages.placeholder}}">
+          <input type="text" id="s-scope" placeholder="{{sites.scope.placeholder}}" autocomplete="off">
         </div>
-        <div><button class="btn" id="s-add">{{sites.toevoegen_amp_indexeren}}</button></div>
+        <div><button class="btn" id="s-add">{{sites.add}}</button></div>
       </form>
       <div class="meta" id="s-msg" style="margin-top:12px"></div>
       </div>
       <div class="s-main">
         <form id="voorstellen" class="visitor" hidden>
-          <h3>{{sites.website_voorstellen}}</h3>
-          <div class="hint">{{sites.mist_er_een_website}}</div>
-          <div class="row"><input type="text" id="p-url" placeholder="{{sites.website_bijv_repaircafevught_nl}}" autocomplete="off" required maxlength="300">
-            <input type="text" id="p-name" placeholder="{{sites.naam_optioneel}}" autocomplete="off" maxlength="120"></div>
-          <input type="text" id="p-note" placeholder="{{sites.wat_staat_erop_optioneel}}" autocomplete="off" maxlength="500">
-          <input type="text" id="p-website" class="hp" tabindex="-1" autocomplete="off" aria-hidden="true" placeholder="{{sites.laat_leeg}}">
-          <div class="row" style="flex:none"><button class="btn" id="p-send">{{sites.voorstellen}}</button></div>
+          <h3>{{sites.propose.title}}</h3>
+          <div class="hint">{{sites.propose.hint}}</div>
+          <div class="row"><input type="text" id="p-url" placeholder="{{sites.propose.url.placeholder}}" autocomplete="off" required maxlength="300">
+            <input type="text" id="p-name" placeholder="{{sites.name.placeholder}}" autocomplete="off" maxlength="120"></div>
+          <input type="text" id="p-note" placeholder="{{sites.propose.note.placeholder}}" autocomplete="off" maxlength="500">
+          <input type="text" id="p-website" class="hp" tabindex="-1" autocomplete="off" aria-hidden="true" placeholder="{{sites.honeypot}}">
+          <div class="row" style="flex:none"><button class="btn" id="p-send">{{sites.propose.submit}}</button></div>
           <div class="meta" id="p-msg"></div>
         </form>
-        <nav class="types stabs" id="s-tabs" hidden><a data-tab="sites" class="on">{{sites.crawllijst}} <span class="n" id="t-sites"></span></a><a data-tab="sugg" class="manage">{{sites.voorgestelde_websites}} <span class="n" id="t-sugg"></span></a><a data-tab="dis" class="manage">{{sites.genegeerd}} <span class="n" id="t-dis"></span></a><a data-tab="ex" class="manage">{{sites.uitgesloten}} <span class="n" id="t-ex"></span></a></nav>
+        <nav class="types stabs" id="s-tabs" hidden><a data-tab="sites" class="on">{{sites.title}} <span class="n" id="t-sites"></span></a><a data-tab="sugg" class="manage">{{sites.tab.suggested}} <span class="n" id="t-sugg"></span></a><a data-tab="dis" class="manage">{{sites.tab.dismissed}} <span class="n" id="t-dis"></span></a><a data-tab="ex" class="manage">{{sites.tab.excluded}} <span class="n" id="t-ex"></span></a></nav>
         <div class="slist-head" id="s-head" hidden>
           <h3 id="s-count"></h3>
-          <button class="sec admin" id="s-all">{{sites.alles_indexeren}}</button>
+          <button class="sec admin" id="s-all">{{sites.crawl_all}}</button>
           <span class="f" id="s-busy"></span>
-          <input type="search" id="s-filter" placeholder="{{sites.filter_op_naam_adres}}" autocomplete="off">
+          <input type="search" id="s-filter" placeholder="{{sites.filter.placeholder}}" autocomplete="off">
         </div>
         <div id="s-list"></div>
       </div>
@@ -211,34 +211,34 @@
   <aside class="side">
     <div class="card">
       <div id="map"></div>
-      <div class="who" id="who">{{map.verbinden}}</div>
+      <div class="who" id="who">{{map.connecting}}</div>
     </div>
   </aside>
 </main>
 
 <dialog id="login-modal">
   <form id="login-form" method="dialog">
-    <h3>{{login.inloggen_als_beheerder}}</h3>
-    <div class="hint" id="login-why">{{login.wijzigen_kan_alleen_de}}</div>
-    <input type="password" id="login-pw" placeholder="{{login.wachtwoord}}" autocomplete="current-password" required>
+    <h3>{{login.title}}</h3>
+    <div class="hint" id="login-why">{{login.why}}</div>
+    <input type="password" id="login-pw" placeholder="{{login.password.placeholder}}" autocomplete="current-password" required>
     <div class="meta err" id="login-msg"></div>
-    <div class="acts"><button class="btn" id="login-go">{{login.inloggen}}</button>
-      <button type="button" class="sec" id="login-cancel">{{login.annuleren}}</button></div>
+    <div class="acts"><button class="btn" id="login-go">{{login.submit}}</button>
+      <button type="button" class="sec" id="login-cancel">{{login.cancel}}</button></div>
   </form>
 </dialog>
 <dialog id="loc-modal">
   <form method="dialog" class="lm">
-    <div class="lm-head"><h3>{{loc.locatie_kiezen}}</h3><span class="f" id="lm-for"></span></div>
-    <div class="addr"><input type="text" id="lm-addr" placeholder="{{loc.adres_zoeken_bijv_taalstraat}}" autocomplete="off">
-      <button type="button" class="sec" id="lm-addr-go">{{loc.zoeken}}</button></div>
+    <div class="lm-head"><h3>{{location.title}}</h3><span class="f" id="lm-for"></span></div>
+    <div class="addr"><input type="text" id="lm-addr" placeholder="{{location.address.placeholder}}" autocomplete="off">
+      <button type="button" class="sec" id="lm-addr-go">{{location.address.search}}</button></div>
     <div class="addr-res" id="lm-addr-res"></div>
-    <div class="hint">{{loc.hint}}</div>
+    <div class="hint">{{location.hint}}</div>
     <div id="lm-map"></div>
-    <div class="pin">{{loc.gekozen}} <b id="lm-out">{{loc.nog_niets}}</b></div>
+    <div class="pin">{{location.chosen}} <b id="lm-out">{{location.nothing_yet}}</b></div>
     <div class="acts">
-      <button type="button" class="btn" id="lm-ok" disabled>{{loc.deze_plek_gebruiken}}</button>
-      <button type="button" class="sec" id="lm-none">{{loc.geen_vaste_plek}}</button>
-      <button type="button" class="sec" id="lm-cancel">{{loc.annuleren}}</button>
+      <button type="button" class="btn" id="lm-ok" disabled>{{location.use}}</button>
+      <button type="button" class="sec" id="lm-none">{{location.none}}</button>
+      <button type="button" class="sec" id="lm-cancel">{{location.cancel}}</button>
     </div>
   </form>
 </dialog>

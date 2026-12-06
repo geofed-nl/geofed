@@ -73,8 +73,8 @@ def two_languages(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     locales = tmp_path / "locales"
     shutil.copytree(i18n.LOCALES / "nl", locales / "nl")
     (locales / "en").mkdir()
-    (locales / "en" / "page.json").write_text(json.dumps({"language.name": "English", "top.home": "Home",
-                                                          "search.meer_resultaten": "More results"}))
+    (locales / "en" / "page.json").write_text(json.dumps({"language.name": "English", "nav.home": "Home",
+                                                          "search.more": "More results"}))
     monkeypatch.setattr(i18n, "LOCALES", locales)
     i18n._compiled.cache_clear()
     monkeypatch.setenv("GEOFED_LANG", "nl")
