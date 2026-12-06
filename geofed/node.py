@@ -1221,9 +1221,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.get("/regions/{rid}/sites")
     async def list_sites(rid: str, request: Request):
         async def local():
-            operator = node.admin.allowed(request.cookies.get(COOKIE), request.headers.get("authorization"))
+            # visitors see the crawl list; suggestions, turned-down and removed websites are the operator's
+            if not node.admin.allowed(request.cookies.get(COOKIE), request.headers.get("authorization")):
+                return {"region": node.id, "sites": node.sites.list(), "excluded": [], "suggestions": [], "dismissed": []}
             return {"region": node.id, "sites": node.sites.list(), "excluded": node.sites.excluded,
-                    "suggestions": node.sites.suggestion_list(operator), "dismissed": node.sites.dismissed_list()}
+                    "suggestions": node.sites.suggestion_list(), "dismissed": node.sites.dismissed_list()}
         return await at_region(rid, request, local)
 
     @app.post("/regions/{rid}/sites/proposals")

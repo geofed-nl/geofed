@@ -131,6 +131,7 @@
   .fed-state { margin:6px 0 } .fed-state b { color:var(--ink) }
   body:not(.locked) .visitor { display:none !important }
   body.locked .setup, body.locked #nav-settings { display:none !important }  /* Instellingen: only for the operator */
+  body.locked #s-tabs .manage { display:none !important }  /* visitors see the crawl list only */
   #voorstellen { display:grid; gap:8px; max-width:640px; margin:0 0 18px; padding:12px 14px; border:1px solid var(--line); border-radius:8px }
   #voorstellen h3 { font-size:15px; margin:0 } #voorstellen .row { display:flex; gap:6px } #voorstellen .row input { flex:1; min-width:0 }
   .hp { position:absolute; left:-9999px; width:1px; height:1px; opacity:0 }
@@ -1025,7 +1026,9 @@ $("voorstellen").addEventListener("submit", async ev => {
     const r = await res.json();
     if (!res.ok) { pmsg(errText(r), "err"); return; }
     if (r.status === "listed") { pmsg(`${r.name} staat al in de crawllijst.`); return; }
-    pmsg("Bedankt! De beheerder bekijkt je voorstel.");
+    pmsg(r.status === "again" ? "Deze website was al voorgesteld. Bedankt: je voorstel telt mee, zodat de beheerder ziet dat meer mensen hem willen."
+       : r.status === "known" ? "De beheerder heeft deze website al eens bekeken. Bedankt: je voorstel wordt doorgegeven."
+       : "Bedankt! De beheerder bekijkt je voorstel.");
     $("voorstellen").reset();
   } catch { pmsg("De node is niet bereikbaar.", "err"); }
   finally { $("p-send").disabled = false; }
@@ -1535,8 +1538,8 @@ function pager(name, page, pages, from, to, total) {
 }
 function suggRow(x) {
   const v = x.visitor;
-  const from = [v ? `een bezoeker${v.times > 1 ? ` (${v.times}×)` : ""}` : "", ...x.from].filter(Boolean).join(", ");
-  const notes = v?.notes?.length ? v.notes.map(n => `<div class="vnote">“${esc(n)}”</div>`).join("") : "";
+  const from = [v ? (v.times > 1 ? `bezoekers (${v.times}×)` : "een bezoeker") : "", ...x.from].filter(Boolean).join(", ");
+  const notes = (v?.notes || []).map(n => `<div class="vnote">“${esc(n)}”</div>`).join("");
   return `<div class="srow site">
     <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(v?.name || x.host)}</a></div>
       ${v?.name ? `<div class="vnote">${esc(x.host)}</div>` : ""}${notes}</div>
@@ -1546,11 +1549,14 @@ function suggRow(x) {
       <button class="sec" data-dismiss="${esc(x.host)}">Negeren</button></div>
   </div>`;
 }
+// how often visitors proposed it, and their notes (Voorgestelde websites, Genegeerd, Uitgesloten)
+const wanted = v => v ? `<div class="vnote">${v.times === 1 ? "1 keer" : v.times + " keer"} voorgesteld door bezoekers</div>` +
+  (v.notes || []).map(n => `<div class="vnote">“${esc(n)}”</div>`).join("") : "";
 function disRow(x) {
   // dismissed before the links were kept: known again after the next crawl of the sites linking to it
   const from = x.from.join(", ") || (x.links ? "" : "nog onbekend: volgt na de volgende crawl");
   return `<div class="srow site">
-    <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.host)}</a></div></div>
+    <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.host)}</a></div>${wanted(x.visitor)}</div>
     <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
     <div class="c-num">${x.links || ""}</div>
     <div class="acts admin"><button class="sec" data-undismiss="${esc(x.host)}">Terugzetten</button></div>
@@ -1559,7 +1565,7 @@ function disRow(x) {
 function exRow(e) {
   const at = e.at ? new Date(e.at * 1000).toLocaleString(LOCALE, { dateStyle: "short", timeStyle: "short" }) : "";
   return `<div class="srow site">
-    <div class="c-name"><div class="t">${esc(e.name || e.url.replace(/^https?:\/\//, ""))}</div></div>
+    <div class="c-name"><div class="t">${esc(e.name || e.url.replace(/^https?:\/\//, ""))}</div>${wanted(e.visitor)}</div>
     <div class="c-mute c-clip" title="${esc(e.url)}">${esc(e.url)}${e.scope ? " · alleen " + esc(e.scope) : ""}</div>
     <div class="c-mute">${esc(at)}</div>
     <div class="acts admin"><button class="sec" data-include="${esc(e.url)}">Weer toestaan</button>
@@ -1569,6 +1575,7 @@ function exRow(e) {
 
 function renderSites(sites, excluded = [], force = false, suggestions = lastSuggestions) {
   const list = $("s-list");
+  if (document.body.classList.contains("locked")) siteTab = "sites";  // the other tabs are the operator's
   lastSites = sites; lastExcluded = excluded; lastSuggestions = suggestions;
   if (editing && !force && list.querySelector(".sedit")) return;  // don't wipe an open edit form
   const busy = sites.filter(s => s.state === "crawling" || s.state === "queued").length;
