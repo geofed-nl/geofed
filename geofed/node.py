@@ -43,6 +43,7 @@ from .geo import BBox, Region
 from .missed import FEW, MissedLog
 from .system import info as system_info
 from .nodedb import FILE as NODE_DB, NodeDB
+from .i18n import COOKIE as LANG_COOKIE, Pages, check_langs, choose as choose_lang
 from .index import (BACKENDS, LINKS, PART, SPLIT_MIN_DF, STEM, LocalIndex, Stats, open_index, rescore, spelling_score,
                     split_candidates, split_compound, stem, tokenize)
 from .latency import Latency
@@ -143,10 +144,11 @@ def version_of(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()[:12]
 
 
-def page() -> str:
-    """index.html, with each asset's address carrying its content hash. Read on every request,
-    so an edit shows without a restart; the files are small."""
-    html = (STATIC / "index.html").read_text(encoding="utf-8")
+def page(pages: Pages, lang: str) -> str:
+    """The page in a language (compiled from index.html, see i18n.py), with each asset's address
+    carrying its content hash. The assets are read on every request, so an edit shows without a
+    restart; the files are small."""
+    html = pages.get(lang)
     for name in ASSETS:
         html = html.replace(f'"/static/{name}"', f'"/static/{name}?v={version_of((STATIC / name).read_bytes())}"')
     return html
@@ -194,6 +196,10 @@ class Config:
         self.timeout = float(e("GEOFED_TIMEOUT", "2.0"))
         # searches answered from memory while no crawl node below changed (0: none)
         self.result_cache = int(e("GEOFED_RESULT_CACHE", "256"))
+        # the page's language, and the ones it is served in (each needs geofed/locales/<lang>/):
+        # a visitor gets the best match for the browser, or picks one (?lang=, kept in a cookie)
+        self.lang = e("GEOFED_LANG", "nl").strip().lower()
+        self.langs = check_langs(self.lang, [x.strip().lower() for x in e("GEOFED_LANGS", self.lang).split(",") if x.strip()])
         self.sites_file = None if self.role == "aggregator" else e("GEOFED_SITES_FILE") or (
             os.path.join(self.data_dir, "sites.json") if self.data_dir else None)
         # the aggregator this node asked to join (membership.py)
@@ -1029,9 +1035,19 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         response.delete_cookie(COOKIE, path="/")
         return {"logged_in": False}
 
+    pages = Pages(cfg.langs)
+
     @app.get("/", response_class=HTMLResponse)
-    def ui():
-        return HTMLResponse(page(), headers={"Cache-Control": "no-cache"})
+    def ui(request: Request, lang: str | None = Query(default=None, max_length=12)):
+        """The page, in the language this visitor asked for (?lang=), chose before (cookie) or
+        prefers (Accept-Language), else the node's own."""
+        chosen = choose_lang(cfg.langs, lang, request.cookies.get(LANG_COOKIE), request.headers.get("accept-language"))
+        response = HTMLResponse(page(pages, chosen), headers={
+            "Cache-Control": "no-cache", "Content-Language": chosen, "Vary": "Accept-Language, Cookie"})
+        if lang and lang.lower() == chosen and len(cfg.langs) > 1:  # a choice: remembered
+            response.set_cookie(LANG_COOKIE, chosen, max_age=365 * 24 * 3600, path="/", samesite="lax",
+                                secure=cfg.url.startswith("https://"))
+        return response
 
     @app.get("/static/{name}")
     def static(name: str, v: str | None = None):
@@ -1113,9 +1129,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return node.missed.top(days, limit)
 
     @app.get("/contact", response_class=HTMLResponse)
-    def contact_page():
+    def contact_page(request: Request, lang: str | None = Query(default=None, max_length=12)):
         """Where the crawler's User-Agent points: who runs this node (the app's contact view)."""
-        return ui()
+        return ui(request, lang)
 
     # -- federation
     @app.get("/federation/peers")

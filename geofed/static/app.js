@@ -1,3 +1,9 @@
+// The page's language: index.html is compiled per language (geofed/i18n.py), with the script's own
+// texts in <script id="i18n">. t(key, {name: …}) fills {name}; values may hold HTML, so pass
+// what came from outside through esc() as before. tn() picks key.one or key.other by n (also {n}).
+const I18N = JSON.parse(document.getElementById("i18n")?.textContent || "{}");
+const t = (key, vars = {}) => (I18N[key] ?? key).replace(/\{(\w+)\}/g, (m, k) => k in vars ? String(vars[k]) : m);
+const tn = (key, n, vars = {}) => t(`${key}.${n === 1 ? "one" : "other"}`, { n, ...vars });
 // light, dark or the system's (theme.js); a stand-in that keeps the page working if it did not load
 const theme = window.geofedTheme ?? { choice: () => "system", isDark: () => true, set() {}, onChange() {} };
 // Each region gets one of six colours, in the order the page meets them. The page uses them as CSS
@@ -11,7 +17,10 @@ const color = id => `var(--c${colorIndex(id)})`;
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
 const errText = r => typeof r?.detail === "string" ? r.detail
-  : Array.isArray(r?.detail) ? r.detail.map(d => `${d.loc?.at(-1)}: ${d.msg}`).join("; ") : "verzoek mislukt";
+  : Array.isArray(r?.detail) ? r.detail.map(d => `${d.loc?.at(-1)}: ${d.msg}`).join("; ") : t("error.request_failed");
+// the page's language, for dates and numbers; and its decimal separator, for numbers formatted by hand
+const LOCALE = document.documentElement.lang || "nl-NL";
+const decimal = s => String(s).replace(".", t("format.decimal"));
 
 // ---------------------------------------------------------------- map
 // Basemap: OpenFreeMap (free vector tiles from OpenStreetMap data, no API key): dark, or positron
@@ -83,7 +92,9 @@ if (HAS_MAP) {
       const seen = new Set(), lines = [];
       for (const f of e.features) {
         const p = f.properties; if (seen.has(p.id)) continue; seen.add(p.id);
-        lines.push(`<span class="dot" style="background:var(--c${p.ci})"></span>${esc(regionName(peers[p.id]))} — ${p.alive ? "online" : "OFFLINE"} · ${p.doc_count} documenten${isCrawlNode(p.id) ? "" : " in " + leavesUnder(p.id).length + " nodes"}`);
+        const info = { name: esc(regionName(peers[p.id])), state: p.alive ? t("map.tip.online") : t("map.tip.offline"), docs: p.doc_count };
+        lines.push(`<span class="dot" style="background:var(--c${p.ci})"></span>` + (isCrawlNode(p.id) ? t("map.tip.crawl", info)
+          : t("map.tip.aggregator", { ...info, nodes: leavesUnder(p.id).length })));
       }
       tip.setLngLat(e.lngLat).setHTML(lines.join("<br>")).addTo(map);
     });
@@ -145,7 +156,7 @@ if (HAS_MAP) {
       if (!edit) return;
       e.preventDefault(); e.originalEvent.preventDefault();  // no browser menu
       const f = e.features[0].properties, ring = edit.polys[f.p][f.r];
-      if (ring.length <= 3) { rmsg("Een vlak heeft minstens drie hoekpunten.", "err"); return; }
+      if (ring.length <= 3) { rmsg(t("region.min_vertices"), "err"); return; }
       ring.splice(f.i, 1);
       drawEdit();
     });
@@ -156,7 +167,7 @@ if (HAS_MAP) {
     resolve();
   }));
 } else {
-  $("map").innerHTML = '<p style="padding:20px;color:var(--mute)">Kaart niet beschikbaar — zoeken werkt nog wel.</p>';
+  $("map").innerHTML = '<p style="padding:20px;color:var(--mute)">' + t("map.unavailable") + '</p>';
 }
 let popup = null;
 function showPopup(lngLat, html) {
@@ -203,11 +214,11 @@ function setView(v) {
   $("v-settings").hidden = v !== "settings";
   $("v-contact").hidden = v !== "contact";
   $("nav-contact").classList.toggle("on", v === "contact");
-  if (v === "contact") { document.title = `Contact${selfName ? " · " + selfName : ""} — geofed`; loadContact(); }
+  if (v === "contact") { document.title = `${t("nav.contact")}${selfName ? " · " + selfName : ""} — geofed`; loadContact(); }
   $("nav-settings").classList.toggle("on", v === "settings");
-  if (v === "settings") { document.title = `Instellingen${selfName ? " · " + selfName : ""} — geofed`; loadSettings(); }
+  if (v === "settings") { document.title = `${t("nav.settings")}${selfName ? " · " + selfName : ""} — geofed`; loadSettings(); }
   $("nav-status").classList.toggle("on", v === "status");
-  if (v === "status") { document.title = `Status${selfName ? " · " + selfName : ""} — geofed`; loadStatus(); }
+  if (v === "status") { document.title = `${t("nav.status")}${selfName ? " · " + selfName : ""} — geofed`; loadStatus(); }
   $("nav-search").classList.toggle("on", v === "search");
   $("nav-sites").classList.toggle("on", v === "sites");
   if (HAS_MAP) mapReady.then(() => {
@@ -241,7 +252,7 @@ function fromUrl() {
   else if (p.get("view") === "settings" && !phone.matches && !document.body.classList.contains("locked")) setView("settings");  // no managing the node on a phone
   else if (p.get("view") === "settings" && !phone.matches) {  // only for the operator: log in first, then it opens
     history.replaceState(null, "", "/"); setView("search");
-    login("Instellingen zijn alleen voor de beheerder van deze node.").then(ok => {
+    login(t("login.why.settings")).then(ok => {
       if (ok) { history.replaceState(null, "", "/?view=settings"); fromUrl(); }
     });
   }
@@ -308,13 +319,12 @@ function showSelf(p) {
   const here = $("here");
   here.innerHTML = `<span class="dot"></span>${esc(selfName)}`;
   const n = isCrawlNode(p.id) ? 0 : leavesUnder(p.id).length;
-  here.title = n ? `Een zoekopdracht hier vraagt de nodes in ${selfName} om resultaten.`
-                 : `Je zoekt in ${selfName}: alleen resultaten van deze node.`;
+  here.title = n ? t("here.title.aggregator", { name: selfName }) : t("here.title.crawl", { name: selfName });
   crawlOnly = !n && isCrawlNode(p.id); statusNav();
   here.style.setProperty("--rc", color(selfId));
   here.hidden = false;
   const online = leavesUnder(p.id).filter(id => peers[id]?.alive).length;
-  $("tagline").textContent = n ? `Zoeken in ${selfName} · ${online} van ${n} nodes online` : `Zoeken in ${selfName}`;
+  $("tagline").textContent = n ? t("tagline.aggregator", { name: selfName, online, n }) : t("tagline.crawl", { name: selfName });
   document.title = !$("q").value.trim() && !type && view === "search" ? `${selfName} — geofed`
     : document.title.replace(/— geofed$/, `— geofed ${selfName}`);
   align();
@@ -341,7 +351,7 @@ async function loadPeers() {
     }
     // a crawl node is about itself only: no count of other regions under its map
     $("who").hidden = isCrawlNode(r.self);
-    $("who").textContent = `Node voor ${regionName(peers[r.self]) || r.self} · ${r.peers.filter(p => p.alive).length} van ${r.peers.length} regio’s online`;
+    $("who").textContent = t("map.who", { name: regionName(peers[r.self]) || r.self, online: r.peers.filter(p => p.alive).length, total: r.peers.length });
     // a crawl node shows only its own region; an aggregator shows the regions around and below it
     const shown = isCrawlNode(r.self) ? r.peers.filter(p => p.id === r.self) : r.peers;
     for (const p of shown) {
@@ -353,7 +363,7 @@ async function loadPeers() {
     if (peers[r.self]) showSelf(peers[r.self]);
     fillRegionSelect(r.self);
     if (HAS_MAP) { await mapReady; map.getSource("regions").setData({ type: "FeatureCollection", features }); }
-  } catch (e) { $("who").hidden = false; $("who").textContent = "node niet bereikbaar"; }
+  } catch (e) { $("who").hidden = false; $("who").textContent = t("error.unreachable"); }
 }
 
 // ---------------------------------------------------------------- search
@@ -393,7 +403,6 @@ function snippet(body, terms, len = 260) {
 // ---- dates on results
 const dayOf = iso => new Date(iso.slice(0, 10) + "T12:00:00");
 const hasTime = iso => iso.length > 10;
-const LOCALE = "nl-NL";
 const fmtDate = iso => dayOf(iso).toLocaleDateString(LOCALE, { day: "numeric", month: "short", year: "numeric" });
 const fmtTime = iso => iso.slice(11, 16);
 const isoDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -413,21 +422,21 @@ function dateTile(h) {
   // started and still running (an exhibition, a market until February): until when, not a day gone by
   const running = start < today && last >= today;
   const d = dayOf(running ? last : start), month = esc(d.toLocaleDateString(LOCALE, { month: "short" }).replace(".", ""));
-  return `<div class="tile${last < today ? " past" : ""}" title="${esc(fmtDate(start) + (last > start ? " t/m " + fmtDate(last) : ""))}">
-    <div class="m">${running ? "t/m" : month}</div>
+  return `<div class="tile${last < today ? " past" : ""}" title="${esc(last > start ? t("date.range", { from: fmtDate(start), to: fmtDate(last) }) : fmtDate(start))}">
+    <div class="m">${running ? t("date.until") : month}</div>
     <div class="d">${d.getDate()}</div>
     <div class="w">${running ? month : esc(d.toLocaleDateString(LOCALE, { weekday: "short" }))}</div></div>`;
 }
 function eventLine(h) {
   const parts = [], end = endOf(h);
   const allDay = fmtTime(h.date) === "00:00" && (!end || !hasTime(end) || fmtTime(end) === "23:59");
-  let when = fmtDate(h.date) + (allDay ? " · hele dag" : hasTime(h.date) ? " · " + fmtTime(h.date) : "");
+  let when = fmtDate(h.date) + (allDay ? " · " + t("event.all_day") : hasTime(h.date) ? " · " + fmtTime(h.date) : "");
   if (allDay) { if (end && end.slice(0, 10) !== h.date.slice(0, 10)) when += " – " + fmtDate(end); }
   else if (end && end !== h.date && hasTime(end)) when += (end.slice(0, 10) === h.date.slice(0, 10) ? "–" : " – " + fmtDate(end) + " ") + fmtTime(end);
   else if (end && end.slice(0, 10) !== h.date.slice(0, 10)) when += " – " + fmtDate(end);
   parts.push(esc(when));
   if (h.venue) parts.push(esc(h.venue));
-  const cancelled = (h.tags || []).includes("cancelled") ? `<span class="badge">Geannuleerd</span> · ` : "";
+  const cancelled = (h.tags || []).includes("cancelled") ? `<span class="badge">${t("event.cancelled")}</span> · ` : "";
   return cancelled + parts.join(" · ");
 }
 
@@ -436,7 +445,7 @@ function nodeLink(id) {
   const name = `<span class="dot" style="background:${color(id)}"></span>${esc(regionName(peers[id]) || id)}`;
   const url = peers[id]?.url;
   if (!url || id === selfId) return `<span>${name}</span>`;
-  return `<a class="node" href="${esc(url.replace(/\/$/, "") + "/" + location.search)}" title="Zoek op de node van ${esc(regionName(peers[id]) || id)}">${name}</a>`;
+  return `<a class="node" href="${esc(url.replace(/\/$/, "") + "/" + location.search)}" title="${t("hit.node_link", { name: esc(regionName(peers[id]) || id) })}">${name}</a>`;
 }
 function crumb(url) {
   try {
@@ -456,7 +465,7 @@ async function search(ev, frame = !!ev) {
     if (location.pathname + location.search !== url) history.pushState(null, "", url);
   }
   if (view !== "search" || document.body.classList.contains("home")) setView("search");
-  const label = type === "news" ? "Nieuws" : type === "event" ? "Komende evenementen" : "";
+  const label = type === "news" ? t("search.label.news") : type === "event" ? t("search.label.event") : "";
   document.title = `${q || label}${q && label ? " · " + label : ""} — geofed${selfName ? " " + selfName : ""}`;
   const params = new URLSearchParams({ q, k: q ? k : PAGE });
   if (type) params.set("kind", type);
@@ -467,26 +476,23 @@ async function search(ev, frame = !!ev) {
   if (q && lastMiss && lastMiss.q !== q && Date.now() - lastMiss.t < FOLLOW_MS) params.set("prev", lastMiss.q);
   let res, r;
   try { res = await fetch("/search?" + params); r = await res.json(); }
-  catch { $("meta").textContent = "De zoeknode is niet bereikbaar."; $("meta").className = "meta err"; return; }
+  catch { $("meta").textContent = t("search.unreachable"); $("meta").className = "meta err"; return; }
   if (!res.ok) { $("meta").textContent = errText(r); $("meta").className = "meta err"; $("hits").innerHTML = ""; return; }
 
   $("meta").className = "meta";
   if (q && q !== lastMiss?.q) lastMiss = r.hits.length < FEW ? { q, t: Date.now() } : null;
-  const one = r.hits.length === 1;
-  const noun = type === "event" ? (one ? "komend evenement" : "komende evenementen")
-             : type === "news" ? (one ? "artikel" : "artikelen") : (one ? "resultaat" : "resultaten");
+  const n = r.hits.length;
   const browsing = !q;  // a tab without a search: just the latest items, no paging
-  const count = browsing ? (one ? (type === "event" ? "Het eerstvolgende evenement" : "Het nieuwste artikel")
-                               : type === "event" ? `De eerstvolgende ${r.hits.length} evenementen`
-                                                  : `De ${r.hits.length} nieuwste artikelen`)
-                         : `${r.hits.length}${r.hits.length >= k ? "+" : ""} ${noun}`;
+  const count = browsing ? tn(type === "event" ? "search.browse.event" : "search.browse.news", n)
+    : tn(type === "event" ? "search.count.event" : type === "news" ? "search.count.news" : "search.count.all", n, { plus: n >= k ? "+" : "" });
   const searched = Object.values(r.nodes).filter(n => n.status === "ok").length;
   // slow: it is up, but the search did not wait for it (its usual answer time had long passed)
   const slow = Object.values(r.nodes).filter(n => n.status === "slow").length;
   const offline = Object.keys(r.nodes).length - searched - slow;
-  $("meta").innerHTML = `${count} (${(r.took_ms / 1000).toFixed(2).replace(".", ",")} s, ${isCrawlNode(r.coordinator) ? "alleen " + esc(selfName || r.coordinator) : searched + " " + (searched === 1 ? "node" : "nodes") + " doorzocht"})` +
-    (slow ? ` · ${slow} ${slow === 1 ? "node antwoordde" : "nodes antwoordden"} te laat` : "") +
-    (offline ? ` · <a href="/?view=status" class="to-status">${offline} offline</a>` : "");
+  $("meta").innerHTML = t("search.meta", { count, secs: decimal((r.took_ms / 1000).toFixed(2)),
+      scope: isCrawlNode(r.coordinator) ? t("search.meta.only", { name: esc(selfName || r.coordinator) }) : tn("search.meta.searched", searched) }) +
+    (slow ? ` · ${tn("search.meta.slow", slow)}` : "") +
+    (offline ? ` · <a href="/?view=status" class="to-status">${t("search.meta.offline", { n: offline })}</a>` : "");
 
   popup?.remove();
   // bold the query words and the variants the search also matched (spelling, compound words)
@@ -496,21 +502,22 @@ async function search(ev, frame = !!ev) {
   if (Object.keys(spell).length) {
     const fixed = (r.terms || []).map(t => spell[t]?.[0] ?? t).join(" ");
     $("meta").insertAdjacentHTML("afterbegin",
-      `<span class="spell">Inclusief resultaten voor <a id="spell-fix"><b>${esc(fixed)}</b></a></span>`);
+      `<span class="spell">${t("search.spelling", { q: `<a id="spell-fix"><b>${esc(fixed)}</b></a>` })}</span>`);
     $("spell-fix").onclick = () => { $("q").value = fixed; search(new Event("submit")); };
   }
   const hitFeatures = [];
   const list = $("hits");
   if (!r.hits.length) {
-    list.innerHTML = `<div class="empty"><p>Geen ${type === "event" ? "komende evenementen" : type === "news" ? "nieuws" : "resultaten"}${q ? ` voor <b>${esc(q)}</b>` : ""}.</p>` +
-      `<p>Probeer andere of minder woorden.</p>` +
-      (q && isCrawlNode(selfId) ? `<p>Mist er een website? <a href="/?view=sites#voorstellen" class="to-propose">Stel hem voor</a>.</p>` : "") + `</div>`;
+    const what = type === "event" ? "event" : type === "news" ? "news" : "all";  // search.empty.{event,news,all}[_q]
+    list.innerHTML = `<div class="empty"><p>${t(`search.empty.${what}${q ? "_q" : ""}`, { q: esc(q) })}</p>` +
+      `<p>${t("search.empty.hint")}</p>` +
+      (q && isCrawlNode(selfId) ? `<p>${t("search.empty.propose", { link: `<a href="/?view=sites#voorstellen" class="to-propose">${t("search.empty.propose_link")}</a>` })}</p>` : "") + `</div>`;
   } else list.innerHTML = r.hits.map((h, i) => {
     const c = h.url ? crumb(h.url) : null;
     const title = h.url ? `<a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(h.title)}</a>` : `<span class="nolink">${esc(h.title)}</span>`;
     const ev = h.kind === "event" && h.date;
     const when = h.kind === "news" && h.date
-      ? `<div class="when"><span class="badge">Nieuws</span><span>${esc(fmtDate(h.date))}</span><span class="ago">${esc(ago(h.date))}</span></div>` : "";
+      ? `<div class="when"><span class="badge">${t("hit.news")}</span><span>${esc(fmtDate(h.date))}</span><span class="ago">${esc(ago(h.date))}</span></div>` : "";
     return `<div class="hit${ev ? " event" : ""}" id="hit-${i}">
       ${ev ? dateTile(h) : ""}
       ${c ? `<a class="crumb" href="${esc(h.url)}" target="_blank" rel="noopener" tabindex="-1">
@@ -519,11 +526,11 @@ async function search(ev, frame = !!ev) {
       <h3>${title}</h3>
       ${ev ? `<div class="evmeta">${eventLine(h)}</div>` : ""}
       ${when}<div class="snip">${snippet(h.body, terms)}</div>
-      <div class="hmeta" title="score ${h.score.toFixed(3)} · geleverd door ${esc(h.served_by)}">
+      <div class="hmeta" title="${t("hit.meta", { score: h.score.toFixed(3), node: esc(h.served_by) })}">
         ${nodeLink(h.owner)}
-        ${!h.location ? `<span title="Deze pagina heeft geen eigen plek: ze gaat over het hele gebied">hele gebied</span>` : ""}
-        ${h.distance_km != null ? `<span>${String(h.distance_km).replace(".", ",")} km verderop</span>` : ""}
-        ${h.location && HAS_MAP ? `<button class="onmap" data-i="${i}">Toon op kaart</button>` : ""}
+        ${!h.location ? `<span title="${t("hit.whole_area.title")}">${t("hit.whole_area")}</span>` : ""}
+        ${h.distance_km != null ? `<span>${t("hit.distance", { km: decimal(h.distance_km) })}</span>` : ""}
+        ${h.location && HAS_MAP ? `<button class="onmap" data-i="${i}">${t("hit.show_on_map")}</button>` : ""}
       </div></div>`;
   }).join("");
   r.hits.forEach((h, i) => {
@@ -567,12 +574,10 @@ $("voorstellen").addEventListener("submit", async ev => {
       { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const r = await res.json();
     if (!res.ok) { pmsg(errText(r), "err"); return; }
-    if (r.status === "listed") { pmsg(`${r.name} staat al in de crawllijst.`); return; }
-    pmsg(r.status === "again" ? "Deze website was al voorgesteld. Bedankt: je voorstel telt mee, zodat de beheerder ziet dat meer mensen hem willen."
-       : r.status === "known" ? "De beheerder heeft deze website al eens bekeken. Bedankt: je voorstel wordt doorgegeven."
-       : "Bedankt! De beheerder bekijkt je voorstel.");
+    if (r.status === "listed") { pmsg(t("propose.listed", { name: r.name })); return; }
+    pmsg(r.status === "again" ? t("propose.again") : r.status === "known" ? t("propose.known") : t("propose.thanks"));
     $("voorstellen").reset();
-  } catch { pmsg("De node is niet bereikbaar.", "err"); }
+  } catch { pmsg(t("propose.unreachable"), "err"); }
   finally { $("p-send").disabled = false; }
 });
 
@@ -584,14 +589,14 @@ function fillRegionSelect(self) {
   $("nav-sites").hidden = !own;
   $("s-form").hidden = !own;
   $("s-lead").hidden = !own;
-  $("s-title").textContent = own ? `Index voor ${regionName(peers[self])}` : "Index";
+  $("s-title").textContent = own ? t("sites.title.own", { name: regionName(peers[self]) }) : t("sites.title.none");
   const el = $("s-elsewhere");
   el.hidden = own;
   if (!own) {
     const links = leavesUnder(self).filter(id => peers[id]?.url)
       .map(id => `<a href="${esc(peers[id].url)}/?view=sites" target="_blank" rel="noopener">${esc(regionName(peers[id]))}</a>`);
-    const html = `${esc(regionName(peers[self]))} verzamelt alleen resultaten en crawlt niets. Elke node met een eigen index beheert en crawlt zijn eigen sites` +
-      (links.length ? `: ${links.join(", ")}.` : ".");
+    const name = esc(regionName(peers[self]));
+    const html = links.length ? t("sites.elsewhere.links", { name, links: links.join(", ") }) : t("sites.elsewhere", { name });
     if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
   }
 }
@@ -617,7 +622,7 @@ async function showAddress(loc, out, prefix = "") {
 // says where a location lies: a site must be in this node's region (one elsewhere is added on that region's node).
 // Returns true when the spot belongs to this node.
 async function checkLoc(loc, out) {
-  if (!loc) { out.dataset.loc = ""; out.textContent = "het hele gebied"; return true; }
+  if (!loc) { out.dataset.loc = ""; out.textContent = t("loc.whole_area"); return true; }
   out.dataset.loc = addrKey(loc);
   showAddress(loc, out);
   try {
@@ -625,8 +630,8 @@ async function checkLoc(loc, out) {
     if (r.owner === region) return true;
     out.dataset.loc = "";  // stop the address replacing the warning
     out.innerHTML = `${coords(loc)} — <span class="err">` + (r.owner
-      ? `hoort bij <a href="${esc(r.url)}/?view=sites" target="_blank" rel="noopener">${esc(regionName(peers[r.owner]))}</a>; voeg de site daar toe`
-      : "ligt buiten het gebied van deze node") + "</span>";
+      ? t("loc.elsewhere", { link: `<a href="${esc(r.url)}/?view=sites" target="_blank" rel="noopener">${esc(regionName(peers[r.owner]))}</a>` })
+      : t("loc.outside")) + "</span>";
     return false;
   } catch { return true; }  // the node will check again when saving
 }
@@ -635,15 +640,15 @@ async function checkLoc(loc, out) {
 function addressSearch(input, button, results, onPick) {
   const go = async () => {
     const q = input.value.trim();
-    if (q.length < 3) { results.innerHTML = `<div class="f">Typ een adres, bijv. Taalstraat 1.</div>`; return; }
+    if (q.length < 3) { results.innerHTML = `<div class="f">${t("addr.too_short")}</div>`; return; }
     button.disabled = true;
-    results.innerHTML = `<div class="f">Zoeken…</div>`;
+    results.innerHTML = `<div class="f">${t("addr.searching")}</div>`;
     try {
       const res = await fetch(`/geo/search?q=${encodeURIComponent(q)}`);
       const r = await res.json();
       if (!res.ok) { results.innerHTML = `<div class="f err">${esc(errText(r))}</div>`; return; }
       if (!r.results.length) {
-        results.innerHTML = `<div class="f">Niets gevonden in dit gebied${r.elsewhere ? ` (${r.elsewhere} buiten het gebied)` : ""}. Probeer straat en huisnummer, of kies op de kaart.</div>`;
+        results.innerHTML = `<div class="f">${r.elsewhere ? t("addr.none_elsewhere", { n: r.elsewhere }) : t("addr.none")}</div>`;
         return;
       }
       results.innerHTML = r.results.map((x, i) => `<button type="button" data-i="${i}">${esc(x.address)}</button>`).join("");
@@ -652,7 +657,7 @@ function addressSearch(input, button, results, onPick) {
         results.innerHTML = ""; input.value = x.address;
         onPick({ lat: x.lat, lon: x.lon });
       });
-    } catch { results.innerHTML = `<div class="f err">node niet bereikbaar</div>`; }
+    } catch { results.innerHTML = `<div class="f err">${t("error.unreachable")}</div>`; }
     finally { button.disabled = false; }
   };
   button.onclick = go;
@@ -668,9 +673,9 @@ function pickLocation(current, label) {
   $("lm-ok").disabled = !lmChoice;
   $("lm-out").dataset.loc = "";
   $("lm-addr").value = ""; $("lm-addr-res").innerHTML = "";
-  $("lm-out").textContent = lmChoice ? coords(lmChoice) : "nog niets";
+  $("lm-out").textContent = lmChoice ? coords(lmChoice) : t("loc.none_yet");
   dlg.showModal();
-  if (!HAS_MAP) { $("lm-map").innerHTML = '<p style="padding:20px;color:var(--mute)">Kaart niet beschikbaar.</p>'; }
+  if (!HAS_MAP) { $("lm-map").innerHTML = '<p style="padding:20px;color:var(--mute)">' + t("loc.no_map") + '</p>'; }
   else {
     if (!lmMap) {
       lmMap = new maplibregl.Map({ container: "lm-map", style: mapStyle(), center: [5.3, 51.65], zoom: 11, attributionControl: { compact: true } });
@@ -733,11 +738,11 @@ function setAddPin(loc) {
   checkLoc(pin, $("s-pin"));
 }
 $("s-pick").onclick = async () => {
-  const loc = await pickLocation(pin, $("s-url").value.trim() || "nieuwe website");
+  const loc = await pickLocation(pin, $("s-url").value.trim() || t("sites.new_site"));
   if (loc !== undefined) setAddPin(loc);
 };
 $("s-pin-clear").onclick = () => setAddPin(null);
-function setPin() { pin = null; $("s-pin").dataset.loc = ""; $("s-pin").textContent = "het hele gebied";
+function setPin() { pin = null; $("s-pin").dataset.loc = ""; $("s-pin").textContent = t("loc.whole_area");
   $("s-pin-clear").hidden = true; }
 
 let sitesTimer = null;
@@ -757,7 +762,7 @@ async function loadSites() {
     const firstShow = $("voorstellen").hidden;
     $("voorstellen").hidden = false;  // a crawl node: visitors can propose a website
     if (firstShow && location.hash === "#voorstellen") { $("voorstellen").scrollIntoView({ block: "start" }); $("p-url").focus(); }
-  } catch { $("s-list").innerHTML = `<div class="f err">node niet bereikbaar</div>`; }
+  } catch { $("s-list").innerHTML = `<div class="f err">${t("error.unreachable")}</div>`; }
   finally {
     if (want === region) sitesTimer = setTimeout(loadSites, busy ? 2000 : 10000);
   }
@@ -765,17 +770,20 @@ async function loadSites() {
 
 function ago(iso) {
   const d = Math.round((new Date(new Date().toDateString()) - new Date(new Date(iso.slice(0, 10)).toDateString())) / 864e5);
-  return d <= 0 ? "vandaag" : d === 1 ? "gisteren" : d < 14 ? `${d} dagen geleden` : d < 60 ? `${Math.round(d / 7)} weken geleden` : "";
+  return d <= 0 ? t("ago.today") : d === 1 ? t("ago.yesterday") : d < 14 ? t("ago.days", { n: d }) : d < 60 ? t("ago.weeks", { n: Math.round(d / 7) }) : "";
 }
 
-const STATE_NL = { alias: "alias", done: "klaar", crawling: "bezig", queued: "in wachtrij", error: "fout",
-  interrupted: "onderbroken", cancelled: "geannuleerd", new: "nieuw" };
+const STATE_NL = { alias: t("site.state.alias"), done: t("site.state.done"), crawling: t("site.state.crawling"),
+  queued: t("site.state.queued"), error: t("site.state.error"), interrupted: t("site.state.interrupted"),
+  cancelled: t("site.state.cancelled"), new: t("site.state.new") };
 
 // ---------------------------------------------------------------- status (aggregator nodes)
 // The tree below this node, checked live by the node on every load: each crawl node is asked now.
-const ST = { up: ["online", "ok"], down: ["offline", "bad"], unknown: ["nooit gezien", "off"], loop: ["lus", "bad"] };
-const errNl = e => /timeout/i.test(e) ? "geen antwoord op tijd" : /Connect/i.test(e) ? "geen verbinding" : "fout van de node";
-const secsAgo = s => s < 90 ? `${Math.round(s)} s geleden` : s < 5400 ? `${Math.round(s / 60)} min geleden` : `${Math.round(s / 3600)} uur geleden`;
+const ST = { up: [t("status.state.up"), "ok"], down: [t("status.state.down"), "bad"], unknown: [t("status.state.unknown"), "off"],
+  loop: [t("status.state.loop"), "bad"] };
+const errNl = e => /timeout/i.test(e) ? t("status.error.timeout") : /Connect/i.test(e) ? t("status.error.connect") : t("status.error.other");
+const secsAgo = s => s < 90 ? t("status.ago.s", { n: Math.round(s) }) : s < 5400 ? t("status.ago.min", { n: Math.round(s / 60) })
+  : t("status.ago.h", { n: Math.round(s / 3600) });
 const crawlNodes = n => n.role === "aggregator" ? (n.children || []).flatMap(crawlNodes) : [n];
 let statusTimer = null, statusTree = null;
 
@@ -788,7 +796,7 @@ async function loadStatus() {
     if (statusTree.role === "aggregator") renderRequests((await (await fetch("/children")).json()).requests || []);
     else $("st-req").hidden = true;
     loadMissed();
-  } catch { $("st-tree").innerHTML = `<div class="f err">node niet bereikbaar</div>`; }
+  } catch { $("st-tree").innerHTML = `<div class="f err">${t("error.unreachable")}</div>`; }
   statusTimer = setTimeout(loadStatus, 5000);
 }
 
@@ -798,40 +806,40 @@ function statusRow(n, depth) {
   const kids = agg ? crawlNodes(n) : [];
   const facts = [
     esc(n.id),
-    agg ? `${kids.filter(k => k.status === "up").length} van ${kids.length} nodes online`
-        : n.status === "up" ? `${n.docs} documenten` : null,
+    agg ? t("status.nodes_online", { up: kids.filter(k => k.status === "up").length, total: kids.length })
+        : n.status === "up" ? t("status.docs", { n: n.docs }) : null,
     n.status === "up" && n.ms != null ? `${Math.round(n.ms)} ms` : null,
-    !agg && n.status === "up" && n.url ? `<a href="${esc(n.url)}/?view=sites" target="_blank" rel="noopener">sites beheren ↗</a>` : null,
-    n.url ? esc(n.url) : "geen adres bekend",
+    !agg && n.status === "up" && n.url ? `<a href="${esc(n.url)}/?view=sites" target="_blank" rel="noopener">${t("status.manage_sites")}</a>` : null,
+    n.url ? esc(n.url) : t("status.no_address"),
     n.status === "down" ? errNl(n.error || "") : null,
-    n.status !== "up" && n.last_seen_s != null ? `laatst gezien ${secsAgo(n.last_seen_s)}` : null,
+    n.status !== "up" && n.last_seen_s != null ? t("status.last_seen", { ago: secsAgo(n.last_seen_s) }) : null,
   ].filter(Boolean).join(" · ");
   const c = n.contact || {};
   const who = [c.name, c.organisation].filter(Boolean).map(esc).join(", ");
   const reach = [c.email ? `<a href="mailto:${esc(c.email)}">${esc(c.email)}</a>` : null, c.phone ? esc(c.phone) : null].filter(Boolean).join(" · ");
-  const contact = n.status === "up" ? (who || reach ? `<div class="f">Beheer: ${[who, reach].filter(Boolean).join(" · ")}</div>`
-                                                     : `<div class="f">Geen contactgegevens ingevuld</div>`) : "";
+  const contact = n.status === "up" ? (who || reach ? `<div class="f">${t("status.contact", { who: [who, reach].filter(Boolean).join(" · ") })}</div>`
+                                                     : `<div class="f">${t("status.no_contact")}</div>`) : "";
   const acts = depth === 1 ? `<div class="acts admin">
-      <button class="sec" data-edit="${esc(n.id)}">Wijzigen</button>
-      <button class="sec danger" data-del="${esc(n.id)}">Verwijderen</button></div>` : "";
+      <button class="sec" data-edit="${esc(n.id)}">${t("common.change")}</button>
+      <button class="sec danger" data-del="${esc(n.id)}">${t("common.remove")}</button></div>` : "";
   return `<div class="strow" style="--d:${depth - 1}"><span class="sdot ${cls}"></span>
       <div class="sbody"><div class="t">${n.url && n.status === "up" ? `<a href="${esc(n.url)}/" target="_blank" rel="noopener">${esc(n.name || n.id)}</a>` : esc(n.name || n.id)} <span class="state ${esc(n.status)}">${label}</span>
-        <span class="kind">${agg ? "regio" : isCrawlRole(n.role) ? "node" : ""}</span></div>
+        <span class="kind">${agg ? t("status.kind.region") : isCrawlRole(n.role) ? t("status.kind.node") : ""}</span></div>
         <div class="f">${facts}</div>${contact}</div>${acts}</div>` +
     (n.children || []).map(c => statusRow(c, depth + 1)).join("");
 }
 
-function renderStatus(t) {
-  $("st-title").textContent = `Status · ${t.name}`;
-  if (t.role !== "aggregator") {
-    $("st-sum").innerHTML = "Dit is een node met een eigen index: hij crawlt zelf en heeft geen regio’s onder zich.";
+function renderStatus(tree) {
+  $("st-title").textContent = t("status.title", { name: tree.name });
+  if (tree.role !== "aggregator") {
+    $("st-sum").innerHTML = t("status.crawl_node");
     $("st-tree").innerHTML = ""; $("c-form").hidden = true; return;
   }
   $("c-form").hidden = false;
-  const all = crawlNodes(t), up = all.filter(n => n.status === "up").length;
-  $("st-sum").innerHTML = `<b>${up}</b> van ${all.length} nodes online`;
-  $("st-tree").innerHTML = (t.children || []).map(c => statusRow(c, 1)).join("") ||
-    `<div class="f">Nog geen regio’s onder ${esc(t.name)}.</div>`;
+  const all = crawlNodes(tree), up = all.filter(n => n.status === "up").length;
+  $("st-sum").innerHTML = t("status.summary", { up, total: all.length });
+  $("st-tree").innerHTML = (tree.children || []).map(c => statusRow(c, 1)).join("") ||
+    `<div class="f">${t("status.no_children", { name: esc(tree.name) })}</div>`;
   $("st-tree").querySelectorAll("[data-edit]").forEach(b => b.onclick = () => editChild(b.dataset.edit));
   $("st-tree").querySelectorAll("[data-del]").forEach(b => b.onclick = () => removeChild(b.dataset.del));
 }
@@ -842,31 +850,31 @@ async function loadMissed() {
   if (!res.ok) { $("st-missed").hidden = true; return; }
   const m = await res.json();
   $("st-missed").hidden = false;
-  const times = n => n === 1 ? "1 keer" : `${n} keer`;
+  const times = n => tn("missed.times", n);
   $("st-missed-list").innerHTML = m.queries.map(q => {
-    const facts = [q.zero === q.searches ? `${times(q.zero)} niets gevonden`
-                   : `${times(q.searches)} gezocht, ${q.zero ? times(q.zero) + " niets gevonden" : "steeds minder dan " + m.few + " resultaten"}`,
-                   q.next.length ? "daarna: " + q.next.map(x => `<a href="${esc(searchUrl(x.query, ""))}">${esc(x.query)}</a>${x.times > 1 ? ` (${x.times}×)` : ""}`).join(", ") : null];
+    const facts = [q.zero === q.searches ? t("missed.zero", { times: times(q.zero) })
+                   : t("missed.searched", { times: times(q.searches), detail: q.zero ? t("missed.zero", { times: times(q.zero) }) : t("missed.few", { few: m.few }) }),
+                   q.next.length ? t("missed.next", { list: q.next.map(x => `<a href="${esc(searchUrl(x.query, ""))}">${esc(x.query)}</a>${x.times > 1 ? ` (${x.times}×)` : ""}`).join(", ") }) : null];
     return `<div class="strow"><div class="sbody"><div class="t"><a href="${esc(searchUrl(q.query, ""))}">${esc(q.query)}</a></div>
       <div class="f">${facts.filter(Boolean).join(" · ")}</div></div></div>`;
-  }).join("") || `<div class="f">De afgelopen ${m.days} dagen vond elke zoekopdracht hier genoeg.</div>`;
+  }).join("") || `<div class="f">${t("missed.none", { days: m.days })}</div>`;
 }
 
 function renderRequests(reqs) {
   $("st-req").hidden = !reqs.length;
   $("st-req-list").innerHTML = reqs.map(r => `<div class="req"><div class="sbody">
-      <div class="t">${esc(r.name)} <span class="kind">${r.role === "aggregator" ? "regio" : "node"}</span></div>
+      <div class="t">${esc(r.name)} <span class="kind">${r.role === "aggregator" ? t("status.kind.region") : t("status.kind.node")}</span></div>
       <div class="f">${esc(r.id)} · <a href="${esc(r.url)}/" target="_blank" rel="noopener">${esc(r.url)}</a></div></div>
-      <button class="btn admin" data-admit="${esc(r.id)}">Toevoegen</button>
-      <button class="sec danger admin" data-decline="${esc(r.id)}">Weigeren</button></div>`).join("");
+      <button class="btn admin" data-admit="${esc(r.id)}">${t("common.add")}</button>
+      <button class="sec danger admin" data-decline="${esc(r.id)}">${t("requests.decline")}</button></div>`).join("");
   $("st-req-list").querySelectorAll("[data-admit]").forEach(b => b.onclick = async () => {
     const res = await fetch("/children", { method: "POST", headers: { "content-type": "application/json" },
                                            body: JSON.stringify({ id: b.dataset.admit }) });
-    cmsg(res.ok ? `${b.dataset.admit} toegevoegd aan ${selfName}.` : errText(await res.json()), res.ok ? "ok" : "err");
+    cmsg(res.ok ? t("children.added", { id: b.dataset.admit, name: selfName }) : errText(await res.json()), res.ok ? "ok" : "err");
     loadStatus();
   });
   $("st-req-list").querySelectorAll("[data-decline]").forEach(b => b.onclick = async () => {
-    if (!confirm(`De aanmelding van ${b.dataset.decline} weigeren? Hij kan later nog via Regio toevoegen worden opgenomen.`)) return;
+    if (!confirm(t("requests.decline.confirm", { id: b.dataset.decline }))) return;
     await fetch(`/children/${encodeURIComponent(b.dataset.decline)}/decline`, { method: "POST" });
     loadStatus();
   });
@@ -878,20 +886,20 @@ async function editChild(id) {
   if (!c) return;
   $("c-id").value = c.id; $("c-id").readOnly = true;
   $("c-name").value = c.name || ""; $("c-url").value = c.url || ""; derivedHint();
-  $("c-title").textContent = `${c.display_name} wijzigen`; $("c-save").textContent = "Opslaan"; $("c-cancel").hidden = false;
+  $("c-title").textContent = t("children.edit_title", { name: c.display_name }); $("c-save").textContent = t("common.save"); $("c-cancel").hidden = false;
   $("c-form").scrollIntoView({ behavior: "smooth", block: "center" });
 }
 function resetChildForm() {
   ["c-id", "c-name", "c-url"].forEach(id => $(id).value = ""); $("c-id").readOnly = false; derivedHint();
-  $("c-title").textContent = "Regio toevoegen"; $("c-save").textContent = "Toevoegen"; $("c-cancel").hidden = true;
+  $("c-title").textContent = t("children.add_title"); $("c-save").textContent = t("common.add"); $("c-cancel").hidden = true;
 }
 $("c-cancel").onclick = resetChildForm;
 async function removeChild(id) {
   const n = statusTree?.children?.find(c => c.id === id);
-  if (!confirm(`${n?.name || id} verwijderen uit ${selfName}?\nDe node zelf en zijn gegevens blijven bestaan; hij wordt alleen niet meer gevraagd.`)) return;
+  if (!confirm(t("children.remove.confirm", { name: n?.name || id, parent: selfName }))) return;
   const res = await fetch(`/children/${encodeURIComponent(id)}`, { method: "DELETE" });
   const r = await res.json();
-  if (!res.ok) cmsg(errText(r), "err"); else cmsg(`${n?.name || id} verwijderd.`, "ok");
+  if (!res.ok) cmsg(errText(r), "err"); else cmsg(t("children.removed", { name: n?.name || id }), "ok");
   loadStatus();
 }
 $("c-form").addEventListener("submit", async ev => {
@@ -903,9 +911,9 @@ $("c-form").addEventListener("submit", async ev => {
     const res = await fetch("/children", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const r = await res.json();
     if (!res.ok) { cmsg(errText(r), "err"); return; }
-    cmsg(editing ? `${r.id} opgeslagen.` : `${r.id} toegevoegd aan ${selfName}.`, "ok");
+    cmsg(editing ? t("children.saved", { id: r.id }) : t("children.added", { id: r.id, name: selfName }), "ok");
     resetChildForm(); loadStatus();
-  } catch { cmsg("node niet bereikbaar", "err"); }
+  } catch { cmsg(t("error.unreachable"), "err"); }
   finally { $("c-save").disabled = false; }
 });
 document.addEventListener("click", ev => {
@@ -916,30 +924,30 @@ document.addEventListener("click", ev => {
 // The crawl list of this crawl node: one list, every entry alike
 let editing = null;  // id of the entry whose edit form is open
 // where an entry is: its pin, its own address (found on its pages), or the whole region
-const sitePlace = s => s.pinned ? `speld op ${s.lat.toFixed(4)}, ${s.lon.toFixed(4)}`
-  : s.address && s.lat != null ? `adres van de website: ${s.address}`
-  : s.lat != null ? `adres van de website (${s.lat.toFixed(4)}, ${s.lon.toFixed(4)})` : "het hele gebied";
+const sitePlace = s => s.pinned ? t("site.place.pin", { lat: s.lat.toFixed(4), lon: s.lon.toFixed(4) })
+  : s.address && s.lat != null ? t("site.place.address", { address: s.address })
+  : s.lat != null ? t("site.place.address_coords", { lat: s.lat.toFixed(4), lon: s.lon.toFixed(4) }) : t("loc.whole_area");
 // website types (sitetypes.py): they steer the crawl and are shown with every result
 const SITE_TYPES = {
-  overheid: ["Overheid", "gemeente, provincie, waterschap: veel pagina’s, elke week"],
-  bedrijf: ["Bedrijf", "winkel of bedrijf: een paar pagina’s, elke maand"],
-  vereniging: ["Vereniging", "club of stichting: nieuws en agenda eerst, elke week"],
-  nieuws: ["Nieuws", "nieuwssite: artikelen eerst, elke dag"],
-  evenementen: ["Evenementen", "agenda: evenementen eerst, elke dag"],
-  persoonlijk: ["Persoonlijk", "persoonlijke site of blog: een paar pagina’s, elke maand"],
+  overheid: [t("sitetype.overheid"), t("sitetype.overheid.help")],
+  bedrijf: [t("sitetype.bedrijf"), t("sitetype.bedrijf.help")],
+  vereniging: [t("sitetype.vereniging"), t("sitetype.vereniging.help")],
+  nieuws: [t("sitetype.nieuws"), t("sitetype.nieuws.help")],
+  evenementen: [t("sitetype.evenementen"), t("sitetype.evenementen.help")],
+  persoonlijk: [t("sitetype.persoonlijk"), t("sitetype.persoonlijk.help")],
 };
 const typeChips = (name, chosen = []) => Object.entries(SITE_TYPES).map(([k, [label, help]]) =>
   `<label class="tchip" title="${esc(help)}"><input type="checkbox" name="${name}" value="${k}" ${chosen.includes(k) ? "checked" : ""}>${label}</label>`).join("");
 const typeBadges = types => (types || []).map(t => `<span class="stype" title="${esc(SITE_TYPES[t]?.[1] || "")}">${esc(SITE_TYPES[t]?.[0] || t)}</span>`).join("");
 const checkedTypes = root => [...root.querySelectorAll('input[name="type"]:checked')].map(i => i.value);
-const everyNl = h => !h ? null : h <= 24 ? "elke dag" : h <= 24 * 7 ? "elke week" : "elke maand";
+const everyNl = h => !h ? null : h <= 24 ? t("site.every.day") : h <= 24 * 7 ? t("site.every.week") : t("site.every.month");
 $("s-types").innerHTML = typeChips("type");
 // a source is local (the whole website belongs to the region) or general (nos.nl: only its articles about the region)
 const KIND_HINT = {
-  local: "Een website uit of over dit gebied: de hele website wordt gelezen en elke pagina hoort bij het gebied. Links naar andere websites worden niet gevolgd, maar als voorstel bewaard.",
-  general: "Een website over het hele land of de regio (nos.nl, bd.nl): hij wordt niet doorzocht. Alleen artikelen over de plaatsen in dit gebied worden opgezocht via zijn nieuws-sitemap, zijn feed en een eventuele pagina voor dit gebied.",
+  local: t("sites.kind_hint.local"),
+  general: t("sites.kind_hint.general"),
 };
-const SCOPE_HINT = { local: "padvoorvoegsel, bijv. /nieuws", general: "pagina voor dit gebied, bijv. /lokaal/vught" };
+const SCOPE_HINT = { local: t("sites.scope_hint.local"), general: t("sites.scope_hint.general") };
 function showKind() {
   const k = document.querySelector('input[name="s-kind"]:checked').value;
   $("s-kind-hint").textContent = KIND_HINT[k];
@@ -953,15 +961,15 @@ showKind();
 function sameText(host, o) {
   const other = `<a data-same="${esc(o.host)}">${esc(o.name)}</a>`;
   const plain = host.replace(/^www\./, "").split("/")[0];
-  return o.how === "redirects" ? `Zelfde website als ${other}: ${esc(plain)} stuurt door naar ${esc(o.host)}, dus alleen die wordt geïndexeerd.<span class="admin"> Deze kan uit de lijst.</span>`
-    : o.how === "redirected" ? `Zelfde website als ${other}, dat hierheen doorstuurt.`
-    : `Zelfde website als ${other}.`;
+  return o.how === "redirects" ? t("site.same.redirects", { other, plain: esc(plain), host: esc(o.host) }) + `<span class="admin"> ${t("site.same.removable")}</span>`
+    : o.how === "redirected" ? t("site.same.redirected", { other })
+    : t("site.same.plain", { other });
 }
 // the other addresses of this website that are not in the list themselves (bezoekvught.nl → visitvught.nl)
 function alsoAt(s) {
   const listed = new Set(lastSites.map(x => x.host));
   const hosts = (s.redirected_from || []).filter(h => !listed.has(h));
-  return hosts.length ? `<div class="full also">Ook bereikbaar als ${hosts.map(esc).join(", ")}: ${hosts.length === 1 ? "stuurt" : "sturen"} hierheen door.</div>` : "";
+  return hosts.length ? `<div class="full also">${tn("site.also", hosts.length, { hosts: hosts.map(esc).join(", ") })}</div>` : "";
 }
 function siteRow(s) {
   const place = sitePlace(s);
@@ -971,51 +979,52 @@ function siteRow(s) {
   const running = s.state === "crawling" || s.state === "queued";
   const form = editing === s.id ? `<form class="sedit">
       <div class="sedit-grid">
-        <fieldset><legend>Algemeen</legend>
-          <label class="fld">Naam<input type="text" name="name" placeholder="${esc(host)}" value="${esc(s.name || "")}"></label>
-          <div class="fld">Soort website<div class="tpick">${typeChips("type", s.types)}</div></div>
+        <fieldset><legend>${t("site.form.general")}</legend>
+          <label class="fld">${t("site.form.name")}<input type="text" name="name" placeholder="${esc(host)}" value="${esc(s.name || "")}"></label>
+          <div class="fld">${t("site.form.types")}<div class="tpick">${typeChips("type", s.types)}</div></div>
           <div class="row">
-            <label class="fld">Max. pagina’s<input type="number" name="max_pages" min="1" max="5000" placeholder="${s.profile?.max_pages || 50} (uit het type)" value="${s.max_pages || ""}"></label>
-            <label class="fld">${s.local === false ? "Pagina voor dit gebied" : "Alleen pad"}<input type="text" name="scope" placeholder="${s.local === false ? "bijv. /lokaal/vught" : "bijv. /nieuws"}" value="${esc(s.scope || "")}"></label>
+            <label class="fld">${t("site.form.max_pages")}<input type="number" name="max_pages" min="1" max="5000" placeholder="${t("site.form.max_pages.placeholder", { n: s.profile?.max_pages || 50 })}" value="${s.max_pages || ""}"></label>
+            <label class="fld">${s.local === false ? t("site.form.scope.general") : t("site.form.scope.local")}<input type="text" name="scope" placeholder="${s.local === false ? t("site.form.scope.general.placeholder") : t("site.form.scope.local.placeholder")}" value="${esc(s.scope || "")}"></label>
           </div>
-          <div class="fld">Bron<div class="tpick">
-            <label class="tchip"><input type="radio" name="kind" value="local" ${s.local === false ? "" : "checked"}>Lokale website</label>
-            <label class="tchip"><input type="radio" name="kind" value="general" ${s.local === false ? "checked" : ""}>Algemene website</label></div></div>
-          <div class="hint">Lokaal: de hele website hoort bij het gebied. Algemeen: alleen artikelen over de plaatsen in het gebied, opgezocht via sitemap, feed en de pagina voor dit gebied.</div>
+          <div class="fld">${t("site.form.source")}<div class="tpick">
+            <label class="tchip"><input type="radio" name="kind" value="local" ${s.local === false ? "" : "checked"}>${t("site.form.source.local")}</label>
+            <label class="tchip"><input type="radio" name="kind" value="general" ${s.local === false ? "checked" : ""}>${t("site.form.source.general")}</label></div></div>
+          <div class="hint">${t("site.form.source.hint")}</div>
         </fieldset>
-        <fieldset><legend>Locatie</legend>
+        <fieldset><legend>${t("site.form.location")}</legend>
           <div class="pin"><b class="where-out">${place}</b></div>
-          <div class="acts"><button type="button" class="sec" data-act="pick">Locatie kiezen…</button>
-            <button type="button" class="sec" data-act="nofix">Geen vaste plek</button></div>
-          <div class="hint">Zonder vaste plek: het adres dat de website zelf noemt, anders het hele gebied.</div>
+          <div class="acts"><button type="button" class="sec" data-act="pick">${t("site.form.pick")}</button>
+            <button type="button" class="sec" data-act="nofix">${t("site.form.nofix")}</button></div>
+          <div class="hint">${t("site.form.nofix.hint")}</div>
         </fieldset>
       </div>
-      <div class="acts"><button class="btn">Opslaan</button><button type="button" class="sec" data-act="cancel">Annuleren</button></div>
+      <div class="acts"><button class="btn">${t("common.save")}</button><button type="button" class="sec" data-act="cancel">${t("common.cancel")}</button></div>
     </form>` : "";
   const pages = s.state === "crawling" && st ? `${st.indexed} <span class="c-mute">/ ${st.fetched}</span>` : `${s.doc_count}`;
   const settings = [
-    s.local === false ? "algemeen: alleen artikelen over het gebied" : "lokaal" + (s.pinned ? " · speld" : s.lat != null ? " · adres" : " · hele gebied"),
-    s.scope ? (s.local === false ? `pagina ${esc(s.scope)}` : `alleen ${esc(s.scope)}`) : null,
-    `max. ${s.max_pages || s.profile?.max_pages || 50}`,
-    everyNl(s.profile?.every_h) ? `${everyNl(s.profile.every_h)} opnieuw` : null,
+    s.local === false ? t("site.settings.general")
+      : t("site.settings.local") + " · " + (s.pinned ? t("site.settings.pin") : s.lat != null ? t("site.settings.address") : t("site.settings.whole_area")),
+    s.scope ? (s.local === false ? t("site.settings.scope_page", { scope: esc(s.scope) }) : t("site.settings.scope_only", { scope: esc(s.scope) })) : null,
+    t("site.settings.max", { n: s.max_pages || s.profile?.max_pages || 50 }),
+    everyNl(s.profile?.every_h) ? t("site.settings.every", { every: everyNl(s.profile.every_h) }) : null,
   ].filter(Boolean).join(" · ");
   const look = s.last_stats?.lookup;
   const where = s.local === false
-    ? "algemene website: alleen artikelen over de plaatsen in het gebied" +
-      (look ? ` · laatste keer ${look.seen} artikelen bekeken, ${look.candidates} opgehaald` : "")
+    ? t("site.where.general") +
+      (look ? " · " + t("site.where.lookup", { seen: look.seen, candidates: look.candidates }) : "")
     : place;
   return `<div class="srow site" data-id="${esc(s.id)}">
     <div class="c-name"><div class="t" title="${esc(s.name || host)}">${esc(s.name || host)}</div>
       <div class="u"><a href="${esc(s.url)}" target="_blank" rel="noopener" title="${esc(s.url)}">${esc(host)}</a></div>
       ${s.types?.length ? `<div>${typeBadges(s.types)}</div>` : ""}</div>
     <div><span class="state ${esc(s.state)}">${esc(STATE_NL[s.state] || s.state)}</span></div>
-    <div class="c-num" title="pagina’s geïndexeerd">${pages}</div>
-    <div class="c-when c-mute">${when && s.state !== "crawling" ? when : s.state === "crawling" ? "bezig…" : "nog niet"}</div>
+    <div class="c-num" title="${t("site.pages.title")}">${pages}</div>
+    <div class="c-when c-mute">${when && s.state !== "crawling" ? when : s.state === "crawling" ? t("site.when.crawling") : t("site.when.never")}</div>
     <div class="c-set c-mute" title="${esc(where)}">${settings}</div>
     ${form ? "<div></div>" : `<div class="acts admin">
-      ${s.alias_of ? "" : `<button class="sec" data-act="crawl" ${running ? "disabled" : ""}>${s.last_crawl || s.doc_count ? "Opnieuw indexeren" : "Indexeren"}</button>`}
-      <button class="sec" data-act="edit">Bewerken</button>
-      <button class="sec danger" data-act="remove">Verwijderen</button>
+      ${s.alias_of ? "" : `<button class="sec" data-act="crawl" ${running ? "disabled" : ""}>${s.last_crawl || s.doc_count ? t("site.reindex") : t("site.index")}</button>`}
+      <button class="sec" data-act="edit">${t("site.edit")}</button>
+      <button class="sec danger" data-act="remove">${t("common.remove")}</button>
     </div>`}
     ${s.error ? `<div class="full err">${esc(s.error)}</div>` : ""}
     ${s.notice && !s.error ? `<div class="full f">${esc(s.notice)}</div>` : ""}
@@ -1051,7 +1060,7 @@ function sortList(name, items) {
 }
 function th(name, key, label) {
   const L = LISTS[name], on = L.sort === key;
-  return `<button class="th${on ? " on" : ""}" data-list="${name}" data-sort="${key}" title="sorteren op ${esc(label.toLowerCase())}">${esc(label)}${on ? (L.dir > 0 ? " ▲" : " ▼") : ""}</button>`;
+  return `<button class="th${on ? " on" : ""}" data-list="${name}" data-sort="${key}" title="${t("list.sort_by", { label: esc(label.toLowerCase()) })}">${esc(label)}${on ? (L.dir > 0 ? " ▲" : " ▼") : ""}</button>`;
 }
 function inPages(name, items) {
   const L = LISTS[name], pages = Math.max(1, Math.ceil(items.length / L.size));
@@ -1070,48 +1079,48 @@ function pager(name, page, pages, from, to, total) {
     if (i === 0 || i === pages - 1 || Math.abs(i - page) <= 1) nums.push(i);
     else if (nums.at(-1) !== "…") nums.push("…");
   return `<div class="spager">
-    <button class="sec" data-list="${name}" data-page="${page - 1}" ${page === 0 ? "disabled" : ""}>‹ Vorige</button>
+    <button class="sec" data-list="${name}" data-page="${page - 1}" ${page === 0 ? "disabled" : ""}>${t("pager.prev")}</button>
     ${nums.map(i => i === "…" ? `<span class="gap">…</span>`
       : `<button class="sec${i === page ? " on" : ""}" data-list="${name}" data-page="${i}" ${i === page ? 'aria-current="page"' : ""}>${i + 1}</button>`).join("")}
-    <button class="sec" data-list="${name}" data-page="${page + 1}" ${page >= pages - 1 ? "disabled" : ""}>Volgende ›</button>
-    <span class="f">${from}–${to} van ${total}</span>
-    <label class="f">per pagina <select class="psize" data-list="${name}">${[10, 20, 50, 100].map(n => `<option ${n === LISTS[name].size ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+    <button class="sec" data-list="${name}" data-page="${page + 1}" ${page >= pages - 1 ? "disabled" : ""}>${t("pager.next")}</button>
+    <span class="f">${t("pager.range", { from, to, total })}</span>
+    <label class="f">${t("pager.per_page")} <select class="psize" data-list="${name}">${[10, 20, 50, 100].map(n => `<option ${n === LISTS[name].size ? "selected" : ""}>${n}</option>`).join("")}</select></label>
   </div>`;
 }
 function suggRow(x) {
   const v = x.visitor;
-  const from = [v ? (v.times > 1 ? `bezoekers (${v.times}×)` : "een bezoeker") : "", ...x.from].filter(Boolean).join(", ");
+  const from = [v ? (v.times > 1 ? t("sugg.from.visitors", { n: v.times }) : t("sugg.from.visitor")) : "", ...x.from].filter(Boolean).join(", ");
   const notes = (v?.notes || []).map(n => `<div class="vnote">“${esc(n)}”</div>`).join("");
   return `<div class="srow site">
     <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(v?.name || x.host)}</a></div>
       ${v?.name ? `<div class="vnote">${esc(x.host)}</div>` : ""}${notes}</div>
     <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
     <div class="c-num">${x.links}</div>
-    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}" data-name="${esc(v?.name || "")}">Toevoegen…</button>
-      <button class="sec" data-dismiss="${esc(x.host)}">Negeren</button></div>
+    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}" data-name="${esc(v?.name || "")}">${t("sugg.add")}</button>
+      <button class="sec" data-dismiss="${esc(x.host)}">${t("sugg.dismiss")}</button></div>
   </div>`;
 }
 // how often visitors proposed it, and their notes (Voorgestelde websites, Genegeerd, Uitgesloten)
-const wanted = v => v ? `<div class="vnote">${v.times === 1 ? "1 keer" : v.times + " keer"} voorgesteld door bezoekers</div>` +
+const wanted = v => v ? `<div class="vnote">${tn("sugg.wanted", v.times)}</div>` +
   (v.notes || []).map(n => `<div class="vnote">“${esc(n)}”</div>`).join("") : "";
 function disRow(x) {
   // dismissed before the links were kept: known again after the next crawl of the sites linking to it
-  const from = x.from.join(", ") || (x.links ? "" : "nog onbekend: volgt na de volgende crawl");
+  const from = x.from.join(", ") || (x.links ? "" : t("dismissed.from_unknown"));
   return `<div class="srow site">
     <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.host)}</a></div>${wanted(x.visitor)}</div>
     <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
     <div class="c-num">${x.links || ""}</div>
-    <div class="acts admin"><button class="sec" data-undismiss="${esc(x.host)}">Terugzetten</button></div>
+    <div class="acts admin"><button class="sec" data-undismiss="${esc(x.host)}">${t("dismissed.restore")}</button></div>
   </div>`;
 }
 function exRow(e) {
   const at = e.at ? new Date(e.at * 1000).toLocaleString(LOCALE, { dateStyle: "short", timeStyle: "short" }) : "";
   return `<div class="srow site">
     <div class="c-name"><div class="t">${esc(e.name || e.url.replace(/^https?:\/\//, ""))}</div>${wanted(e.visitor)}</div>
-    <div class="c-mute c-clip" title="${esc(e.url)}">${esc(e.url)}${e.scope ? " · alleen " + esc(e.scope) : ""}</div>
+    <div class="c-mute c-clip" title="${esc(e.url)}">${esc(e.url)}${e.scope ? " · " + t("site.settings.scope_only", { scope: esc(e.scope) }) : ""}</div>
     <div class="c-mute">${esc(at)}</div>
-    <div class="acts admin"><button class="sec" data-include="${esc(e.url)}">Weer toestaan</button>
-      <button class="sec danger" data-forget="${esc(e.url)}">Definitief verwijderen</button></div>
+    <div class="acts admin"><button class="sec" data-include="${esc(e.url)}">${t("excluded.include")}</button>
+      <button class="sec danger" data-forget="${esc(e.url)}">${t("excluded.forget")}</button></div>
   </div>`;
 }
 
@@ -1134,30 +1143,29 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   $("s-tabs").hidden = false;  // the other tabs are for managing (.manage): always there, also when empty
   for (const n in LISTS) $("t-" + n).textContent = q ? `${lists[n].length}/${totals[n]}` : totals[n] || "";
   document.querySelectorAll("#s-tabs a").forEach(a => a.classList.toggle("on", a.dataset.tab === siteTab));
-  const shown = lists[siteTab], noun = { sites: "website", sugg: "voorgestelde website", dis: "genegeerde website", ex: "uitgesloten website" }[siteTab];
+  const shown = lists[siteTab];  // sites.{count,filtered,empty,not_found}.{sites,sugg,dis,ex}
   const count = totals[siteTab];
-  $("s-count").textContent = q ? `${shown.length} van ${count} ${noun}s` : `${count} ${noun}${count === 1 ? "" : "s"}`;
+  $("s-count").textContent = q ? t(`sites.filtered.${siteTab}`, { shown: shown.length, total: count }) : tn(`sites.count.${siteTab}`, count);
   $("s-all").hidden = siteTab !== "sites" || !sites.length; $("s-all").disabled = busy === sites.length;
-  $("s-busy").textContent = siteTab === "sites" && busy ? `${busy} bezig` : "";
+  $("s-busy").textContent = siteTab === "sites" && busy ? t("sites.busy", { n: busy }) : "";
   const { slice, pager: pg } = inPages(siteTab, sortList(siteTab, shown));
-  const empty = !count ? `<div class="f">${{ sites: "Nog geen websites in de lijst.", sugg: "Geen voorgestelde websites.",
-                                             dis: "Geen genegeerde websites.", ex: "Geen uitgesloten websites." }[siteTab]}</div>`
-    : !shown.length ? `<div class="f">Geen ${noun}s gevonden voor “${esc(q)}”.</div>` : "";
+  const empty = !count ? `<div class="f">${t(`sites.empty.${siteTab}`)}</div>`
+    : !shown.length ? `<div class="f">${t(`sites.not_found.${siteTab}`, { q: esc(q) })}</div>` : "";
   let html;
   if (siteTab === "sites") {
-    const head = `<div class="stable-head">${th("sites", "name", "Website")}${th("sites", "state", "Status")}${th("sites", "pages", "Pagina’s")}${th("sites", "crawled", "Geïndexeerd")}${th("sites", "settings", "Instellingen")}<div></div></div>`;
+    const head = `<div class="stable-head">${th("sites", "name", t("list.col.website"))}${th("sites", "state", t("list.col.status"))}${th("sites", "pages", t("list.col.pages"))}${th("sites", "crawled", t("list.col.crawled"))}${th("sites", "settings", t("list.col.settings"))}<div></div></div>`;
     html = empty || `<div class="stable">${head}${slice.map(siteRow).join("")}</div>` + pg;
   } else if (siteTab === "sugg") {
-    const head = `<div class="stable-head">${th("sugg", "host", "Website")}${th("sugg", "from", "Voorgesteld door")}${th("sugg", "links", "Links")}<div></div></div>`;
-    html = `<div class="hint">Websites die bezoekers voorstellen (bovenaan), en websites waar de lokale websites naar linken. Ze worden niet gecrawld: voeg ze toe als ze bij dit gebied horen, of negeer ze.</div>` +
+    const head = `<div class="stable-head">${th("sugg", "host", t("list.col.website"))}${th("sugg", "from", t("list.col.proposed_by"))}${th("sugg", "links", t("list.col.links"))}<div></div></div>`;
+    html = `<div class="hint">${t("sites.hint.sugg")}</div>` +
       (empty || `<div class="stable t-sugg">${head}${slice.map(suggRow).join("")}</div>` + pg);
   } else if (siteTab === "dis") {
-    const head = `<div class="stable-head">${th("dis", "host", "Website")}${th("dis", "from", "Gelinkt vanaf")}${th("dis", "links", "Links")}<div></div></div>`;
-    html = `<div class="hint">Voorgestelde websites die je hebt genegeerd. Ze worden niet meer voorgesteld; <b>Terugzetten</b> zet ze terug bij de voorgestelde websites.</div>` +
+    const head = `<div class="stable-head">${th("dis", "host", t("list.col.website"))}${th("dis", "from", t("list.col.linked_from"))}${th("dis", "links", t("list.col.links"))}<div></div></div>`;
+    html = `<div class="hint">${t("sites.hint.dis")}</div>` +
       (empty || `<div class="stable t-dis">${head}${slice.map(disRow).join("")}</div>` + pg);
   } else {
-    const head = `<div class="stable-head">${th("ex", "name", "Website")}${th("ex", "url", "Adres")}${th("ex", "at", "Uitgesloten op")}<div></div></div>`;
-    html = `<div class="hint">Verwijderd uit de lijst: hun pagina’s worden niet meer geïndexeerd, ook niet vanaf de commandoregel. <b>Weer toestaan</b> zet een site terug in de lijst met zijn oude instellingen; <b>Definitief verwijderen</b> vergeet hem helemaal.</div>` +
+    const head = `<div class="stable-head">${th("ex", "name", t("list.col.website"))}${th("ex", "url", t("list.col.address"))}${th("ex", "at", t("list.col.excluded_at"))}<div></div></div>`;
+    html = `<div class="hint">${t("sites.hint.ex")}</div>` +
       (empty || `<div class="stable t-ex">${head}${slice.map(exRow).join("")}</div>` + pg);
   }
   list.innerHTML = html;
@@ -1169,7 +1177,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   list.querySelectorAll("[data-suggest]").forEach(b => b.onclick = () => {
     $("s-url").value = b.dataset.suggest; $("s-name").value = b.dataset.name || "";
     $("s-form").scrollIntoView({ behavior: "smooth", block: "start" }); $("s-name").focus();
-    msg("Kies de bron en het soort website, en klik Toevoegen & indexeren.", "");
+    msg(t("sites.suggest_msg"), "");
   });
   list.querySelectorAll("[data-same]").forEach(a => a.onclick = () => {  // show the other one
     $("s-filter").value = a.dataset.same; LISTS.sites.page = 0; renderSites(lastSites, lastExcluded, true);
@@ -1182,7 +1190,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   list.querySelectorAll("[data-undismiss]").forEach(b => b.onclick = async () => {
     const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/suggestions/undismiss`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ host: b.dataset.undismiss }) });
-    if (!res.ok) msg(errText(await res.json()), "err"); else msg(`${b.dataset.undismiss} staat weer bij de voorgestelde websites.`, "ok");
+    if (!res.ok) msg(errText(await res.json()), "err"); else msg(t("dismissed.restored", { host: b.dataset.undismiss }), "ok");
     loadSites();
   });
   list.querySelectorAll("[data-page]").forEach(b => b.onclick = () => {
@@ -1197,7 +1205,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   $("s-all").onclick = async () => {
     const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/crawl`, { method: "POST" });
     const r = await res.json();
-    if (!res.ok) msg(errText(r), "err"); else msg(`${r.started} website${r.started === 1 ? "" : "s"} worden gecrawld (een paar tegelijk)…`, "ok");
+    if (!res.ok) msg(errText(r), "err"); else msg(tn("sites.crawl_all", r.started), "ok");
     loadSites();
   };
   list.querySelectorAll(".srow[data-id]").forEach(el => {
@@ -1211,17 +1219,17 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     let picked;  // undefined: location unchanged; null: no fixed spot; {lat, lon}: a pin
     if (s.address && !s.pinned && s.lat != null) {  // the address the crawl found on the website itself
       const set = el.querySelector(".c-set");
-      if (set) set.title = `adres van de website: ${s.address}`;
+      if (set) set.title = t("site.place.address", { address: s.address });
     } else if (s.lat != null) {
       const loc = { lat: s.lat, lon: s.lon }, out = el.querySelector(".where-out"), set = el.querySelector(".c-set");
-      if (out) { out.dataset.loc = addrKey(loc); showAddress(loc, out, s.pinned ? "speld: " : "adres van de website: "); }
-      addressOf(loc).then(a => { if (a && set) set.title = `${s.pinned ? "speld" : "adres van de website"}: ${a}`; });
+      if (out) { out.dataset.loc = addrKey(loc); showAddress(loc, out, s.pinned ? t("site.prefix.pin") : t("site.prefix.address")); }
+      addressOf(loc).then(a => { if (a && set) set.title = s.pinned ? t("site.title.pin", { address: a }) : t("site.place.address", { address: a }); });
     }
     const choose = loc => {
       picked = loc;
       const out = f.querySelector(".where-out");
       if (loc) checkLoc(loc, out);
-      else { out.dataset.loc = ""; out.textContent = "geen vaste plek: het adres van de website, anders het hele gebied"; }
+      else { out.dataset.loc = ""; out.textContent = t("site.nofix"); }
     };
     on("pick", async () => {
       const loc = await pickLocation(picked !== undefined ? picked : s.lat != null ? { lat: s.lat, lon: s.lon } : null, s.name || s.url);  // its pin or its address
@@ -1238,7 +1246,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
       const r = await res.json();
       if (!res.ok) { msg(errText(r), "err"); return; }
       editing = null;
-      msg(`${s.url} opgeslagen; de wijzigingen gelden vanaf de volgende crawl.`, "ok");
+      msg(t("site.saved", { url: s.url }), "ok");
       loadSites();
     };
   });
@@ -1246,15 +1254,15 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/include`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url: b.dataset.include }) });
     const r = await res.json();
-    if (!res.ok) msg(errText(r), "err"); else msg(`${b.dataset.include} staat weer in de lijst; klik Indexeren om de pagina’s op te halen.`, "ok");
+    if (!res.ok) msg(errText(r), "err"); else msg(t("excluded.included", { url: b.dataset.include }), "ok");
     loadSites();
   });
   list.querySelectorAll("[data-forget]").forEach(b => b.onclick = async () => {
     const url = b.dataset.forget;
-    if (!confirm(`${url} definitief verwijderen?\nDe site staat dan niet meer in de lijst en wordt ook niet meer tegengehouden: een latere crawl die hem tegenkomt kan hem weer indexeren.`)) return;
+    if (!confirm(t("excluded.forget.confirm", { url }))) return;
     const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/excluded?url=${encodeURIComponent(url)}`, { method: "DELETE" });
     const r = await res.json();
-    if (!res.ok) msg(errText(r), "err"); else msg(`${url} is definitief verwijderd.`, "ok");
+    if (!res.ok) msg(errText(r), "err"); else msg(t("excluded.forgotten", { url }), "ok");
     loadSites();
   });
 }
@@ -1263,15 +1271,16 @@ async function siteAction(s, act) {
   const base = `/regions/${encodeURIComponent(region)}/sites/${encodeURIComponent(s.id)}`;
   let res;
   if (act === "remove") {
-    if (!confirm(`${s.url} verwijderen uit ${regionName(peers[region]) || region}` + (s.doc_count ? ` en de ${s.doc_count} geïndexeerde pagina’s wissen?` : "?") +
-                 "\nDe site wordt uitgesloten, ook voor crawls vanaf de commandoregel, tot je hem weer toestaat of opnieuw toevoegt.")) return;
+    const what = { url: s.url, region: regionName(peers[region]) || region, n: s.doc_count };
+    if (!confirm(s.doc_count ? t("site.remove.confirm_docs", what) : t("site.remove.confirm", what))) return;
     res = await fetch(base, { method: "DELETE" });
   } else {
     res = await fetch(base + "/crawl", { method: "POST" });
   }
   const r = await res.json();
   if (!res.ok) msg(errText(r), "err");
-  else msg(act === "remove" ? `${s.url} verwijderd` + (r.docs_removed ? `, samen met ${r.docs_removed} pagina’s` : "") : `${s.url} wordt gecrawld…`, "ok");
+  else msg(act === "remove" ? (r.docs_removed ? t("site.removed_docs", { url: s.url, n: r.docs_removed }) : t("site.removed", { url: s.url }))
+                            : t("site.crawl_started", { url: s.url }), "ok");
   loadSites();
 }
 
@@ -1288,13 +1297,13 @@ $("s-form").addEventListener("submit", async ev => {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const r = await res.json();
     if (!res.ok) { msg(errText(r), "err"); return; }
-    msg(`${r.url} toegevoegd aan ${regionName(peers[region]) || region} — wordt nu gecrawld.`, "ok");
+    msg(t("sites.added", { url: r.url, region: regionName(peers[region]) || region }), "ok");
     ["s-url", "s-name", "s-max", "s-scope"].forEach(id => $(id).value = "");
     document.querySelector('input[name="s-kind"][value="local"]').checked = true; showKind();
     $("s-types").innerHTML = typeChips("type");
     setPin(null);
     loadSites();
-  } catch (e) { msg("node niet bereikbaar", "err"); }
+  } catch (e) { msg(t("error.unreachable"), "err"); }
   finally { $("s-add").disabled = false; }
 });
 
@@ -1302,41 +1311,42 @@ $("s-form").addEventListener("submit", async ev => {
 async function loadContact() {
   let s;
   try { s = await (await fetch("/settings")).json(); }
-  catch { $("ct-who").innerHTML = `<dd class="err">node niet bereikbaar</dd>`; return; }
-  const name = selfName || "deze regio";
-  $("ct-title").textContent = selfName ? `Contact · ${selfName}` : "Contact";
-  const rows = [["Contactpersoon", s.name], ["Organisatie", s.organisation],
-    ["E-mail", s.email && `<a href="mailto:${esc(s.email)}">${esc(s.email)}</a>`],
-    ["Telefoon", s.phone && `<a href="tel:${esc(s.phone.replace(/\s/g, ""))}">${esc(s.phone)}</a>`],
-    ["Website", s.website && `<a href="${esc(s.website)}" target="_blank" rel="noopener">${esc(s.website)}</a>`]]
-    .filter(([, v]) => v).map(([k, v]) => `<dt>${k}</dt><dd>${["E-mail", "Telefoon", "Website"].includes(k) ? v : esc(v)}</dd>`);
-  $("ct-who").innerHTML = rows.length ? rows.join("") : `<dd class="f" style="grid-column:1/-1">De beheerder heeft nog geen contactgegevens ingevuld.</dd>`;
+  catch { $("ct-who").innerHTML = `<dd class="err">${t("error.unreachable")}</dd>`; return; }
+  const name = selfName || t("contact.this_region");
+  $("ct-title").textContent = selfName ? t("contact.title", { name: selfName }) : t("nav.contact");
+  // [label, value, value is HTML already]
+  const rows = [[t("contact.person"), s.name, false], [t("contact.organisation"), s.organisation, false],
+    [t("contact.email"), s.email && `<a href="mailto:${esc(s.email)}">${esc(s.email)}</a>`, true],
+    [t("contact.phone"), s.phone && `<a href="tel:${esc(s.phone.replace(/\s/g, ""))}">${esc(s.phone)}</a>`, true],
+    [t("contact.website"), s.website && `<a href="${esc(s.website)}" target="_blank" rel="noopener">${esc(s.website)}</a>`, true]]
+    .filter(([, v]) => v).map(([k, v, html]) => `<dt>${k}</dt><dd>${html ? v : esc(v)}</dd>`);
+  $("ct-who").innerHTML = rows.length ? rows.join("") : `<dd class="f" style="grid-column:1/-1">${t("contact.none")}</dd>`;
   const token = (s.effective_user_agent.split(" ")[0] || "geofed-crawler").split("/")[0];
-  $("ct-crawler").innerHTML = s.crawls ? `<h3>De crawler</h3>
-    <p>Deze node bezoekt websites over ${esc(name)} om ze doorzoekbaar te maken. De crawler houdt zich aan robots.txt (ook Crawl-delay),
-       vraagt één pagina tegelijk per website en volgt geen links naar andere sites. Hij stelt zich voor als:</p>
+  $("ct-crawler").innerHTML = s.crawls ? `<h3>${t("contact.crawler.title")}</h3>
+    <p>${t("contact.crawler.intro", { name: esc(name) })}</p>
     <div class="codebox">${esc(s.effective_user_agent)}</div>
-    <p>Liever niet gecrawld worden? Zet in uw robots.txt:</p>
+    <p>${t("contact.crawler.optout")}</p>
     <div class="codebox">User-agent: ${esc(token)}\nDisallow: /</div>`
-    : `<p class="f">Deze node crawlt zelf niets: hij vraagt de nodes in ${esc(name)} om resultaten.</p>`;
+    : `<p class="f">${t("contact.no_crawl", { name: esc(name) })}</p>`;
 }
 
 // ---------------------------------------------------------------- settings: the node's owner and its crawler
 const smsg = (text, cls) => { $("set-msg").textContent = text; $("set-msg").className = "meta " + cls; };
 const SET_FIELDS = ["name", "organisation", "email", "phone", "website"];
 function showSettings(s) {
-  $("set-ua").placeholder = s.generated_user_agent || "bijv. geofed-crawler/0.1 (+https://www.vught.nl/zoeken; zoeken@vught.nl)";
+  $("set-ua").placeholder = s.generated_user_agent || t("settings.ua.placeholder");
   $("set-ua-now").textContent = s.effective_user_agent;
-  $("set-ua-why").textContent = { custom: "(zelf ingesteld)", contact: "(uit de contactgegevens)",
-    config: "(uit de crawlconfiguratie: vul een website of e-mailadres in, zodat websitebeheerders weten wie crawlt)" }[s.user_agent_source] || "";
+  $("set-ua-why").textContent = { custom: t("settings.ua.source.custom"), contact: t("settings.ua.source.contact"),
+    config: t("settings.ua.source.config") }[s.user_agent_source] || "";
   $("set-crawler").hidden = !s.crawls;
   loadPlaces(s.crawls);
   $("set-contact-link").href = "/contact";
 }
 // ---------------------------------------------------------------- system: versions, storage, metrics (operator only)
-const bytes = n => n == null ? "–" : n < 1e3 ? `${n} B` : n < 1e6 ? `${(n / 1e3).toFixed(0)} kB` : n < 1e9 ? `${(n / 1e6).toFixed(1).replace(".", ",")} MB` : `${(n / 1e9).toFixed(2).replace(".", ",")} GB`;
-const dur = s => s < 120 ? `${s} s` : s < 7200 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.round(s / 3600)} uur` : `${Math.round(s / 86400)} dagen`;
-const num = n => n == null ? "–" : Number(n).toLocaleString("nl-NL");
+const bytes = n => n == null ? "–" : n < 1e3 ? `${n} B` : n < 1e6 ? `${(n / 1e3).toFixed(0)} kB` : n < 1e9 ? `${decimal((n / 1e6).toFixed(1))} MB` : `${decimal((n / 1e9).toFixed(2))} GB`;
+const dur = s => s < 120 ? t("duration.s", { n: s }) : s < 7200 ? t("duration.min", { n: Math.round(s / 60) })
+  : s < 172800 ? t("duration.h", { n: Math.round(s / 3600) }) : t("duration.d", { n: Math.round(s / 86400) });
+const num = n => n == null ? "–" : Number(n).toLocaleString(LOCALE);
 const ms = v => v == null ? "–" : `${num(v)} ms`;
 let systemTimer = null;
 async function loadSystem() {
@@ -1348,46 +1358,46 @@ async function loadSystem() {
   $("sys").hidden = false;
   const dl = rows => `<dl class="ct">${rows.filter(r => r[1] != null && r[1] !== "").map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
   const sw = x.software, st = x.storage, pr = x.process, se = x.search, fe = x.federation, cr = x.crawl;
-  const fromCache = se.searches ? ` (${Math.round(100 * (se.cached + se.not_modified) / se.searches)}% uit de cache)` : "";
+  const fromCache = se.searches ? " " + t("sys.from_cache", { pct: Math.round(100 * (se.cached + se.not_modified) / se.searches) }) : "";
   $("sys-body").innerHTML =
-    `<h4>Software</h4>` + dl([
+    `<h4>${t("sys.software")}</h4>` + dl([
       ["geofed", esc(sw.geofed) + (sw.commit ? ` · <code>${esc(sw.commit)}</code>` : "")],
-      ["Python", esc(sw.python)], ["SQLite", esc(sw.sqlite)], ["Platform", esc(sw.platform)],
-      ["Bibliotheken", Object.entries(sw.libraries).map(([k, v]) => `${esc(k)} ${esc(v || "?")}`).join(", ")]]) +
-    `<h4>Opslag</h4>` + dl([
-      ["Index", st.index === "sqlite" ? "SQLite (index.sqlite)" : st.index === "memory" ? "in het geheugen (docs.jsonl op schijf)" : "geen: deze node bewaart zelf niets"],
-      ["Documenten", x.node.role === "aggregator" ? null : num(st.documents)],
-      ["Map", st.data_dir ? `<code>${esc(st.data_dir)}</code> · ${bytes(st.bytes)}` : "geen: alles in het geheugen"],
-      ["Bestanden", st.files.length ? st.files.map(f => `${esc(f.name)} ${bytes(f.bytes)}`).join(", ") : null]]) +
-    `<h4>Proces</h4>` + dl([
-      ["Draait", dur(pr.uptime_s)], ["Geheugen", pr.memory_mb == null ? null : `${num(pr.memory_mb)} MB`],
-      ["Processortijd", `${num(pr.cpu_s)} s`], ["Threads", num(pr.threads)]]) +
-    `<h4>Zoeken sinds de start</h4>` + dl([
-      ["Zoekopdrachten", num(se.searches) + fromCache],
-      ["Antwoordtijd", se.measured ? `mediaan ${ms(se.median_ms)}, p95 ${ms(se.p95_ms)} (laatste ${num(se.measured)} zonder cache)` : "nog niet gemeten"],
-      ["Onvolledig", se.partial ? `${num(se.partial)} keer gaf een node geen antwoord` : null],
-      ["Cache", `${num(se.cache.entries)} van ${num(se.cache.size)} antwoorden, elk hooguit ${dur(se.cache.ttl_s)}`]]) +
-    `<h4>Federatie</h4>` + dl([
-      ["Rol", x.node.role === "aggregator" ? "aggregatie-node" : "node met een eigen index"],
-      ["Nodes bekend", `${num(fe.peers)}, waarvan ${num(fe.alive)} online`],
-      ["Onderliggend", fe.children.length ? fe.children.map(c => `${esc(c.id)}${c.p95_ms != null ? ` (p95 ${ms(c.p95_ms)})` : ""}`).join(", ") : null],
-      ["Gossip, time-out", `elke ${num(fe.gossip_interval_s)} s, ${num(fe.timeout_s)} s`]]) +
-    (cr ? `<h4>Crawlen</h4>` + dl([
-      ["Websites", num(cr.sites)], ["Pagina’s bekend", num(cr.pages)],
-      ["Nu bezig", cr.running.length ? cr.running.map(esc).join(", ") : "niets"],
+      ["Python", esc(sw.python)], ["SQLite", esc(sw.sqlite)], [t("sys.platform"), esc(sw.platform)],
+      [t("sys.libraries"), Object.entries(sw.libraries).map(([k, v]) => `${esc(k)} ${esc(v || "?")}`).join(", ")]]) +
+    `<h4>${t("sys.storage")}</h4>` + dl([
+      [t("sys.index"), st.index === "sqlite" ? "SQLite (index.sqlite)" : st.index === "memory" ? t("sys.index.memory") : t("sys.index.none")],
+      [t("sys.documents"), x.node.role === "aggregator" ? null : num(st.documents)],
+      [t("sys.data_dir"), st.data_dir ? `<code>${esc(st.data_dir)}</code> · ${bytes(st.bytes)}` : t("sys.data_dir.none")],
+      [t("sys.files"), st.files.length ? st.files.map(f => `${esc(f.name)} ${bytes(f.bytes)}`).join(", ") : null]]) +
+    `<h4>${t("sys.process")}</h4>` + dl([
+      [t("sys.uptime"), dur(pr.uptime_s)], [t("sys.memory"), pr.memory_mb == null ? null : `${num(pr.memory_mb)} MB`],
+      [t("sys.cpu"), `${num(pr.cpu_s)} s`], [t("sys.threads"), num(pr.threads)]]) +
+    `<h4>${t("sys.search")}</h4>` + dl([
+      [t("sys.searches"), num(se.searches) + fromCache],
+      [t("sys.response_time"), se.measured ? t("sys.response_time.value", { median: ms(se.median_ms), p95: ms(se.p95_ms), n: num(se.measured) }) : t("sys.response_time.none")],
+      [t("sys.partial"), se.partial ? t("sys.partial.value", { n: num(se.partial) }) : null],
+      [t("sys.cache"), t("sys.cache.value", { entries: num(se.cache.entries), size: num(se.cache.size), ttl: dur(se.cache.ttl_s) })]]) +
+    `<h4>${t("sys.federation")}</h4>` + dl([
+      [t("sys.role"), x.node.role === "aggregator" ? t("sys.role.aggregator") : t("sys.role.crawl")],
+      [t("sys.peers"), t("sys.peers.value", { peers: num(fe.peers), alive: num(fe.alive) })],
+      [t("sys.children"), fe.children.length ? fe.children.map(c => `${esc(c.id)}${c.p95_ms != null ? ` (p95 ${ms(c.p95_ms)})` : ""}`).join(", ") : null],
+      [t("sys.gossip"), t("sys.gossip.value", { interval: num(fe.gossip_interval_s), timeout: num(fe.timeout_s) })]]) +
+    (cr ? `<h4>${t("sys.crawl")}</h4>` + dl([
+      [t("sys.sites"), num(cr.sites)], [t("sys.pages"), num(cr.pages)],
+      [t("sys.running"), cr.running.length ? cr.running.map(esc).join(", ") : t("sys.running.none")],
       ["User-Agent", `<code>${esc(cr.user_agent)}</code>`]]) : "");
   systemTimer = setTimeout(loadSystem, 10_000);
 }
 
 async function loadSettings() {
-  $("set-title").textContent = `Instellingen${selfName ? " · " + selfName : ""}`;
+  $("set-title").textContent = `${t("nav.settings")}${selfName ? " · " + selfName : ""}`;
   loadRegion(); loadParent(); loadSystem();
   try {
     const s = await (await fetch("/settings")).json();
     SET_FIELDS.forEach(k => $("set-" + k).value = s[k] || "");
     $("set-ua").value = s.user_agent || "";
     showSettings(s);
-  } catch { smsg("node niet bereikbaar", "err"); }
+  } catch { smsg(t("error.unreachable"), "err"); }
 }
 $("set-form").addEventListener("submit", async ev => {
   ev.preventDefault();
@@ -1406,8 +1416,8 @@ $("set-form").addEventListener("submit", async ev => {
     const r = await res.json();
     if (!res.ok) { smsg(errText(r), "err"); return; }
     showSettings(r);
-    smsg("Opgeslagen.", "ok");
-  } catch { smsg("node niet bereikbaar", "err"); }
+    smsg(t("common.saved"), "ok");
+  } catch { smsg(t("error.unreachable"), "err"); }
   finally { $("set-save").disabled = false; }
 });
 
@@ -1420,17 +1430,17 @@ function showRegion(r) {
   const was = nodeReady;
   nodeReady = r.configured !== false;
   $("setup").hidden = nodeReady;
-  $("rg-edit").textContent = nodeReady ? "Contour bewerken op de kaart" : "Contour tekenen op de kaart";
+  $("rg-edit").textContent = nodeReady ? t("region.button.edit") : t("region.button.draw");
   if (was !== nodeReady) { loadPeers(); if (view === "settings") loadParent(); }
   $("set-nodename").value = r.name;
   $("set-nodename-reset").hidden = !r.custom || !r.original_name || r.original_name === r.name;
-  $("rg-info").textContent = `${r.vertices} hoekpunten · ${r.polygons} ${r.polygons === 1 ? "vlak" : "vlakken"} · ` +
-    (r.custom ? "aangepast op deze pagina" : "uit het regiobestand van de node (GEOFED_REGION)");
+  $("rg-info").textContent = `${t("region.vertices", { n: r.vertices })} · ${tn("region.polygons", r.polygons)} · ` +
+    (r.custom ? t("region.source.custom") : t("region.source.file"));
   $("rg-reset").hidden = !r.custom;
 }
 async function loadRegion() {
   try { showRegion(await (await fetch("/region")).json()); }
-  catch { rmsg("node niet bereikbaar", "err"); }
+  catch { rmsg(t("error.unreachable"), "err"); }
 }
 // polygons as lists of open rings ([lon, lat] corners, without the closing repeat)
 function polysOf(g) {
@@ -1471,7 +1481,7 @@ function drawEdit() {
     map.getSource("edit-shape").setData({ type: "Feature", geometry: editGeometry(), properties: {} });
     map.getSource("edit-verts").setData({ type: "FeatureCollection", features: verts });
     map.getSource("edit-mids").setData({ type: "FeatureCollection", features: mids });
-    $("rg-count").textContent = `${verts.length} hoekpunten`;
+    $("rg-count").textContent = t("region.vertices", { n: verts.length });
   });
 }
 function hideOwnRegion(hide) {
@@ -1481,9 +1491,9 @@ function hideOwnRegion(hide) {
   map.setFilter("region-line-down", hide ? ["all", ["!", ["get", "alive"]], not] : ["!", ["get", "alive"]]);
 }
 async function startEdit(geojson, what) {
-  if (!HAS_MAP) { rmsg("De kaart is niet beschikbaar.", "err"); return; }
+  if (!HAS_MAP) { rmsg(t("region.no_map"), "err"); return; }
   const polys = polysOf(geojson);
-  if (!polys.length) { rmsg("Geen vlak (Polygon of MultiPolygon) gevonden in de GeoJSON.", "err"); return; }
+  if (!polys.length) { rmsg(t("region.no_polygon"), "err"); return; }
   await mapReady;
   edit = { polys };
   $("rg-what").textContent = what;
@@ -1506,46 +1516,46 @@ function stopEdit() {
 }
 $("rg-edit").onclick = () => {
   if (!regionInfo) return;
-  if (nodeReady || !HAS_MAP) return startEdit(regionInfo.geojson, "Contour bewerken");
+  if (nodeReady || !HAS_MAP) return startEdit(regionInfo.geojson, t("region.what.edit"));
   // not set up yet: start from a rectangle in the middle of the map view, to be dragged into shape
   const b = map.getBounds(), w = b.getWest(), e = b.getEast(), s = b.getSouth(), n = b.getNorth();
   const x = (e - w) / 4, y = (n - s) / 4;
   startEdit({ type: "Polygon", coordinates: [[[w + x, s + y], [e - x, s + y], [e - x, n - y], [w + x, n - y], [w + x, s + y]]] },
-            "Contour tekenen: zoom in op het gebied en sleep de hoekpunten");
+            t("region.what.draw"));
 };
 $("rg-upload").onclick = () => $("rg-file").click();
 $("rg-file").onchange = async () => {
   const file = $("rg-file").files[0];
   $("rg-file").value = "";
   if (!file) return;
-  if (file.size > 150e6) { rmsg("Bestand te groot (max. 150 MB).", "err"); return; }
-  rmsg(`${file.name} lezen…`);
+  if (file.size > 150e6) { rmsg(t("region.file.too_big"), "err"); return; }
+  rmsg(t("region.file.reading", { file: file.name }));
   let g;
-  try { g = JSON.parse(await file.text()); } catch { rmsg(`${file.name} is geen geldige JSON.`, "err"); return; }
+  try { g = JSON.parse(await file.text()); } catch { rmsg(t("region.file.invalid", { file: file.name }), "err"); return; }
   rmsg("");
   // a file with several areas (e.g. every gemeente of PDOK): use one, never all of them merged
   const areas = featuresOf(g).filter(f => ["Polygon", "MultiPolygon"].includes(f.geometry?.type));
-  if (areas.length <= 1) { startEdit(areas[0] || g, `Geüpload: ${file.name} — controleer de contour en sla op`); return; }
+  if (areas.length <= 1) { startEdit(areas[0] || g, t("region.what.uploaded", { file: file.name })); return; }
   const nameOf = f => { const p = f.properties || {}; return String(p.naam || p.name || p.gemeentenaam || p.statnaam || p.NAME || p.id || ""); };
   const plain = s => s.toLowerCase().replace(/^(gemeente|provincie)\s+/, "").trim();
   const want = plain(regionInfo?.name || selfName || "");
   const match = areas.filter(f => plain(nameOf(f)) === want);
   if (match.length === 1) {
-    startEdit(match[0], `${nameOf(match[0])} uit ${file.name} (${areas.length} gebieden in het bestand) — controleer de contour en sla op`);
+    startEdit(match[0], t("region.what.match", { name: nameOf(match[0]), file: file.name, n: areas.length }));
     return;
   }
-  const order = areas.map((f, i) => [nameOf(f) || `gebied ${i + 1}`, i]).sort((a, b) => a[0].localeCompare(b[0], "nl"));
+  const order = areas.map((f, i) => [nameOf(f) || t("region.area_n", { n: i + 1 }), i]).sort((a, b) => a[0].localeCompare(b[0], LOCALE));
   $("rg-feature").innerHTML = order.map(([n, i]) => `<option value="${i}">${esc(n)}</option>`).join("");
-  $("rg-choose-why").textContent = `${file.name} bevat ${areas.length} gebieden. Kies het gebied van deze node:`;
+  $("rg-choose-why").textContent = t("region.choose", { file: file.name, n: areas.length });
   $("rg-choose").hidden = false; $("rg-acts").hidden = true;
   $("rg-use").onclick = () => {
     const f = areas[+$("rg-feature").value];
     $("rg-choose").hidden = true;
-    startEdit(f, `${nameOf(f)} uit ${file.name} — controleer de contour en sla op`);
+    startEdit(f, t("region.what.chosen", { name: nameOf(f), file: file.name }));
   };
 };
-$("rg-choose-cancel").onclick = () => { $("rg-choose").hidden = true; $("rg-acts").hidden = false; rmsg("Niet geüpload."); };
-$("rg-cancel").onclick = () => { stopEdit(); rmsg("Niet opgeslagen."); };
+$("rg-choose-cancel").onclick = () => { $("rg-choose").hidden = true; $("rg-acts").hidden = false; rmsg(t("region.not_uploaded")); };
+$("rg-cancel").onclick = () => { stopEdit(); rmsg(t("region.not_saved")); };
 $("rg-save").onclick = async () => {
   if (!edit) return;
   $("rg-save").disabled = true;
@@ -1555,37 +1565,39 @@ $("rg-save").onclick = async () => {
     const r = await res.json();
     if (!res.ok) { rmsg(errText(r), "err"); return; }
     stopEdit(); showRegion(r); loadPeers();
-    rmsg("Contour opgeslagen.", "ok");
-  } catch { rmsg("node niet bereikbaar", "err"); }
+    rmsg(t("region.saved"), "ok");
+  } catch { rmsg(t("error.unreachable"), "err"); }
   finally { $("rg-save").disabled = false; }
 };
 $("rg-reset").onclick = async () => {
-  if (!confirm("Terug naar het oorspronkelijke gebied uit het regiobestand? De aangepaste contour en naam gaan verloren.")) return;
+  if (!confirm(t("region.reset.confirm"))) return;
   const r = await (await fetch("/region", { method: "DELETE" })).json();
   stopEdit(); showRegion(r); loadPeers();
-  rmsg("Oorspronkelijk gebied hersteld.", "ok");
+  rmsg(t("region.reset.done"), "ok");
 };
 $("set-nodename-reset").onclick = () => { if (regionInfo) $("set-nodename").value = regionInfo.original_name; };
 
 // ---------------------------------------------------------------- places: which articles of general websites are about the region
 let places = [];
 const plmsg = (text, cls = "") => { $("pl-msg").textContent = text; $("pl-msg").className = "meta " + cls; };
-const SOURCE_NL = { gemeente: "gemeente", woonplaats: "woonplaats", wijk: "wijk", buurt: "buurt", eigen: "eigen" };
+const SOURCE_NL = { gemeente: t("places.source.gemeente"), woonplaats: t("places.source.woonplaats"), wijk: t("places.source.wijk"),
+  buurt: t("places.source.buurt"), eigen: t("places.source.eigen") };
 function showPlaces(p) {
   places = p.names.map(n => ({ ...n }));
   $("pl-code").value = p.code || "";
   $("pl-pc").value = (p.postcodes || []).join(", ");
   $("pl-info").textContent = p.default
-    ? "Nog niet opgehaald: alleen de naam van het gebied telt. Haal de woonplaatsen, wijken en buurten op bij het CBS en de BAG."
-    : `${p.gemeente || ""}${p.code ? " (" + p.code + ")" : ""} · ${places.filter(n => n.strength === "strong").length} sterk, ` +
-      `${places.filter(n => n.strength === "weak").length} zwak` + (p.fetched ? ` · opgehaald ${new Date(p.fetched * 1000).toLocaleDateString(LOCALE)}` : "");
+    ? t("places.default")
+    : `${p.gemeente || ""}${p.code ? " (" + p.code + ")" : ""} · ` +
+      t("places.counts", { strong: places.filter(n => n.strength === "strong").length, weak: places.filter(n => n.strength === "weak").length }) +
+      (p.fetched ? " · " + t("places.fetched", { date: new Date(p.fetched * 1000).toLocaleDateString(LOCALE) }) : "");
   renderPlaces();
 }
 function renderPlaces() {
   $("pl-list").innerHTML = places.map((n, i) => `<div class="plrow"><span>${esc(n.name)}</span><span class="src">${esc(SOURCE_NL[n.source] || n.source || "")}</span>
-      <select data-i="${i}">${[["strong", "Sterk"], ["weak", "Zwak"], ["off", "Uit"]].map(([v, l]) =>
+      <select data-i="${i}">${[["strong", t("places.strength.strong")], ["weak", t("places.strength.weak")], ["off", t("places.strength.off")]].map(([v, l]) =>
         `<option value="${v}" ${n.strength === v ? "selected" : ""}>${l}</option>`).join("")}</select>
-      ${n.source === "eigen" ? `<button type="button" class="sec admin" data-rm="${i}" title="verwijderen">×</button>` : "<span></span>"}</div>`).join("");
+      ${n.source === "eigen" ? `<button type="button" class="sec admin" data-rm="${i}" title="${t("places.remove")}">×</button>` : "<span></span>"}</div>`).join("");
   $("pl-list").querySelectorAll("select").forEach(sel => sel.onchange = () => places[+sel.dataset.i].strength = sel.value);
   $("pl-list").querySelectorAll("[data-rm]").forEach(b => b.onclick = () => { places.splice(+b.dataset.rm, 1); renderPlaces(); });
   $("pl-list").querySelectorAll("select").forEach(sel => sel.disabled = document.body.classList.contains("locked"));
@@ -1593,7 +1605,7 @@ function renderPlaces() {
 async function loadPlaces(crawls) {
   $("pl").hidden = !crawls;
   if (!crawls) return;
-  try { showPlaces(await (await fetch("/places")).json()); } catch { plmsg("node niet bereikbaar", "err"); }
+  try { showPlaces(await (await fetch("/places")).json()); } catch { plmsg(t("error.unreachable"), "err"); }
 }
 $("pl-add").onclick = () => {
   const name = $("pl-new").value.trim();
@@ -1602,14 +1614,14 @@ $("pl-add").onclick = () => {
   $("pl-new").value = ""; renderPlaces();
 };
 $("pl-fetch").onclick = async () => {
-  $("pl-fetch").disabled = true; plmsg("Ophalen bij PDOK…");
+  $("pl-fetch").disabled = true; plmsg(t("places.fetching"));
   try {
     const res = await fetch("/places/fetch", { method: "POST", headers: { "content-type": "application/json" },
                                                body: JSON.stringify({ code: $("pl-code").value.trim() || null }) });
     const r = await res.json();
     if (!res.ok) { plmsg(errText(r), "err"); return; }
-    showPlaces(r); plmsg("Opgehaald. Kijk de sterktes na en sla op als je iets wijzigt.", "ok");
-  } catch { plmsg("node niet bereikbaar", "err"); }
+    showPlaces(r); plmsg(t("places.fetched_msg"), "ok");
+  } catch { plmsg(t("error.unreachable"), "err"); }
   finally { $("pl-fetch").disabled = false; }
 };
 $("pl-save").onclick = async () => {
@@ -1617,53 +1629,53 @@ $("pl-save").onclick = async () => {
     body: JSON.stringify({ names: places, postcodes: $("pl-pc").value.split(/[\s,;]+/).filter(Boolean) }) });
   const r = await res.json();
   if (!res.ok) { plmsg(errText(r), "err"); return; }
-  showPlaces(r); plmsg("Opgeslagen. Geldt vanaf de volgende keer dat de algemene websites worden opgezocht.", "ok");
+  showPlaces(r); plmsg(t("places.saved"), "ok");
 };
 
 // ---------------------------------------------------------------- federation: the parent this node hangs under
 const fmsg = (text, cls = "") => { $("fed-msg").textContent = text; $("fed-msg").className = "meta " + cls; };
 const FED_STATE = {
-  none: "Deze node hangt nog nergens onder: hij is alleen hier te doorzoeken.",
-  setup: "Aangemeld bij <b>{url}</b>. Zodra het gebied is ingesteld, meldt deze node zich daar.",
-  waiting: "Aangemeld bij <b>{url}</b>, maar die node is nog niet bereikt.",
-  requested: "Aangemeld bij <b>{name}</b>; wacht tot zijn beheerder deze node toevoegt.",
-  member: "Opgenomen in <b>{name}</b>: zoekopdrachten daar vragen ook deze node.",
+  // templates: {url} and {name} are filled in by showParent
+  none: t("fed.state.none"),
+  setup: t("fed.state.setup"),
+  waiting: t("fed.state.waiting"),
+  requested: t("fed.state.requested"),
+  member: t("fed.state.member"),
 };
 function showParent(p) {
   const role = p.node.role === "aggregator"
-    ? "Dit is een <b>aggregatie-node</b>: hij heeft zelf geen index, maar vraagt bij elke zoekopdracht de nodes onder zich. Daaronder kunnen crawl-nodes en andere aggregatie-nodes hangen."
-    : "Dit is een <b>crawl-node</b>: hij indexeert de websites van zijn gebied. Het is het laagste niveau: er kunnen geen nodes onder hangen.";
-  $("fed-role").innerHTML = role + ` Id: <code>${esc(p.node.id)}</code>.`;
+    ? t("fed.role.aggregator") : t("fed.role.crawl");
+  $("fed-role").innerHTML = role + " " + t("fed.id", { id: `<code>${esc(p.node.id)}</code>` });
   const name = p.parent ? esc(p.parent.name) : esc(p.url || "");
   $("fed-state").innerHTML = (FED_STATE[p.state] || "").replace("{url}", esc(p.url || "")).replace("{name}", name);
   $("fed-form").hidden = p.derived;
   if (p.derived) $("fed-state").innerHTML += p.url
-    ? ` <span class="f">De bovenliggende node volgt uit de naam van deze node.</span>`
-    : ` <span class="f">Dit is de bovenste node van de federatie.</span>`;
+    ? ` <span class="f">${t("fed.derived.parent")}</span>`
+    : ` <span class="f">${t("fed.derived.top")}</span>`;
   $("fed-url").value = p.url || "";
   $("fed-leave").hidden = !p.url;
-  $("fed-go").textContent = p.url ? "Wijzigen" : "Aanmelden";
+  $("fed-go").textContent = p.url ? t("common.change") : t("fed.join");
 }
 async function loadParent() {
-  try { showParent(await (await fetch("/federation/parent")).json()); } catch { fmsg("node niet bereikbaar", "err"); }
+  try { showParent(await (await fetch("/federation/parent")).json()); } catch { fmsg(t("error.unreachable"), "err"); }
 }
 $("fed-form").addEventListener("submit", async ev => {
   ev.preventDefault();
-  $("fed-go").disabled = true; fmsg("Verbinden…");
+  $("fed-go").disabled = true; fmsg(t("fed.connecting"));
   try {
     const res = await fetch("/federation/parent", { method: "PUT", headers: { "content-type": "application/json" },
                                                     body: JSON.stringify({ url: $("fed-url").value.trim() }) });
     const r = await res.json();
     if (!res.ok) { fmsg(errText(r), "err"); return; }
-    showParent(r); fmsg("Aangemeld.", "ok");
-  } catch { fmsg("node niet bereikbaar", "err"); }
+    showParent(r); fmsg(t("fed.joined"), "ok");
+  } catch { fmsg(t("error.unreachable"), "err"); }
   finally { $("fed-go").disabled = false; }
 });
 $("fed-leave").onclick = async () => {
-  if (!confirm("Deze node loskoppelen van zijn bovenliggende node? Daar wordt hij dan niet meer als aanmelding getoond.")) return;
+  if (!confirm(t("fed.leave.confirm"))) return;
   const res = await fetch("/federation/parent", { method: "DELETE" });
   const r = await res.json();
-  if (res.ok) { showParent(r); fmsg("Losgekoppeld.", "ok"); } else fmsg(errText(r), "err");
+  if (res.ok) { showParent(r); fmsg(t("fed.left"), "ok"); } else fmsg(errText(r), "err");
 };
 setInterval(() => { if (view === "settings" && !$("fed-url").matches(":focus")) loadParent(); }, 5000);
 
@@ -1677,7 +1689,7 @@ function applyAdmin() {
   statusNav();
   if (view === "settings") loadSystem();
   $("nav-login").hidden = !admin.required;
-  $("nav-login").textContent = admin.logged_in ? "Uitloggen" : "Inloggen";
+  $("nav-login").textContent = admin.logged_in ? t("nav.logout") : t("nav.login");
   $("set-form").querySelectorAll("input").forEach(i => i.disabled = locked);
   $("fed-url").disabled = locked;
   // in a federation with a domain a child's address follows from its id: no address field
@@ -1688,7 +1700,7 @@ function derivedHint() {
   if (!admin.domain) { d.hidden = true; return; }
   const id = $("c-id").value.trim().toLowerCase() || "<id>";
   d.hidden = false;
-  d.textContent = `Adres: https://${id}.${admin.child_suffix} — de beheerder van het domein ${admin.domain} zet die naam in de DNS, de beheerder van de node draait hem daar.`;
+  d.textContent = t("children.derived", { url: `https://${id}.${admin.child_suffix}`, domain: admin.domain });
 }
 $("c-id").addEventListener("input", derivedHint);
 async function loadAdmin() {
@@ -1697,9 +1709,7 @@ async function loadAdmin() {
 }
 let loginDone = null;
 function login(why) {
-  $("login-why").textContent = why || (admin.has_password === false
-    ? "Deze node heeft nog geen beheerderswachtwoord. Zet er een met: python -m geofed.admin set-password --data <datamap>"
-    : "Wijzigen kan alleen de beheerder van deze node.");
+  $("login-why").textContent = why || (admin.has_password === false ? t("login.why.no_password") : t("login.why.default"));
   $("login-msg").textContent = ""; $("login-pw").value = "";
   if (!$("login-modal").open) $("login-modal").showModal();
   $("login-pw").focus();
@@ -1711,10 +1721,10 @@ $("login-form").addEventListener("submit", async ev => {
   try {
     const res = await realFetch("/admin/login", { method: "POST", headers: { "content-type": "application/json" },
                                                    body: JSON.stringify({ password: $("login-pw").value }) });
-    if (!res.ok) { $("login-msg").textContent = res.status === 401 ? "Onjuist wachtwoord." : errText(await res.json()); return; }
+    if (!res.ok) { $("login-msg").textContent = res.status === 401 ? t("login.wrong_password") : errText(await res.json()); return; }
     $("login-modal").close(); addresses.clear();
     await loadAdmin(); fromUrl(); loginDone?.(true);
-  } catch { $("login-msg").textContent = "node niet bereikbaar"; }
+  } catch { $("login-msg").textContent = t("error.unreachable"); }
   finally { $("login-go").disabled = false; }
 });
 $("login-cancel").onclick = () => { $("login-modal").close(); loginDone?.(false); };
@@ -1732,14 +1742,14 @@ window.fetch = async (url, opts = {}) => {
   const res = await realFetch(url, opts);
   if (res.status === 401 && (opts.method || "GET") !== "GET") {
     admin.logged_in = false; applyAdmin();
-    login("Log opnieuw in en probeer het daarna nog eens.");
+    login(t("login.why.expired"));
   }
   return res;
 };
 
 // ---------------------------------------------------------------- theme switch: system → light → dark
 const THEME_NEXT = { system: "light", light: "dark", dark: "system" };
-const THEME_NAME = { system: "systeem", light: "licht", dark: "donker" };
+const THEME_NAME = { system: t("theme.system"), light: t("theme.light"), dark: t("theme.dark") };
 const svg = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
 const THEME_ICON = {
   system: svg('<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/>'),
@@ -1747,9 +1757,9 @@ const THEME_ICON = {
   dark: svg('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>'),
 };
 function themeButton() {
-  const t = theme.choice(), b = $("theme");
-  b.innerHTML = THEME_ICON[t];
-  b.title = `Thema: ${THEME_NAME[t]} (klik voor ${THEME_NAME[THEME_NEXT[t]]})`;
+  const cur = theme.choice(), b = $("theme");
+  b.innerHTML = THEME_ICON[cur];
+  b.title = t("theme.title", { now: THEME_NAME[cur], next: THEME_NAME[THEME_NEXT[cur]] });
   b.setAttribute("aria-label", b.title);
 }
 $("theme").addEventListener("click", () => theme.set(THEME_NEXT[theme.choice()]));
