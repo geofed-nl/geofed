@@ -1701,6 +1701,12 @@ window.fetch = async (url, opts = {}) => {
   return res;
 };
 
-loadPeers(); setInterval(loadPeers, 3000);
+loadPeers();
+// an aggregator's map shows the regions below it live (online, documents); a crawl node shows
+// only itself, which changes only when its operator changes it, and that loads it again then.
+// Nobody looks at a hidden tab: asked again as soon as it is shown.
+const peersLive = () => !isCrawlNode(selfId);
+setInterval(() => { if (peersLive() && !document.hidden) loadPeers(); }, 3000);
+document.addEventListener("visibilitychange", () => { if (peersLive() && !document.hidden) loadPeers(); });
 loadAdmin().then(fromUrl);
 fetch("/region").then(r => r.json()).then(r => { if (view !== "settings") showRegion(r); }).catch(() => {});
