@@ -10,11 +10,14 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with: { python-version: "3.12" }
-      - run: pip install -r requirements.txt pytest pytest-github-actions-annotate-failures
+      - run: pip install -r requirements.txt pytest pytest-github-actions-annotate-failures "pyright[nodejs]==1.1.414"
       - run: pytest -q
       - name: the same tests on the SQLite index
         run: pytest -q
         env: { GEOFED_INDEX: sqlite }
+      - name: types (pyright strict, see pyrightconfig.json)
+        if: ${{ !cancelled() }}  # also when a test failed: both reports in one run
+        run: pyright --pythonpath "$(which python)"
   image:
     # publishes ghcr.io/geofed-nl/geofed, which the crawl-node and aggregate-node repositories run
     needs: test
