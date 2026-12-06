@@ -132,6 +132,23 @@ class Changed(BaseModel):
 
 
 # ---------------------------------------------------------------- config
+STATIC = Path(__file__).parent / "static"
+ASSETS = {"app.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8"}
+
+
+def version_of(body: bytes) -> str:
+    return hashlib.sha256(body).hexdigest()[:12]
+
+
+def page() -> str:
+    """index.html, with each asset's address carrying its content hash. Read on every request,
+    so an edit shows without a restart; the files are small."""
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    for name in ASSETS:
+        html = html.replace(f'"/static/{name}"', f'"/static/{name}?v={version_of((STATIC / name).read_bytes())}"')
+    return html
+
+
 class Config:
     def __init__(self) -> None:
         e = os.environ.get
@@ -1008,8 +1025,18 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     def ui():
-        return HTMLResponse((Path(__file__).parent / "static" / "index.html").read_text(),
-                            headers={"Cache-Control": "no-cache"})
+        return HTMLResponse(page(), headers={"Cache-Control": "no-cache"})
+
+    @app.get("/static/{name}")
+    def static(name: str, v: str | None = None):
+        """The page's stylesheet and script. The page asks for them with their content hash
+        (?v=), so a browser keeps them until they change."""
+        if name not in ASSETS:
+            raise HTTPException(404, "not found")
+        body = (STATIC / name).read_bytes()
+        fresh = v is not None and v == version_of(body)
+        return Response(body, media_type=ASSETS[name], headers={
+            "Cache-Control": "public, max-age=31536000, immutable" if fresh else "no-cache"})
 
     @app.get("/health")
     def health():

@@ -1,0 +1,1706 @@
+const COLORS = ["#5fd3a6", "#f2b25c", "#7aa7ff", "#e57ab4", "#c3e66d", "#ff8a65"];
+const colorOf = {}; let ci = 0;
+const color = id => colorOf[id] ??= COLORS[ci++ % COLORS.length];
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+const errText = r => typeof r?.detail === "string" ? r.detail
+  : Array.isArray(r?.detail) ? r.detail.map(d => `${d.loc?.at(-1)}: ${d.msg}`).join("; ") : "verzoek mislukt";
+
+// ---------------------------------------------------------------- map
+// Basemap: OpenFreeMap (free vector tiles from OpenStreetMap data, no API key). Other styles:
+// liberty, bright, positron, fiord. Search still works if MapLibre can't load (offline, blocked CDN).
+const MAP_STYLE = "https://tiles.openfreemap.org/styles/dark";
+const HAS_MAP = !!window.maplibregl;
+const empty = () => ({ type: "FeatureCollection", features: [] });
+let map = null, mapReady = Promise.resolve();
+let view = "search";
+if (HAS_MAP) {
+  map = new maplibregl.Map({ container: "map", style: MAP_STYLE, center: [10, 30], zoom: 0.4, attributionControl: { compact: true } });
+  map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+  // The OpenFreeMap style references a few icons its sprite lacks; fill them with a blank image to silence warnings.
+  map.on("styleimagemissing", e => map.addImage(e.id, { width: 1, height: 1, data: new Uint8Array(4) }));
+  mapReady = new Promise(resolve => map.on("load", () => {
+    // the map card is small: start with the attribution collapsed to its (i) button
+    document.querySelector(".maplibregl-ctrl-attrib")?.classList.remove("maplibregl-compact-show");
+    // Dutch place names where OpenStreetMap has them, otherwise the local name
+    for (const l of map.getStyle().layers)
+      if (l.type === "symbol" && l.layout?.["text-field"])
+        map.setLayoutProperty(l.id, "text-field", ["coalesce", ["get", "name:nl"], ["get", "name"]]);
+    map.addSource("regions", { type: "geojson", data: empty() });
+    map.addSource("hits", { type: "geojson", data: empty() });
+    map.addLayer({ id: "region-fill", type: "fill", source: "regions",
+      paint: { "fill-color": ["get", "color"], "fill-opacity": ["case", ["get", "alive"], 0.07, 0.02] } });
+    map.addLayer({ id: "region-line", type: "line", source: "regions", filter: ["get", "alive"],
+      paint: { "line-color": ["get", "color"], "line-width": ["case", ["get", "self"], 2.6, 1.2] } });
+    map.addLayer({ id: "region-line-down", type: "line", source: "regions", filter: ["!", ["get", "alive"]],
+      paint: { "line-color": ["get", "color"], "line-width": 1.2, "line-dasharray": [3, 3] } });
+    map.addLayer({ id: "hit-circle", type: "circle", source: "hits",
+      paint: { "circle-radius": 6, "circle-color": ["get", "color"], "circle-opacity": 0.85,
+               "circle-stroke-color": "#0f1418", "circle-stroke-width": 1.5 } });
+
+    // Region tooltip on hover. Regions nest (e.g. vught inside noord-brabant), so list every region under the cursor.
+    const tip = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 12 });
+    map.on("mousemove", "region-fill", e => {
+      if (edit || isCrawlNode(selfId)) { tip.remove(); return; }  // a crawl node: no region info box
+      if (map.queryRenderedFeatures(e.point, { layers: ["hit-circle"] }).length) { tip.remove(); return; }
+      const seen = new Set(), lines = [];
+      for (const f of e.features) {
+        const p = f.properties; if (seen.has(p.id)) continue; seen.add(p.id);
+        lines.push(`<span class="dot" style="background:${p.color}"></span>${esc(regionName(peers[p.id]))} — ${p.alive ? "online" : "OFFLINE"} · ${p.doc_count} documenten${isCrawlNode(p.id) ? "" : " in " + leavesUnder(p.id).length + " nodes"}`);
+      }
+      tip.setLngLat(e.lngLat).setHTML(lines.join("<br>")).addTo(map);
+    });
+    map.on("mouseleave", "region-fill", () => tip.remove());
+
+    // clicking a result dot highlights that result in the list
+    map.on("click", "hit-circle", e => {
+      const p = e.features[0].properties;
+      showPopup(e.features[0].geometry.coordinates, hitPopupHtml(p));
+      const el = $("hit-" + p.idx);
+      if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); flash(el); }
+    });
+    map.on("mouseenter", "hit-circle", () => map.getCanvas().style.cursor = "pointer");
+    map.on("mouseleave", "hit-circle", () => map.getCanvas().style.cursor = "");
+    // region editor (Instellingen): the outline being edited, its corners and the midpoints between them
+    for (const s of ["edit-shape", "edit-verts", "edit-mids"]) map.addSource(s, { type: "geojson", data: empty() });
+    map.addLayer({ id: "edit-fill", type: "fill", source: "edit-shape", paint: { "fill-color": "#5fd3a6", "fill-opacity": 0.12 } });
+    map.addLayer({ id: "edit-line", type: "line", source: "edit-shape", paint: { "line-color": "#5fd3a6", "line-width": 2 } });
+    map.addLayer({ id: "edit-mid", type: "circle", source: "edit-mids",
+      paint: { "circle-radius": 3.5, "circle-color": "#0f1418", "circle-stroke-color": "#5fd3a6", "circle-stroke-width": 1.5 } });
+    map.addLayer({ id: "edit-vert", type: "circle", source: "edit-verts",
+      paint: { "circle-radius": 6, "circle-color": "#5fd3a6", "circle-stroke-color": "#0f1418", "circle-stroke-width": 1.5 } });
+    // Grabbing a corner: decided before MapLibre sees the press (capture phase), so the map's own
+    // drag-to-pan never starts; panning elsewhere on the map keeps working.
+    const grab = ev => {
+      if (!edit || (ev.button !== undefined && ev.button !== 0)) return;
+      const pt = ev.touches ? ev.touches[0] : ev;
+      const box = map.getCanvas().getBoundingClientRect(), x = pt.clientX - box.left, y = pt.clientY - box.top;
+      const hit = map.queryRenderedFeatures([[x - 7, y - 7], [x + 7, y + 7]], { layers: ["edit-vert"] })[0];
+      if (!hit) return;
+      map.dragPan.disable();
+      const f = hit.properties;
+      dragging = { p: f.p, r: f.r, i: f.i };
+      map.getCanvas().style.cursor = "grabbing";
+    };
+    const release = () => {
+      if (!dragging) return;
+      dragging = null;
+      map.getCanvas().style.cursor = "";
+      map.dragPan.enable();
+    };
+    map.getContainer().addEventListener("mousedown", grab, true);
+    map.getContainer().addEventListener("touchstart", grab, { capture: true, passive: true });
+    addEventListener("mouseup", release);
+    addEventListener("touchend", release);
+    const move = e => {
+      if (!dragging || !edit) return;
+      edit.polys[dragging.p][dragging.r][dragging.i] = [+e.lngLat.lng.toFixed(7), +e.lngLat.lat.toFixed(7)];
+      drawEdit();
+    };
+    map.on("mousemove", move);
+    map.on("touchmove", move);
+    map.on("click", "edit-mid", e => {
+      if (!edit) return;
+      const f = e.features[0].properties, [lon, lat] = e.features[0].geometry.coordinates;
+      edit.polys[f.p][f.r].splice(f.i + 1, 0, [+lon.toFixed(7), +lat.toFixed(7)]);
+      drawEdit();
+    });
+    map.on("contextmenu", "edit-vert", e => {
+      if (!edit) return;
+      e.preventDefault(); e.originalEvent.preventDefault();  // no browser menu
+      const f = e.features[0].properties, ring = edit.polys[f.p][f.r];
+      if (ring.length <= 3) { rmsg("Een vlak heeft minstens drie hoekpunten.", "err"); return; }
+      ring.splice(f.i, 1);
+      drawEdit();
+    });
+    for (const layer of ["edit-vert", "edit-mid"]) {
+      map.on("mouseenter", layer, () => { if (!dragging) map.getCanvas().style.cursor = layer === "edit-vert" ? "grab" : "copy"; });
+      map.on("mouseleave", layer, () => { if (!dragging) map.getCanvas().style.cursor = ""; });
+    }
+    resolve();
+  }));
+} else {
+  $("map").innerHTML = '<p style="padding:20px;color:#8a9aa3">Kaart niet beschikbaar — zoeken werkt nog wel.</p>';
+}
+let popup = null;
+function showPopup(lngLat, html) {
+  popup?.remove();
+  popup = new maplibregl.Popup({ offset: 10, maxWidth: "260px" }).setLngLat(lngLat).setHTML(html).addTo(map);
+}
+const hitPopupHtml = p => p.url
+  ? `<a href="${esc(p.url)}" target="_blank" rel="noopener"><b>${esc(p.title)}</b></a><br>${esc(p.owner)}`
+  : `<b>${esc(p.title)}</b><br>${esc(p.owner)}`;
+const flash = el => { el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 1200); };
+// A peer's region may be a Feature, FeatureCollection or bare geometry.
+const featuresOf = g => !g ? [] : g.type === "FeatureCollection" ? g.features
+  : g.type === "Feature" ? [g] : [{ type: "Feature", geometry: g, properties: {} }];
+function boundsOf(coordsOrGeojson) {
+  let w = 180, s = 90, e = -180, n = -90;
+  const walk = c => typeof c[0] === "number"
+    ? (w = Math.min(w, c[0]), e = Math.max(e, c[0]), s = Math.min(s, c[1]), n = Math.max(n, c[1])) : c.forEach(walk);
+  if (Array.isArray(coordsOrGeojson)) walk(coordsOrGeojson);
+  else featuresOf(coordsOrGeojson).forEach(f => walk(f.geometry.coordinates));
+  return [[w, s], [e, n]];
+}
+
+// ---------------------------------------------------------------- views & URL state
+// The page state lives in the URL (?q=… or ?view=sites), so back/forward and shared links work.
+function align() {
+  if (document.body.classList.contains("home")) return;
+  const m = document.querySelector("main");
+  m.style.marginLeft = innerWidth > 1150 ? Math.max(0, $("f").getBoundingClientRect().left - 28) + "px" : "";
+}
+addEventListener("resize", align);
+function setView(v) {
+  view = v;
+  const home = v === "search" && !$("q").value.trim() && !type;
+  document.body.classList.toggle("home", home);
+  align();
+  if (home && selfName) document.title = `${selfName} — geofed`;
+  document.body.classList.toggle("v-sites", v === "sites");
+  document.body.classList.toggle("v-contact", v === "contact");
+  document.body.classList.toggle("v-settings", v === "settings");
+  if (v !== "settings") stopEdit();
+  $("v-search").hidden = v !== "search";
+  $("v-sites").hidden = v !== "sites";
+  $("v-status").hidden = v !== "status";
+  $("v-settings").hidden = v !== "settings";
+  $("v-contact").hidden = v !== "contact";
+  $("nav-contact").classList.toggle("on", v === "contact");
+  if (v === "contact") { document.title = `Contact${selfName ? " · " + selfName : ""} — geofed`; loadContact(); }
+  $("nav-settings").classList.toggle("on", v === "settings");
+  if (v === "settings") { document.title = `Instellingen${selfName ? " · " + selfName : ""} — geofed`; loadSettings(); }
+  $("nav-status").classList.toggle("on", v === "status");
+  if (v === "status") { document.title = `Status${selfName ? " · " + selfName : ""} — geofed`; loadStatus(); }
+  $("nav-search").classList.toggle("on", v === "search");
+  $("nav-sites").classList.toggle("on", v === "sites");
+  if (HAS_MAP) mapReady.then(() => {
+    map.resize();
+    map.setLayoutProperty("hit-circle", "visibility", v === "search" ? "visible" : "none");
+  });
+  if (v === "sites") loadSites();
+}
+// "All", "News" or "Events": which kind of result the search returns
+let type = "";
+const searchUrl = (q, t) => {
+  const p = new URLSearchParams();
+  if (q) p.set("q", q);
+  if (t) p.set("type", t);
+  return "/" + (p.toString() ? "?" + p : "");
+};
+// a phone (same width as the CSS media query): search and read only, without the map
+const phone = matchMedia("(max-width: 820px)");
+phone.addEventListener("change", () => {
+  if (phone.matches && view === "settings") { history.replaceState(null, "", "/"); fromUrl(); }
+  if (HAS_MAP && !phone.matches) mapReady.then(() => map.resize());  // the map was hidden: it has no size yet
+});
+function fromUrl() {
+  const p = new URLSearchParams(location.search);
+  $("q").value = p.get("q") || "";
+  type = ["news", "event"].includes(p.get("type")) ? p.get("type") : "";
+  document.querySelectorAll("#types a").forEach(a => a.classList.toggle("on", a.dataset.type === type));
+  if (location.pathname === "/contact" || p.get("view") === "contact") setView("contact");
+  else if (p.get("view") === "sites") setView("sites");
+  else if (p.get("view") === "status") setView("status");
+  else if (p.get("view") === "settings" && !phone.matches && !document.body.classList.contains("locked")) setView("settings");  // no managing the node on a phone
+  else if (p.get("view") === "settings" && !phone.matches) {  // only for the operator: log in first, then it opens
+    history.replaceState(null, "", "/"); setView("search");
+    login("Instellingen zijn alleen voor de beheerder van deze node.").then(ok => {
+      if (ok) { history.replaceState(null, "", "/?view=settings"); fromUrl(); }
+    });
+  }
+  else { setView("search"); k = PAGE; if ($("q").value.trim() || type) search(null, true); }
+}
+document.querySelectorAll("#types a, .quick a").forEach(a => a.addEventListener("click", ev => {
+  ev.preventDefault();
+  history.pushState(null, "", searchUrl($("q").value.trim(), a.dataset.type)); fromUrl();
+}));
+window.addEventListener("popstate", fromUrl);
+for (const [id, url] of [["logo", "/"], ["nav-search", null], ["nav-sites", "/?view=sites"], ["nav-status", "/?view=status"], ["nav-settings", "/?view=settings"], ["nav-contact", "/contact"]]) {
+  $(id).addEventListener("click", ev => {
+    ev.preventDefault();
+    const target = url ?? searchUrl($("q").value.trim(), type);
+    if (id === "logo") $("q").value = "";
+    history.pushState(null, "", target); fromUrl();
+  });
+}
+// "/" focuses the search box, like most search engines
+document.addEventListener("keydown", e => {
+  if (e.key === "/" && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) { e.preventDefault(); $("q").focus(); }
+});
+
+// ---------------------------------------------------------------- regions
+let peers = {}, selfId = null, selfName = "", hitsFramed = false;
+let crawlOnly = false;  // a crawl node: its status page only has the missed searches, for its operator
+const statusNav = () => $("nav-status").hidden = crawlOnly && document.body.classList.contains("locked");
+const regionName = p => p?.name || featuresOf(p?.region).map(f => f.properties?.name).find(Boolean) || p?.id || "";
+// The outlines, by version: the peer list says each one's version (region_v), and an outline is
+// fetched only when that changes. Until it is here a region is drawn as its bounding box.
+const outlines = {};  // id -> {v, region, at}
+const boxOf = b => ({ type: "Polygon", coordinates: [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]], [b[0], b[1]]]] });
+async function fetchOutlines(list) {
+  const now = Date.now();
+  await Promise.all(list.filter(p => outlines[p.id]?.v !== p.region_v || (!outlines[p.id].region && now - outlines[p.id].at > 30000))
+    .map(async p => {
+      outlines[p.id] = { v: p.region_v, region: outlines[p.id]?.region || null, at: now };
+      try {
+        const res = await fetch(`/federation/region/${encodeURIComponent(p.id)}`);
+        if (!res.ok) return;
+        const o = await res.json();
+        outlines[p.id] = { v: o.region_v, region: o.region, at: now };
+      } catch { /* the box until next time */ }
+    }));
+}
+// Which region this node serves: shown next to the logo, in the tab title and on the map.
+// the crawl nodes below an aggregator (they hold the documents)
+function leavesUnder(id, seen = new Set()) {
+  const p = peers[id];
+  if (seen.has(id)) return [];
+  if (!p) return [id];  // configured but never seen: a crawl node that is not running
+  seen.add(id);
+  return p.role === "aggregator" ? (p.children || []).flatMap(c => leavesUnder(c, seen)) : [id];
+}
+// a crawl node holds an index; "gemeente" is its role as older nodes still report it
+const isCrawlRole = role => !role || role === "crawl" || role === "gemeente";
+const isCrawlNode = id => isCrawlRole(peers[id]?.role);
+const isCrawlNodeRole = r => isCrawlRole(r.peers.find(p => p.id === r.self)?.role);
+function showSelf(p) {
+  if (selfId && regionName(p) === selfName) return;
+  const first = !selfId;
+  selfId = p.id; selfName = regionName(p);
+  if (view === "contact") loadContact();  // now with the region's name
+  const here = $("here");
+  here.innerHTML = `<span class="dot"></span>${esc(selfName)}`;
+  const n = isCrawlNode(p.id) ? 0 : leavesUnder(p.id).length;
+  here.title = n ? `Een zoekopdracht hier vraagt de nodes in ${selfName} om resultaten.`
+                 : `Je zoekt in ${selfName}: alleen resultaten van deze node.`;
+  crawlOnly = !n && isCrawlNode(p.id); statusNav();
+  here.style.setProperty("--rc", color(selfId));
+  here.hidden = false;
+  const online = leavesUnder(p.id).filter(id => peers[id]?.alive).length;
+  $("tagline").textContent = n ? `Zoeken in ${selfName} · ${online} van ${n} nodes online` : `Zoeken in ${selfName}`;
+  document.title = !$("q").value.trim() && !type && view === "search" ? `${selfName} — geofed`
+    : document.title.replace(/— geofed$/, `— geofed ${selfName}`);
+  align();
+  if (HAS_MAP) mapReady.then(() => {
+    const [[w, s], [e, n]] = boundsOf(p.region);
+    if (first && !hitsFramed && e - w < 300) map.fitBounds([[w, s], [e, n]], { padding: 30, maxZoom: 12, duration: 0 });
+  });
+}
+$("here").addEventListener("click", ev => {
+  ev.preventDefault();
+  if (HAS_MAP && selfId && peers[selfId]) map.fitBounds(boundsOf(peers[selfId].region), { padding: 30, maxZoom: 12 });
+});
+async function loadPeers() {
+  try {
+    const r = await (await fetch("/federation/peers?outlines=false")).json();
+    const features = [];
+    // the outlines this page draws: a crawl node only its own, an aggregator all of them
+    await fetchOutlines(isCrawlNodeRole(r) ? r.peers.filter(p => p.id === r.self) : r.peers);
+    peers = {};
+    for (const p of r.peers.sort((a, b) => a.id.localeCompare(b.id))) {
+      p.region = outlines[p.id]?.v === p.region_v && outlines[p.id].region ? outlines[p.id].region
+        : outlines[p.id]?.region || (p.bbox ? boxOf(p.bbox) : null);
+      peers[p.id] = p; color(p.id);
+    }
+    // a crawl node is about itself only: no count of other regions under its map
+    $("who").hidden = isCrawlNode(r.self);
+    $("who").textContent = `Node voor ${regionName(peers[r.self]) || r.self} · ${r.peers.filter(p => p.alive).length} van ${r.peers.length} regio’s online`;
+    // a crawl node shows only its own region; an aggregator shows the regions around and below it
+    const shown = isCrawlNode(r.self) ? r.peers.filter(p => p.id === r.self) : r.peers;
+    for (const p of shown) {
+      if (p.id === r.self && !nodeReady) continue;  // not set up: its "region" is the whole world
+      for (const f of featuresOf(p.region))
+        features.push({ type: "Feature", geometry: f.geometry,
+          properties: { id: p.id, alive: p.alive, doc_count: p.doc_count, color: color(p.id), self: p.id === r.self } });
+    }
+    if (peers[r.self]) showSelf(peers[r.self]);
+    fillRegionSelect(r.self);
+    if (HAS_MAP) { await mapReady; map.getSource("regions").setData({ type: "FeatureCollection", features }); }
+  } catch (e) { $("who").hidden = false; $("who").textContent = "node niet bereikbaar"; }
+}
+
+// ---------------------------------------------------------------- search
+const PAGE = 10;
+let k = PAGE;
+// a search that found little: sent along with the next one within a minute, so the node's
+// missed log knows what people searched instead (the node itself does not link searches)
+const FEW = 3, FOLLOW_MS = 60_000;
+let lastMiss = null;
+
+// A snippet around the first query word, with the query words in bold.
+function snippet(body, terms, len = 260) {
+  const text = String(body || "").replace(/\s+/g, " ").trim();
+  const norm = s => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+  const lower = norm(text);
+  let at = -1;
+  for (const t of terms) { const i = lower.indexOf(t); if (i >= 0 && (at < 0 || i < at)) at = i; }
+  let start = at > 80 ? text.lastIndexOf(" ", at - 60) + 1 : 0;
+  let out = text.slice(start, start + len);
+  if (start + len < text.length) out = out.replace(/\s+\S*$/, "") + " …";
+  if (start > 0) out = "… " + out;
+  let html = esc(out);
+  if (terms.length) {
+    const re = new RegExp("(" + terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")", "gi");
+    // match on the accent-stripped text, then bold the same spans of the original
+    const plain = norm(out), marks = [];
+    for (const m of plain.matchAll(re)) marks.push([m.index, m.index + m[0].length]);
+    if (marks.length) {
+      let res = "", pos = 0;
+      for (const [a, b] of marks) { res += esc(out.slice(pos, a)) + "<mark>" + esc(out.slice(a, b)) + "</mark>"; pos = b; }
+      html = res + esc(out.slice(pos));
+    }
+  }
+  return html;
+}
+
+// ---- dates on results
+const dayOf = iso => new Date(iso.slice(0, 10) + "T12:00:00");
+const hasTime = iso => iso.length > 10;
+const LOCALE = "nl-NL";
+const fmtDate = iso => dayOf(iso).toLocaleDateString(LOCALE, { day: "numeric", month: "short", year: "numeric" });
+const fmtTime = iso => iso.slice(11, 16);
+const isoDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const todayIso = () => isoDay(new Date());  // the local day, not UTC's
+// When an event really ends: an end at midnight on a later day is the end of the day before
+// (visitvught.nl: a run on 20 Dec "ends" 21 Dec 00:00), so that day, without a time.
+function endOf(h) {
+  if (!h.ends) return null;
+  if (fmtTime(h.ends) === "00:00" && h.ends.slice(0, 10) > h.date.slice(0, 10)) {
+    const d = dayOf(h.ends); d.setDate(d.getDate() - 1); return isoDay(d);
+  }
+  return h.ends;
+}
+const lastDay = h => (endOf(h) || h.date).slice(0, 10);
+function dateTile(h) {
+  const start = h.date.slice(0, 10), last = lastDay(h), today = todayIso();
+  // started and still running (an exhibition, a market until February): until when, not a day gone by
+  const running = start < today && last >= today;
+  const d = dayOf(running ? last : start), month = esc(d.toLocaleDateString(LOCALE, { month: "short" }).replace(".", ""));
+  return `<div class="tile${last < today ? " past" : ""}" title="${esc(fmtDate(start) + (last > start ? " t/m " + fmtDate(last) : ""))}">
+    <div class="m">${running ? "t/m" : month}</div>
+    <div class="d">${d.getDate()}</div>
+    <div class="w">${running ? month : esc(d.toLocaleDateString(LOCALE, { weekday: "short" }))}</div></div>`;
+}
+function eventLine(h) {
+  const parts = [], end = endOf(h);
+  const allDay = fmtTime(h.date) === "00:00" && (!end || !hasTime(end) || fmtTime(end) === "23:59");
+  let when = fmtDate(h.date) + (allDay ? " · hele dag" : hasTime(h.date) ? " · " + fmtTime(h.date) : "");
+  if (allDay) { if (end && end.slice(0, 10) !== h.date.slice(0, 10)) when += " – " + fmtDate(end); }
+  else if (end && end !== h.date && hasTime(end)) when += (end.slice(0, 10) === h.date.slice(0, 10) ? "–" : " – " + fmtDate(end) + " ") + fmtTime(end);
+  else if (end && end.slice(0, 10) !== h.date.slice(0, 10)) when += " – " + fmtDate(end);
+  parts.push(esc(when));
+  if (h.venue) parts.push(esc(h.venue));
+  const cancelled = (h.tags || []).includes("cancelled") ? `<span class="badge">Geannuleerd</span> · ` : "";
+  return cancelled + parts.join(" · ");
+}
+
+// the crawl node a result comes from, as a link to it with the same search (?q=…&type=…)
+function nodeLink(id) {
+  const name = `<span class="dot" style="background:${color(id)}"></span>${esc(regionName(peers[id]) || id)}`;
+  const url = peers[id]?.url;
+  if (!url || id === selfId) return `<span>${name}</span>`;
+  return `<a class="node" href="${esc(url.replace(/\/$/, "") + "/" + location.search)}" title="Zoek op de node van ${esc(regionName(peers[id]) || id)}">${name}</a>`;
+}
+function crumb(url) {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.replace(/^www\./, "");
+    const path = (u.pathname + u.search).replace(/\/$/, "").split("/").filter(Boolean).map(decodeURIComponent).join(" › ");
+    return { host, path: path ? " › " + path : "" };
+  } catch { return { host: url, path: "" }; }
+}
+
+async function search(ev, frame = !!ev) {
+  if (ev) { ev.preventDefault(); k = PAGE; }
+  const q = $("q").value.trim();
+  if (!q && !type) { history.pushState(null, "", "/"); fromUrl(); return; }
+  if (ev) {
+    const url = searchUrl(q, type);
+    if (location.pathname + location.search !== url) history.pushState(null, "", url);
+  }
+  if (view !== "search" || document.body.classList.contains("home")) setView("search");
+  const label = type === "news" ? "Nieuws" : type === "event" ? "Komende evenementen" : "";
+  document.title = `${q || label}${q && label ? " · " + label : ""} — geofed${selfName ? " " + selfName : ""}`;
+  const params = new URLSearchParams({ q, k: q ? k : PAGE });
+  if (type) params.set("kind", type);
+  // events: upcoming, soonest first. News: newest first when browsing, by relevance (with a
+  // freshness boost) when searching. All: relevance, with fresh news and near events boosted.
+  if (type === "event") { params.set("upcoming", "true"); params.set("sort", "soonest"); }
+  if (type === "news" && !q) params.set("sort", "newest");
+  if (q && lastMiss && lastMiss.q !== q && Date.now() - lastMiss.t < FOLLOW_MS) params.set("prev", lastMiss.q);
+  let res, r;
+  try { res = await fetch("/search?" + params); r = await res.json(); }
+  catch { $("meta").textContent = "De zoeknode is niet bereikbaar."; $("meta").className = "meta err"; return; }
+  if (!res.ok) { $("meta").textContent = errText(r); $("meta").className = "meta err"; $("hits").innerHTML = ""; return; }
+
+  $("meta").className = "meta";
+  if (q && q !== lastMiss?.q) lastMiss = r.hits.length < FEW ? { q, t: Date.now() } : null;
+  const one = r.hits.length === 1;
+  const noun = type === "event" ? (one ? "komend evenement" : "komende evenementen")
+             : type === "news" ? (one ? "artikel" : "artikelen") : (one ? "resultaat" : "resultaten");
+  const browsing = !q;  // a tab without a search: just the latest items, no paging
+  const count = browsing ? (one ? (type === "event" ? "Het eerstvolgende evenement" : "Het nieuwste artikel")
+                               : type === "event" ? `De eerstvolgende ${r.hits.length} evenementen`
+                                                  : `De ${r.hits.length} nieuwste artikelen`)
+                         : `${r.hits.length}${r.hits.length >= k ? "+" : ""} ${noun}`;
+  const searched = Object.values(r.nodes).filter(n => n.status === "ok").length;
+  // slow: it is up, but the search did not wait for it (its usual answer time had long passed)
+  const slow = Object.values(r.nodes).filter(n => n.status === "slow").length;
+  const offline = Object.keys(r.nodes).length - searched - slow;
+  $("meta").innerHTML = `${count} (${(r.took_ms / 1000).toFixed(2).replace(".", ",")} s, ${isCrawlNode(r.coordinator) ? "alleen " + esc(selfName || r.coordinator) : searched + " " + (searched === 1 ? "node" : "nodes") + " doorzocht"})` +
+    (slow ? ` · ${slow} ${slow === 1 ? "node antwoordde" : "nodes antwoordden"} te laat` : "") +
+    (offline ? ` · <a href="/?view=status" class="to-status">${offline} offline</a>` : "");
+
+  popup?.remove();
+  // bold the query words and the variants the search also matched (spelling, compound words)
+  const terms = [...(r.terms || []), ...Object.values(r.expanded || {}).flat()];
+  // a word that occurs nowhere was matched by its spelling variant: say so, like search engines do
+  const spell = r.spelling || {};
+  if (Object.keys(spell).length) {
+    const fixed = (r.terms || []).map(t => spell[t]?.[0] ?? t).join(" ");
+    $("meta").insertAdjacentHTML("afterbegin",
+      `<span class="spell">Inclusief resultaten voor <a id="spell-fix"><b>${esc(fixed)}</b></a></span>`);
+    $("spell-fix").onclick = () => { $("q").value = fixed; search(new Event("submit")); };
+  }
+  const hitFeatures = [];
+  const list = $("hits");
+  if (!r.hits.length) {
+    list.innerHTML = `<div class="empty"><p>Geen ${type === "event" ? "komende evenementen" : type === "news" ? "nieuws" : "resultaten"}${q ? ` voor <b>${esc(q)}</b>` : ""}.</p>` +
+      `<p>Probeer andere of minder woorden.</p>` +
+      (q && isCrawlNode(selfId) ? `<p>Mist er een website? <a href="/?view=sites#voorstellen" class="to-propose">Stel hem voor</a>.</p>` : "") + `</div>`;
+  } else list.innerHTML = r.hits.map((h, i) => {
+    const c = h.url ? crumb(h.url) : null;
+    const title = h.url ? `<a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(h.title)}</a>` : `<span class="nolink">${esc(h.title)}</span>`;
+    const ev = h.kind === "event" && h.date;
+    const when = h.kind === "news" && h.date
+      ? `<div class="when"><span class="badge">Nieuws</span><span>${esc(fmtDate(h.date))}</span><span class="ago">${esc(ago(h.date))}</span></div>` : "";
+    return `<div class="hit${ev ? " event" : ""}" id="hit-${i}">
+      ${ev ? dateTile(h) : ""}
+      ${c ? `<a class="crumb" href="${esc(h.url)}" target="_blank" rel="noopener" tabindex="-1">
+               <span class="fav">${esc(c.host[0]?.toUpperCase() || "?")}</span>
+               <span class="cw"><span class="site">${esc(c.host)}${typeBadges(h.site_types)}</span><span class="path">${esc(c.path)}</span></span></a>` : ""}
+      <h3>${title}</h3>
+      ${ev ? `<div class="evmeta">${eventLine(h)}</div>` : ""}
+      ${when}<div class="snip">${snippet(h.body, terms)}</div>
+      <div class="hmeta" title="score ${h.score.toFixed(3)} · geleverd door ${esc(h.served_by)}">
+        ${nodeLink(h.owner)}
+        ${!h.location ? `<span title="Deze pagina heeft geen eigen plek: ze gaat over het hele gebied">hele gebied</span>` : ""}
+        ${h.distance_km != null ? `<span>${String(h.distance_km).replace(".", ",")} km verderop</span>` : ""}
+        ${h.location && HAS_MAP ? `<button class="onmap" data-i="${i}">Toon op kaart</button>` : ""}
+      </div></div>`;
+  }).join("");
+  r.hits.forEach((h, i) => {
+    if (!h.location) return;
+    const lngLat = [h.location.lon, h.location.lat];
+    hitFeatures.push({ type: "Feature", geometry: { type: "Point", coordinates: lngLat },
+      properties: { idx: i, title: h.title, url: h.url || "", owner: h.owner, color: color(h.owner) } });
+    const btn = list.querySelector(`button[data-i="${i}"]`);
+    if (btn) btn.onclick = () => {
+      map.flyTo({ center: lngLat, zoom: Math.max(map.getZoom(), 12) });
+      showPopup(lngLat, hitPopupHtml({ title: h.title, url: h.url, owner: h.owner }));
+    };
+  });
+  $("more").hidden = browsing || r.hits.length < k || k >= 100;
+
+  if (HAS_MAP) {
+    await mapReady;
+    map.getSource("hits").setData({ type: "FeatureCollection", features: hitFeatures });
+    // frame the results
+    if (hitFeatures.length && frame) hitsFramed = true;
+    if (hitFeatures.length && frame)
+      map.fitBounds(boundsOf(hitFeatures.map(f => f.geometry.coordinates)), { padding: 40, maxZoom: 11, duration: 600 });
+  }
+}
+$("f").addEventListener("submit", search);
+$("more").onclick = () => { k = Math.min(100, k + PAGE); search(); };
+
+// ---------------------------------------------------------------- hand-picked sites
+// Each crawl node keeps its own crawl list and crawls it. A page gets a position only from
+// clear evidence (its own coordinates, the site's pin or address); otherwise it is about the whole region.
+let region = null, pin = null;
+const msg = (text, cls = "") => { $("s-msg").textContent = text; $("s-msg").className = "meta " + cls; };
+// a visitor proposes a website: it joins the operator's suggestions; nothing is crawled until they add it
+const pmsg = (text, cls = "") => { $("p-msg").textContent = text; $("p-msg").className = "meta " + cls; };
+$("voorstellen").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const body = { url: $("p-url").value.trim(), name: $("p-name").value.trim(), note: $("p-note").value.trim(), website: $("p-website").value };
+  $("p-send").disabled = true;
+  try {
+    const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/proposals`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const r = await res.json();
+    if (!res.ok) { pmsg(errText(r), "err"); return; }
+    if (r.status === "listed") { pmsg(`${r.name} staat al in de crawllijst.`); return; }
+    pmsg(r.status === "again" ? "Deze website was al voorgesteld. Bedankt: je voorstel telt mee, zodat de beheerder ziet dat meer mensen hem willen."
+       : r.status === "known" ? "De beheerder heeft deze website al eens bekeken. Bedankt: je voorstel wordt doorgegeven."
+       : "Bedankt! De beheerder bekijkt je voorstel.");
+    $("voorstellen").reset();
+  } catch { pmsg("De node is niet bereikbaar.", "err"); }
+  finally { $("p-send").disabled = false; }
+});
+
+// A node manages and crawls only its own sites: a crawl node its own, an aggregator none.
+function fillRegionSelect(self) {
+  const own = isCrawlNode(self), first = region === null && own;
+  region = own ? self : null;
+  if (first && view === "sites") loadSites();  // the page opened on Sites before this node knew its region
+  $("nav-sites").hidden = !own;
+  $("s-form").hidden = !own;
+  $("s-lead").hidden = !own;
+  $("s-title").textContent = own ? `Index voor ${regionName(peers[self])}` : "Index";
+  const el = $("s-elsewhere");
+  el.hidden = own;
+  if (!own) {
+    const links = leavesUnder(self).filter(id => peers[id]?.url)
+      .map(id => `<a href="${esc(peers[id].url)}/?view=sites" target="_blank" rel="noopener">${esc(regionName(peers[id]))}</a>`);
+    const html = `${esc(regionName(peers[self]))} verzamelt alleen resultaten en crawlt niets. Elke node met een eigen index beheert en crawlt zijn eigen sites` +
+      (links.length ? `: ${links.join(", ")}.` : ".");
+    if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
+  }
+}
+
+// coordinates → "Taalstraat 1, 5261 BD Vught" (the node looks it up once and caches it)
+const addresses = new Map();
+const addrKey = loc => `${loc.lat.toFixed(5)},${loc.lon.toFixed(5)}`;
+function addressOf(loc) {
+  const k = addrKey(loc);
+  if (!addresses.has(k))
+    addresses.set(k, fetch(`/geo/reverse?lat=${loc.lat}&lon=${loc.lon}`).then(r => r.json()).then(r => r.address || null)
+      .catch(() => { addresses.delete(k); return null; }));
+  return addresses.get(k);
+}
+const coords = loc => `${loc.lat.toFixed(5)}, ${loc.lon.toFixed(5)}`;
+// shows a spot as its address (coordinates as a fallback)
+async function showAddress(loc, out, prefix = "") {
+  out.textContent = prefix + coords(loc);
+  const a = await addressOf(loc);
+  if (a && out.dataset.loc === addrKey(loc)) out.innerHTML = `${esc(prefix)}${esc(a)} <span class="c-mute">(${coords(loc)})</span>`;
+}
+
+// says where a location lies: a site must be in this node's region (one elsewhere is added on that region's node).
+// Returns true when the spot belongs to this node.
+async function checkLoc(loc, out) {
+  if (!loc) { out.dataset.loc = ""; out.textContent = "het hele gebied"; return true; }
+  out.dataset.loc = addrKey(loc);
+  showAddress(loc, out);
+  try {
+    const r = await (await fetch(`/federation/route?lat=${loc.lat}&lon=${loc.lon}`)).json();
+    if (r.owner === region) return true;
+    out.dataset.loc = "";  // stop the address replacing the warning
+    out.innerHTML = `${coords(loc)} — <span class="err">` + (r.owner
+      ? `hoort bij <a href="${esc(r.url)}/?view=sites" target="_blank" rel="noopener">${esc(regionName(peers[r.owner]))}</a>; voeg de site daar toe`
+      : "ligt buiten het gebied van deze node") + "</span>";
+    return false;
+  } catch { return true; }  // the node will check again when saving
+}
+
+// An address typed by hand → spots in this node's region to choose from (the node asks Nominatim, cached)
+function addressSearch(input, button, results, onPick) {
+  const go = async () => {
+    const q = input.value.trim();
+    if (q.length < 3) { results.innerHTML = `<div class="f">Typ een adres, bijv. Taalstraat 1.</div>`; return; }
+    button.disabled = true;
+    results.innerHTML = `<div class="f">Zoeken…</div>`;
+    try {
+      const res = await fetch(`/geo/search?q=${encodeURIComponent(q)}`);
+      const r = await res.json();
+      if (!res.ok) { results.innerHTML = `<div class="f err">${esc(errText(r))}</div>`; return; }
+      if (!r.results.length) {
+        results.innerHTML = `<div class="f">Niets gevonden in dit gebied${r.elsewhere ? ` (${r.elsewhere} buiten het gebied)` : ""}. Probeer straat en huisnummer, of kies op de kaart.</div>`;
+        return;
+      }
+      results.innerHTML = r.results.map((x, i) => `<button type="button" data-i="${i}">${esc(x.address)}</button>`).join("");
+      results.querySelectorAll("button").forEach(b => b.onclick = () => {
+        const x = r.results[+b.dataset.i];
+        results.innerHTML = ""; input.value = x.address;
+        onPick({ lat: x.lat, lon: x.lon });
+      });
+    } catch { results.innerHTML = `<div class="f err">node niet bereikbaar</div>`; }
+    finally { button.disabled = false; }
+  };
+  button.onclick = go;
+  input.addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); go(); } });  // not: submit the form
+}
+
+// The location picker: a map in a modal. Resolves {lat, lon}, null (no fixed spot) or undefined (cancelled).
+let lmMap = null, lmMarker = null, lmChoice = null, lmResolve = null;
+function pickLocation(current, label) {
+  const dlg = $("loc-modal");
+  $("lm-for").textContent = label || "";
+  lmChoice = current || null;
+  $("lm-ok").disabled = !lmChoice;
+  $("lm-out").dataset.loc = "";
+  $("lm-addr").value = ""; $("lm-addr-res").innerHTML = "";
+  $("lm-out").textContent = lmChoice ? coords(lmChoice) : "nog niets";
+  dlg.showModal();
+  if (!HAS_MAP) { $("lm-map").innerHTML = '<p style="padding:20px;color:#8a9aa3">Kaart niet beschikbaar.</p>'; }
+  else {
+    if (!lmMap) {
+      lmMap = new maplibregl.Map({ container: "lm-map", style: MAP_STYLE, center: [5.3, 51.65], zoom: 11, attributionControl: { compact: true } });
+      lmMap.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+      lmMap.dragRotate.disable(); lmMap.touchZoomRotate.disableRotation();
+      lmMap.on("styleimagemissing", e => lmMap.addImage(e.id, { width: 1, height: 1, data: new Uint8Array(4) }));
+      lmMap.on("load", () => {
+        for (const l of lmMap.getStyle().layers)
+          if (l.type === "symbol" && l.layout?.["text-field"])
+            lmMap.setLayoutProperty(l.id, "text-field", ["coalesce", ["get", "name:nl"], ["get", "name"]]);
+        lmMap.addSource("area", { type: "geojson", data: empty() });
+        lmMap.addLayer({ id: "g-fill", type: "fill", source: "area", paint: { "fill-color": "#5fd3a6", "fill-opacity": 0.06 } });
+        lmMap.addLayer({ id: "g-line", type: "line", source: "area", paint: { "line-color": "#5fd3a6", "line-width": 2 } });
+        lmShowArea();
+      });
+      lmMap.on("click", e => lmSet({ lat: +e.lngLat.lat.toFixed(6), lon: +e.lngLat.wrap().lng.toFixed(6) }));
+    }
+    lmMap.resize();
+    if (lmMap.isStyleLoaded()) lmShowArea();
+    if (lmChoice) lmSet(lmChoice, false); else { lmMarker?.remove(); lmMarker = null; }
+  }
+  return new Promise(resolve => { lmResolve = resolve; });
+}
+function lmShowArea() {
+  const g = peers[region]?.region;
+  if (!g || !lmMap.getSource("area")) return;
+  lmMap.getSource("area").setData(g);
+  lmMap.fitBounds(lmChoice ? [[lmChoice.lon - 0.02, lmChoice.lat - 0.012], [lmChoice.lon + 0.02, lmChoice.lat + 0.012]]
+                           : boundsOf(g), { padding: 30, duration: 0 });
+}
+async function lmSet(loc, check = true) {
+  lmChoice = loc;
+  if (!lmMap) {  // no map: an address found by search still works
+  } else if (!lmMarker) {
+    lmMarker = new maplibregl.Marker({ color: "#5fd3a6", draggable: true }).setLngLat([loc.lon, loc.lat]).addTo(lmMap);
+    lmMarker.on("dragend", () => { const p = lmMarker.getLngLat().wrap(); lmSet({ lat: +p.lat.toFixed(6), lon: +p.lng.toFixed(6) }); });
+  } else lmMarker.setLngLat([loc.lon, loc.lat]);
+  $("lm-ok").disabled = true;
+  const ok = await checkLoc(loc, $("lm-out"));
+  if (lmChoice === loc) $("lm-ok").disabled = !ok;  // a spot in another node's region cannot be chosen here
+}
+function lmClose(value) {
+  $("loc-modal").close();
+  const r = lmResolve; lmResolve = null;
+  r?.(value);
+}
+$("lm-ok").onclick = () => lmClose(lmChoice);
+$("lm-none").onclick = () => lmClose(null);
+$("lm-cancel").onclick = () => lmClose(undefined);
+$("loc-modal").addEventListener("cancel", ev => { ev.preventDefault(); lmClose(undefined); });  // Esc
+// an address found by search: the pin goes there, and the map follows
+addressSearch($("lm-addr"), $("lm-addr-go"), $("lm-addr-res"), loc => {
+  lmSet(loc);
+  lmMap?.flyTo({ center: [loc.lon, loc.lat], zoom: Math.max(lmMap.getZoom(), 16) });
+});
+
+function setAddPin(loc) {
+  pin = loc;
+  $("s-pin-clear").hidden = !pin;
+  checkLoc(pin, $("s-pin"));
+}
+$("s-pick").onclick = async () => {
+  const loc = await pickLocation(pin, $("s-url").value.trim() || "nieuwe website");
+  if (loc !== undefined) setAddPin(loc);
+};
+$("s-pin-clear").onclick = () => setAddPin(null);
+function setPin() { pin = null; $("s-pin").dataset.loc = ""; $("s-pin").textContent = "het hele gebied";
+  $("s-pin-clear").hidden = true; }
+
+let sitesTimer = null;
+async function loadSites() {
+  clearTimeout(sitesTimer);
+  if (view !== "sites" || !region) return;
+  const want = region;
+  let busy = false;
+  try {
+    const res = await fetch(`/regions/${encodeURIComponent(want)}/sites`);
+    const r = await res.json();
+    if (want !== region) return;
+    if (!res.ok) { $("s-list").innerHTML = `<div class="f err">${esc(errText(r))}</div>`; return; }
+    busy = r.sites.some(s => s.state === "crawling" || s.state === "queued");
+    lastDismissed = r.dismissed || [];
+    renderSites(r.sites, r.excluded || [], false, r.suggestions || []);
+    const firstShow = $("voorstellen").hidden;
+    $("voorstellen").hidden = false;  // a crawl node: visitors can propose a website
+    if (firstShow && location.hash === "#voorstellen") { $("voorstellen").scrollIntoView({ block: "start" }); $("p-url").focus(); }
+  } catch { $("s-list").innerHTML = `<div class="f err">node niet bereikbaar</div>`; }
+  finally {
+    if (want === region) sitesTimer = setTimeout(loadSites, busy ? 2000 : 10000);
+  }
+}
+
+function ago(iso) {
+  const d = Math.round((new Date(new Date().toDateString()) - new Date(new Date(iso.slice(0, 10)).toDateString())) / 864e5);
+  return d <= 0 ? "vandaag" : d === 1 ? "gisteren" : d < 14 ? `${d} dagen geleden` : d < 60 ? `${Math.round(d / 7)} weken geleden` : "";
+}
+
+const STATE_NL = { alias: "alias", done: "klaar", crawling: "bezig", queued: "in wachtrij", error: "fout",
+  interrupted: "onderbroken", cancelled: "geannuleerd", new: "nieuw" };
+
+// ---------------------------------------------------------------- status (aggregator nodes)
+// The tree below this node, checked live by the node on every load: each crawl node is asked now.
+const ST = { up: ["online", "ok"], down: ["offline", "bad"], unknown: ["nooit gezien", "off"], loop: ["lus", "bad"] };
+const errNl = e => /timeout/i.test(e) ? "geen antwoord op tijd" : /Connect/i.test(e) ? "geen verbinding" : "fout van de node";
+const secsAgo = s => s < 90 ? `${Math.round(s)} s geleden` : s < 5400 ? `${Math.round(s / 60)} min geleden` : `${Math.round(s / 3600)} uur geleden`;
+const crawlNodes = n => n.role === "aggregator" ? (n.children || []).flatMap(crawlNodes) : [n];
+let statusTimer = null, statusTree = null;
+
+async function loadStatus() {
+  clearTimeout(statusTimer);
+  if (view !== "status") return;
+  try {
+    statusTree = await (await fetch("/federation/status")).json();
+    renderStatus(statusTree);
+    if (statusTree.role === "aggregator") renderRequests((await (await fetch("/children")).json()).requests || []);
+    else $("st-req").hidden = true;
+    loadMissed();
+  } catch { $("st-tree").innerHTML = `<div class="f err">node niet bereikbaar</div>`; }
+  statusTimer = setTimeout(loadStatus, 5000);
+}
+
+function statusRow(n, depth) {
+  const [label, cls] = ST[n.status] || [n.status, "off"];
+  const agg = n.role === "aggregator";
+  const kids = agg ? crawlNodes(n) : [];
+  const facts = [
+    esc(n.id),
+    agg ? `${kids.filter(k => k.status === "up").length} van ${kids.length} nodes online`
+        : n.status === "up" ? `${n.docs} documenten` : null,
+    n.status === "up" && n.ms != null ? `${Math.round(n.ms)} ms` : null,
+    !agg && n.status === "up" && n.url ? `<a href="${esc(n.url)}/?view=sites" target="_blank" rel="noopener">sites beheren ↗</a>` : null,
+    n.url ? esc(n.url) : "geen adres bekend",
+    n.status === "down" ? errNl(n.error || "") : null,
+    n.status !== "up" && n.last_seen_s != null ? `laatst gezien ${secsAgo(n.last_seen_s)}` : null,
+  ].filter(Boolean).join(" · ");
+  const c = n.contact || {};
+  const who = [c.name, c.organisation].filter(Boolean).map(esc).join(", ");
+  const reach = [c.email ? `<a href="mailto:${esc(c.email)}">${esc(c.email)}</a>` : null, c.phone ? esc(c.phone) : null].filter(Boolean).join(" · ");
+  const contact = n.status === "up" ? (who || reach ? `<div class="f">Beheer: ${[who, reach].filter(Boolean).join(" · ")}</div>`
+                                                     : `<div class="f">Geen contactgegevens ingevuld</div>`) : "";
+  const acts = depth === 1 ? `<div class="acts admin">
+      <button class="sec" data-edit="${esc(n.id)}">Wijzigen</button>
+      <button class="sec danger" data-del="${esc(n.id)}">Verwijderen</button></div>` : "";
+  return `<div class="strow" style="--d:${depth - 1}"><span class="sdot ${cls}"></span>
+      <div class="sbody"><div class="t">${n.url && n.status === "up" ? `<a href="${esc(n.url)}/" target="_blank" rel="noopener">${esc(n.name || n.id)}</a>` : esc(n.name || n.id)} <span class="state ${esc(n.status)}">${label}</span>
+        <span class="kind">${agg ? "regio" : isCrawlRole(n.role) ? "node" : ""}</span></div>
+        <div class="f">${facts}</div>${contact}</div>${acts}</div>` +
+    (n.children || []).map(c => statusRow(c, depth + 1)).join("");
+}
+
+function renderStatus(t) {
+  $("st-title").textContent = `Status · ${t.name}`;
+  if (t.role !== "aggregator") {
+    $("st-sum").innerHTML = "Dit is een node met een eigen index: hij crawlt zelf en heeft geen regio’s onder zich.";
+    $("st-tree").innerHTML = ""; $("c-form").hidden = true; return;
+  }
+  $("c-form").hidden = false;
+  const all = crawlNodes(t), up = all.filter(n => n.status === "up").length;
+  $("st-sum").innerHTML = `<b>${up}</b> van ${all.length} nodes online`;
+  $("st-tree").innerHTML = (t.children || []).map(c => statusRow(c, 1)).join("") ||
+    `<div class="f">Nog geen regio’s onder ${esc(t.name)}.</div>`;
+  $("st-tree").querySelectorAll("[data-edit]").forEach(b => b.onclick = () => editChild(b.dataset.edit));
+  $("st-tree").querySelectorAll("[data-del]").forEach(b => b.onclick = () => removeChild(b.dataset.del));
+}
+
+async function loadMissed() {
+  if (document.body.classList.contains("locked")) { $("st-missed").hidden = true; return; }
+  const res = await fetch("/admin/missed");
+  if (!res.ok) { $("st-missed").hidden = true; return; }
+  const m = await res.json();
+  $("st-missed").hidden = false;
+  const times = n => n === 1 ? "1 keer" : `${n} keer`;
+  $("st-missed-list").innerHTML = m.queries.map(q => {
+    const facts = [q.zero === q.searches ? `${times(q.zero)} niets gevonden`
+                   : `${times(q.searches)} gezocht, ${q.zero ? times(q.zero) + " niets gevonden" : "steeds minder dan " + m.few + " resultaten"}`,
+                   q.next.length ? "daarna: " + q.next.map(x => `<a href="${esc(searchUrl(x.query, ""))}">${esc(x.query)}</a>${x.times > 1 ? ` (${x.times}×)` : ""}`).join(", ") : null];
+    return `<div class="strow"><div class="sbody"><div class="t"><a href="${esc(searchUrl(q.query, ""))}">${esc(q.query)}</a></div>
+      <div class="f">${facts.filter(Boolean).join(" · ")}</div></div></div>`;
+  }).join("") || `<div class="f">De afgelopen ${m.days} dagen vond elke zoekopdracht hier genoeg.</div>`;
+}
+
+function renderRequests(reqs) {
+  $("st-req").hidden = !reqs.length;
+  $("st-req-list").innerHTML = reqs.map(r => `<div class="req"><div class="sbody">
+      <div class="t">${esc(r.name)} <span class="kind">${r.role === "aggregator" ? "regio" : "node"}</span></div>
+      <div class="f">${esc(r.id)} · <a href="${esc(r.url)}/" target="_blank" rel="noopener">${esc(r.url)}</a></div></div>
+      <button class="btn admin" data-admit="${esc(r.id)}">Toevoegen</button>
+      <button class="sec danger admin" data-decline="${esc(r.id)}">Weigeren</button></div>`).join("");
+  $("st-req-list").querySelectorAll("[data-admit]").forEach(b => b.onclick = async () => {
+    const res = await fetch("/children", { method: "POST", headers: { "content-type": "application/json" },
+                                           body: JSON.stringify({ id: b.dataset.admit }) });
+    cmsg(res.ok ? `${b.dataset.admit} toegevoegd aan ${selfName}.` : errText(await res.json()), res.ok ? "ok" : "err");
+    loadStatus();
+  });
+  $("st-req-list").querySelectorAll("[data-decline]").forEach(b => b.onclick = async () => {
+    if (!confirm(`De aanmelding van ${b.dataset.decline} weigeren? Hij kan later nog via Regio toevoegen worden opgenomen.`)) return;
+    await fetch(`/children/${encodeURIComponent(b.dataset.decline)}/decline`, { method: "POST" });
+    loadStatus();
+  });
+}
+const cmsg = (text, cls = "") => { $("c-msg").textContent = text; $("c-msg").className = "meta " + cls; };
+async function editChild(id) {
+  const r = await (await fetch("/children")).json();
+  const c = r.children.find(x => x.id === id);
+  if (!c) return;
+  $("c-id").value = c.id; $("c-id").readOnly = true;
+  $("c-name").value = c.name || ""; $("c-url").value = c.url || ""; derivedHint();
+  $("c-title").textContent = `${c.display_name} wijzigen`; $("c-save").textContent = "Opslaan"; $("c-cancel").hidden = false;
+  $("c-form").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+function resetChildForm() {
+  ["c-id", "c-name", "c-url"].forEach(id => $(id).value = ""); $("c-id").readOnly = false; derivedHint();
+  $("c-title").textContent = "Regio toevoegen"; $("c-save").textContent = "Toevoegen"; $("c-cancel").hidden = true;
+}
+$("c-cancel").onclick = resetChildForm;
+async function removeChild(id) {
+  const n = statusTree?.children?.find(c => c.id === id);
+  if (!confirm(`${n?.name || id} verwijderen uit ${selfName}?\nDe node zelf en zijn gegevens blijven bestaan; hij wordt alleen niet meer gevraagd.`)) return;
+  const res = await fetch(`/children/${encodeURIComponent(id)}`, { method: "DELETE" });
+  const r = await res.json();
+  if (!res.ok) cmsg(errText(r), "err"); else cmsg(`${n?.name || id} verwijderd.`, "ok");
+  loadStatus();
+}
+$("c-form").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const body = { id: $("c-id").value.trim(), name: $("c-name").value.trim(), url: $("c-url").value.trim() || null };
+  const editing = $("c-id").readOnly;
+  $("c-save").disabled = true;
+  try {
+    const res = await fetch("/children", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const r = await res.json();
+    if (!res.ok) { cmsg(errText(r), "err"); return; }
+    cmsg(editing ? `${r.id} opgeslagen.` : `${r.id} toegevoegd aan ${selfName}.`, "ok");
+    resetChildForm(); loadStatus();
+  } catch { cmsg("node niet bereikbaar", "err"); }
+  finally { $("c-save").disabled = false; }
+});
+document.addEventListener("click", ev => {
+  const a = ev.target.closest("a.to-status");
+  if (a) { ev.preventDefault(); history.pushState(null, "", "/?view=status"); fromUrl(); }
+});
+
+// The crawl list of this crawl node: one list, every entry alike
+let editing = null;  // id of the entry whose edit form is open
+// where an entry is: its pin, its own address (found on its pages), or the whole region
+const sitePlace = s => s.pinned ? `speld op ${s.lat.toFixed(4)}, ${s.lon.toFixed(4)}`
+  : s.address && s.lat != null ? `adres van de website: ${s.address}`
+  : s.lat != null ? `adres van de website (${s.lat.toFixed(4)}, ${s.lon.toFixed(4)})` : "het hele gebied";
+// website types (sitetypes.py): they steer the crawl and are shown with every result
+const SITE_TYPES = {
+  overheid: ["Overheid", "gemeente, provincie, waterschap: veel pagina’s, elke week"],
+  bedrijf: ["Bedrijf", "winkel of bedrijf: een paar pagina’s, elke maand"],
+  vereniging: ["Vereniging", "club of stichting: nieuws en agenda eerst, elke week"],
+  nieuws: ["Nieuws", "nieuwssite: artikelen eerst, elke dag"],
+  evenementen: ["Evenementen", "agenda: evenementen eerst, elke dag"],
+  persoonlijk: ["Persoonlijk", "persoonlijke site of blog: een paar pagina’s, elke maand"],
+};
+const typeChips = (name, chosen = []) => Object.entries(SITE_TYPES).map(([k, [label, help]]) =>
+  `<label class="tchip" title="${esc(help)}"><input type="checkbox" name="${name}" value="${k}" ${chosen.includes(k) ? "checked" : ""}>${label}</label>`).join("");
+const typeBadges = types => (types || []).map(t => `<span class="stype" title="${esc(SITE_TYPES[t]?.[1] || "")}">${esc(SITE_TYPES[t]?.[0] || t)}</span>`).join("");
+const checkedTypes = root => [...root.querySelectorAll('input[name="type"]:checked')].map(i => i.value);
+const everyNl = h => !h ? null : h <= 24 ? "elke dag" : h <= 24 * 7 ? "elke week" : "elke maand";
+$("s-types").innerHTML = typeChips("type");
+// a source is local (the whole website belongs to the region) or general (nos.nl: only its articles about the region)
+const KIND_HINT = {
+  local: "Een website uit of over dit gebied: de hele website wordt gelezen en elke pagina hoort bij het gebied. Links naar andere websites worden niet gevolgd, maar als voorstel bewaard.",
+  general: "Een website over het hele land of de regio (nos.nl, bd.nl): hij wordt niet doorzocht. Alleen artikelen over de plaatsen in dit gebied worden opgezocht via zijn nieuws-sitemap, zijn feed en een eventuele pagina voor dit gebied.",
+};
+const SCOPE_HINT = { local: "padvoorvoegsel, bijv. /nieuws", general: "pagina voor dit gebied, bijv. /lokaal/vught" };
+function showKind() {
+  const k = document.querySelector('input[name="s-kind"]:checked').value;
+  $("s-kind-hint").textContent = KIND_HINT[k];
+  $("s-loc").hidden = k === "general";
+  $("s-scope").placeholder = SCOPE_HINT[k];
+}
+document.querySelectorAll('input[name="s-kind"]').forEach(r => r.onchange = showKind);
+showKind();
+
+// two entries in the list that are one website (one redirects to the other): said on both
+function sameText(host, o) {
+  const other = `<a data-same="${esc(o.host)}">${esc(o.name)}</a>`;
+  const plain = host.replace(/^www\./, "").split("/")[0];
+  return o.how === "redirects" ? `Zelfde website als ${other}: ${esc(plain)} stuurt door naar ${esc(o.host)}, dus alleen die wordt geïndexeerd.<span class="admin"> Deze kan uit de lijst.</span>`
+    : o.how === "redirected" ? `Zelfde website als ${other}, dat hierheen doorstuurt.`
+    : `Zelfde website als ${other}.`;
+}
+// the other addresses of this website that are not in the list themselves (bezoekvught.nl → visitvught.nl)
+function alsoAt(s) {
+  const listed = new Set(lastSites.map(x => x.host));
+  const hosts = (s.redirected_from || []).filter(h => !listed.has(h));
+  return hosts.length ? `<div class="full also">Ook bereikbaar als ${hosts.map(esc).join(", ")}: ${hosts.length === 1 ? "stuurt" : "sturen"} hierheen door.</div>` : "";
+}
+function siteRow(s) {
+  const place = sitePlace(s);
+  const host = s.url.replace(/^https?:\/\//, "").replace(/\/$/, "");
+  const st = s.stats || s.last_stats;
+  const when = s.last_crawl ? new Date(s.last_crawl * 1000).toLocaleString(LOCALE, { dateStyle: "short", timeStyle: "short" }) : null;
+  const running = s.state === "crawling" || s.state === "queued";
+  const form = editing === s.id ? `<form class="sedit">
+      <div class="sedit-grid">
+        <fieldset><legend>Algemeen</legend>
+          <label class="fld">Naam<input type="text" name="name" placeholder="${esc(host)}" value="${esc(s.name || "")}"></label>
+          <div class="fld">Soort website<div class="tpick">${typeChips("type", s.types)}</div></div>
+          <div class="row">
+            <label class="fld">Max. pagina’s<input type="number" name="max_pages" min="1" max="5000" placeholder="${s.profile?.max_pages || 50} (uit het type)" value="${s.max_pages || ""}"></label>
+            <label class="fld">${s.local === false ? "Pagina voor dit gebied" : "Alleen pad"}<input type="text" name="scope" placeholder="${s.local === false ? "bijv. /lokaal/vught" : "bijv. /nieuws"}" value="${esc(s.scope || "")}"></label>
+          </div>
+          <div class="fld">Bron<div class="tpick">
+            <label class="tchip"><input type="radio" name="kind" value="local" ${s.local === false ? "" : "checked"}>Lokale website</label>
+            <label class="tchip"><input type="radio" name="kind" value="general" ${s.local === false ? "checked" : ""}>Algemene website</label></div></div>
+          <div class="hint">Lokaal: de hele website hoort bij het gebied. Algemeen: alleen artikelen over de plaatsen in het gebied, opgezocht via sitemap, feed en de pagina voor dit gebied.</div>
+        </fieldset>
+        <fieldset><legend>Locatie</legend>
+          <div class="pin"><b class="where-out">${place}</b></div>
+          <div class="acts"><button type="button" class="sec" data-act="pick">Locatie kiezen…</button>
+            <button type="button" class="sec" data-act="nofix">Geen vaste plek</button></div>
+          <div class="hint">Zonder vaste plek: het adres dat de website zelf noemt, anders het hele gebied.</div>
+        </fieldset>
+      </div>
+      <div class="acts"><button class="btn">Opslaan</button><button type="button" class="sec" data-act="cancel">Annuleren</button></div>
+    </form>` : "";
+  const pages = s.state === "crawling" && st ? `${st.indexed} <span class="c-mute">/ ${st.fetched}</span>` : `${s.doc_count}`;
+  const settings = [
+    s.local === false ? "algemeen: alleen artikelen over het gebied" : "lokaal" + (s.pinned ? " · speld" : s.lat != null ? " · adres" : " · hele gebied"),
+    s.scope ? (s.local === false ? `pagina ${esc(s.scope)}` : `alleen ${esc(s.scope)}`) : null,
+    `max. ${s.max_pages || s.profile?.max_pages || 50}`,
+    everyNl(s.profile?.every_h) ? `${everyNl(s.profile.every_h)} opnieuw` : null,
+  ].filter(Boolean).join(" · ");
+  const look = s.last_stats?.lookup;
+  const where = s.local === false
+    ? "algemene website: alleen artikelen over de plaatsen in het gebied" +
+      (look ? ` · laatste keer ${look.seen} artikelen bekeken, ${look.candidates} opgehaald` : "")
+    : place;
+  return `<div class="srow site" data-id="${esc(s.id)}">
+    <div class="c-name"><div class="t" title="${esc(s.name || host)}">${esc(s.name || host)}</div>
+      <div class="u"><a href="${esc(s.url)}" target="_blank" rel="noopener" title="${esc(s.url)}">${esc(host)}</a></div>
+      ${s.types?.length ? `<div>${typeBadges(s.types)}</div>` : ""}</div>
+    <div><span class="state ${esc(s.state)}">${esc(STATE_NL[s.state] || s.state)}</span></div>
+    <div class="c-num" title="pagina’s geïndexeerd">${pages}</div>
+    <div class="c-when c-mute">${when && s.state !== "crawling" ? when : s.state === "crawling" ? "bezig…" : "nog niet"}</div>
+    <div class="c-set c-mute" title="${esc(where)}">${settings}</div>
+    ${form ? "<div></div>" : `<div class="acts admin">
+      ${s.alias_of ? "" : `<button class="sec" data-act="crawl" ${running ? "disabled" : ""}>${s.last_crawl || s.doc_count ? "Opnieuw indexeren" : "Indexeren"}</button>`}
+      <button class="sec" data-act="edit">Bewerken</button>
+      <button class="sec danger" data-act="remove">Verwijderen</button>
+    </div>`}
+    ${s.error ? `<div class="full err">${esc(s.error)}</div>` : ""}
+    ${s.notice && !s.error ? `<div class="full f">${esc(s.notice)}</div>` : ""}
+    ${(s.same_as || []).map(o => `<div class="full same">${sameText(host, o)}</div>`).join("")}
+    ${alsoAt(s)}
+    ${form ? `<div class="full">${form}</div>` : ""}
+  </div>`;
+}
+
+// three lists in tabs (the crawl list, suggested and excluded websites), each sorted by a column
+// and in pages; the filter works on all three. Page and sort survive the refreshes during a crawl.
+let lastSites = [], lastExcluded = [], lastSuggestions = [], lastDismissed = [], siteTab = "sites";
+const SIZE_KEY = { sites: "sitePageSize", sugg: "suggPageSize", dis: "disPageSize", ex: "exPageSize" };
+const LISTS = {
+  sites: { page: 0, sort: "name", dir: 1 },
+  sugg: { page: 0, sort: "from", dir: -1 },  // proposed by visitors first, then by how many sites link
+  dis: { page: 0, sort: "host", dir: 1 },
+  ex: { page: 0, sort: "at", dir: -1 },
+};
+for (const n in LISTS) LISTS[n].size = +(localStorage.getItem(SIZE_KEY[n]) || 10);
+const SORT_KEYS = {
+  sites: { name: s => (s.name || s.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), state: s => STATE_NL[s.state] || s.state,
+           pages: s => s.doc_count || 0, crawled: s => s.last_crawl || 0,
+           settings: s => `${s.local === false ? 1 : 0} ${(s.types || []).join(",")}` },
+  sugg: { host: x => x.host, from: x => (x.visitor ? 1e6 + 1e3 * x.visitor.times : 0) + x.from.length * 1e2 + Math.min(x.links, 99), links: x => x.links },
+  dis: { host: x => x.host, from: x => x.from.length, links: x => x.links },
+  ex: { name: e => (e.name || e.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), url: e => e.url, at: e => e.at || 0 },
+};
+const DESC_FIRST = new Set(["pages", "crawled", "from", "links", "at"]);  // numbers and dates: highest first
+function sortList(name, items) {
+  const L = LISTS[name], key = SORT_KEYS[name][L.sort] || Object.values(SORT_KEYS[name])[0];
+  return [...items].sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * L.dir; });
+}
+function th(name, key, label) {
+  const L = LISTS[name], on = L.sort === key;
+  return `<button class="th${on ? " on" : ""}" data-list="${name}" data-sort="${key}" title="sorteren op ${esc(label.toLowerCase())}">${esc(label)}${on ? (L.dir > 0 ? " ▲" : " ▼") : ""}</button>`;
+}
+function inPages(name, items) {
+  const L = LISTS[name], pages = Math.max(1, Math.ceil(items.length / L.size));
+  L.page = Math.min(Math.max(0, L.page), pages - 1);
+  const from = L.page * L.size, slice = items.slice(from, from + L.size);
+  return { slice, pager: pager(name, L.page, pages, from + 1, from + slice.length, items.length) };
+}
+$("s-filter").addEventListener("input", () => { for (const n in LISTS) LISTS[n].page = 0; editing = null; renderSites(lastSites, lastExcluded, true); });
+document.querySelectorAll("#s-tabs a").forEach(a => a.addEventListener("click", () => {
+  siteTab = a.dataset.tab; editing = null; renderSites(lastSites, lastExcluded, true);
+}));
+function pager(name, page, pages, from, to, total) {
+  if (total <= 10) return "";
+  const nums = [];
+  for (let i = 0; i < pages; i++)
+    if (i === 0 || i === pages - 1 || Math.abs(i - page) <= 1) nums.push(i);
+    else if (nums.at(-1) !== "…") nums.push("…");
+  return `<div class="spager">
+    <button class="sec" data-list="${name}" data-page="${page - 1}" ${page === 0 ? "disabled" : ""}>‹ Vorige</button>
+    ${nums.map(i => i === "…" ? `<span class="gap">…</span>`
+      : `<button class="sec${i === page ? " on" : ""}" data-list="${name}" data-page="${i}" ${i === page ? 'aria-current="page"' : ""}>${i + 1}</button>`).join("")}
+    <button class="sec" data-list="${name}" data-page="${page + 1}" ${page >= pages - 1 ? "disabled" : ""}>Volgende ›</button>
+    <span class="f">${from}–${to} van ${total}</span>
+    <label class="f">per pagina <select class="psize" data-list="${name}">${[10, 20, 50, 100].map(n => `<option ${n === LISTS[name].size ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+  </div>`;
+}
+function suggRow(x) {
+  const v = x.visitor;
+  const from = [v ? (v.times > 1 ? `bezoekers (${v.times}×)` : "een bezoeker") : "", ...x.from].filter(Boolean).join(", ");
+  const notes = (v?.notes || []).map(n => `<div class="vnote">“${esc(n)}”</div>`).join("");
+  return `<div class="srow site">
+    <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(v?.name || x.host)}</a></div>
+      ${v?.name ? `<div class="vnote">${esc(x.host)}</div>` : ""}${notes}</div>
+    <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
+    <div class="c-num">${x.links}</div>
+    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}" data-name="${esc(v?.name || "")}">Toevoegen…</button>
+      <button class="sec" data-dismiss="${esc(x.host)}">Negeren</button></div>
+  </div>`;
+}
+// how often visitors proposed it, and their notes (Voorgestelde websites, Genegeerd, Uitgesloten)
+const wanted = v => v ? `<div class="vnote">${v.times === 1 ? "1 keer" : v.times + " keer"} voorgesteld door bezoekers</div>` +
+  (v.notes || []).map(n => `<div class="vnote">“${esc(n)}”</div>`).join("") : "";
+function disRow(x) {
+  // dismissed before the links were kept: known again after the next crawl of the sites linking to it
+  const from = x.from.join(", ") || (x.links ? "" : "nog onbekend: volgt na de volgende crawl");
+  return `<div class="srow site">
+    <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.host)}</a></div>${wanted(x.visitor)}</div>
+    <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
+    <div class="c-num">${x.links || ""}</div>
+    <div class="acts admin"><button class="sec" data-undismiss="${esc(x.host)}">Terugzetten</button></div>
+  </div>`;
+}
+function exRow(e) {
+  const at = e.at ? new Date(e.at * 1000).toLocaleString(LOCALE, { dateStyle: "short", timeStyle: "short" }) : "";
+  return `<div class="srow site">
+    <div class="c-name"><div class="t">${esc(e.name || e.url.replace(/^https?:\/\//, ""))}</div>${wanted(e.visitor)}</div>
+    <div class="c-mute c-clip" title="${esc(e.url)}">${esc(e.url)}${e.scope ? " · alleen " + esc(e.scope) : ""}</div>
+    <div class="c-mute">${esc(at)}</div>
+    <div class="acts admin"><button class="sec" data-include="${esc(e.url)}">Weer toestaan</button>
+      <button class="sec danger" data-forget="${esc(e.url)}">Definitief verwijderen</button></div>
+  </div>`;
+}
+
+function renderSites(sites, excluded = [], force = false, suggestions = lastSuggestions) {
+  const list = $("s-list");
+  if (document.body.classList.contains("locked")) siteTab = "sites";  // the other tabs are the operator's
+  lastSites = sites; lastExcluded = excluded; lastSuggestions = suggestions;
+  if (editing && !force && list.querySelector(".sedit")) return;  // don't wipe an open edit form
+  const busy = sites.filter(s => s.state === "crawling" || s.state === "queued").length;
+  const q = $("s-filter").value.trim().toLowerCase();
+  const match = text => !q || text.toLowerCase().includes(q);
+  const lists = {
+    sites: sites.filter(s => match(`${s.name} ${s.url} ${(s.types || []).map(t => SITE_TYPES[t]?.[0] || t).join(" ")}`)),
+    sugg: suggestions.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")}`)),
+    dis: lastDismissed.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")}`)),
+    ex: excluded.filter(e => match(`${e.name || ""} ${e.url}`)),
+  };
+  const totals = { sites: sites.length, sugg: suggestions.length, dis: lastDismissed.length, ex: excluded.length };
+  $("s-head").hidden = false;
+  $("s-tabs").hidden = false;  // the other tabs are for managing (.manage): always there, also when empty
+  for (const n in LISTS) $("t-" + n).textContent = q ? `${lists[n].length}/${totals[n]}` : totals[n] || "";
+  document.querySelectorAll("#s-tabs a").forEach(a => a.classList.toggle("on", a.dataset.tab === siteTab));
+  const shown = lists[siteTab], noun = { sites: "website", sugg: "voorgestelde website", dis: "genegeerde website", ex: "uitgesloten website" }[siteTab];
+  const count = totals[siteTab];
+  $("s-count").textContent = q ? `${shown.length} van ${count} ${noun}s` : `${count} ${noun}${count === 1 ? "" : "s"}`;
+  $("s-all").hidden = siteTab !== "sites" || !sites.length; $("s-all").disabled = busy === sites.length;
+  $("s-busy").textContent = siteTab === "sites" && busy ? `${busy} bezig` : "";
+  const { slice, pager: pg } = inPages(siteTab, sortList(siteTab, shown));
+  const empty = !count ? `<div class="f">${{ sites: "Nog geen websites in de lijst.", sugg: "Geen voorgestelde websites.",
+                                             dis: "Geen genegeerde websites.", ex: "Geen uitgesloten websites." }[siteTab]}</div>`
+    : !shown.length ? `<div class="f">Geen ${noun}s gevonden voor “${esc(q)}”.</div>` : "";
+  let html;
+  if (siteTab === "sites") {
+    const head = `<div class="stable-head">${th("sites", "name", "Website")}${th("sites", "state", "Status")}${th("sites", "pages", "Pagina’s")}${th("sites", "crawled", "Geïndexeerd")}${th("sites", "settings", "Instellingen")}<div></div></div>`;
+    html = empty || `<div class="stable">${head}${slice.map(siteRow).join("")}</div>` + pg;
+  } else if (siteTab === "sugg") {
+    const head = `<div class="stable-head">${th("sugg", "host", "Website")}${th("sugg", "from", "Voorgesteld door")}${th("sugg", "links", "Links")}<div></div></div>`;
+    html = `<div class="hint">Websites die bezoekers voorstellen (bovenaan), en websites waar de lokale websites naar linken. Ze worden niet gecrawld: voeg ze toe als ze bij dit gebied horen, of negeer ze.</div>` +
+      (empty || `<div class="stable t-sugg">${head}${slice.map(suggRow).join("")}</div>` + pg);
+  } else if (siteTab === "dis") {
+    const head = `<div class="stable-head">${th("dis", "host", "Website")}${th("dis", "from", "Gelinkt vanaf")}${th("dis", "links", "Links")}<div></div></div>`;
+    html = `<div class="hint">Voorgestelde websites die je hebt genegeerd. Ze worden niet meer voorgesteld; <b>Terugzetten</b> zet ze terug bij de voorgestelde websites.</div>` +
+      (empty || `<div class="stable t-dis">${head}${slice.map(disRow).join("")}</div>` + pg);
+  } else {
+    const head = `<div class="stable-head">${th("ex", "name", "Website")}${th("ex", "url", "Adres")}${th("ex", "at", "Uitgesloten op")}<div></div></div>`;
+    html = `<div class="hint">Verwijderd uit de lijst: hun pagina’s worden niet meer geïndexeerd, ook niet vanaf de commandoregel. <b>Weer toestaan</b> zet een site terug in de lijst met zijn oude instellingen; <b>Definitief verwijderen</b> vergeet hem helemaal.</div>` +
+      (empty || `<div class="stable t-ex">${head}${slice.map(exRow).join("")}</div>` + pg);
+  }
+  list.innerHTML = html;
+  list.querySelectorAll("[data-sort]").forEach(b => b.onclick = () => {
+    const L = LISTS[b.dataset.list], key = b.dataset.sort;
+    if (L.sort === key) L.dir = -L.dir; else { L.sort = key; L.dir = DESC_FIRST.has(key) ? -1 : 1; }
+    L.page = 0; editing = null; renderSites(lastSites, lastExcluded, true);
+  });
+  list.querySelectorAll("[data-suggest]").forEach(b => b.onclick = () => {
+    $("s-url").value = b.dataset.suggest; $("s-name").value = b.dataset.name || "";
+    $("s-form").scrollIntoView({ behavior: "smooth", block: "start" }); $("s-name").focus();
+    msg("Kies de bron en het soort website, en klik Toevoegen & indexeren.", "");
+  });
+  list.querySelectorAll("[data-same]").forEach(a => a.onclick = () => {  // show the other one
+    $("s-filter").value = a.dataset.same; LISTS.sites.page = 0; renderSites(lastSites, lastExcluded, true);
+  });
+  list.querySelectorAll("[data-dismiss]").forEach(b => b.onclick = async () => {
+    await fetch(`/regions/${encodeURIComponent(region)}/sites/suggestions/dismiss`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ host: b.dataset.dismiss }) });
+    loadSites();
+  });
+  list.querySelectorAll("[data-undismiss]").forEach(b => b.onclick = async () => {
+    const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/suggestions/undismiss`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ host: b.dataset.undismiss }) });
+    if (!res.ok) msg(errText(await res.json()), "err"); else msg(`${b.dataset.undismiss} staat weer bij de voorgestelde websites.`, "ok");
+    loadSites();
+  });
+  list.querySelectorAll("[data-page]").forEach(b => b.onclick = () => {
+    LISTS[b.dataset.list].page = +b.dataset.page; editing = null; renderSites(lastSites, lastExcluded, true);
+    $("s-tabs").scrollIntoView({ block: "nearest" });
+  });
+  list.querySelectorAll(".psize").forEach(sel => sel.onchange = () => {
+    const L = LISTS[sel.dataset.list];
+    L.size = +sel.value; localStorage.setItem(SIZE_KEY[sel.dataset.list], L.size);
+    L.page = 0; renderSites(lastSites, lastExcluded, true);
+  });
+  $("s-all").onclick = async () => {
+    const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/crawl`, { method: "POST" });
+    const r = await res.json();
+    if (!res.ok) msg(errText(r), "err"); else msg(`${r.started} website${r.started === 1 ? "" : "s"} worden gecrawld (een paar tegelijk)…`, "ok");
+    loadSites();
+  };
+  list.querySelectorAll(".srow[data-id]").forEach(el => {
+    const s = sites.find(x => x.id === el.dataset.id);
+    const on = (act, fn) => { const b = el.querySelector(`[data-act="${act}"]`); if (b) b.onclick = fn; };
+    on("crawl", () => siteAction(s, "crawl"));
+    on("remove", () => siteAction(s, "remove"));
+    on("edit", () => { editing = s.id; renderSites(sites, excluded, true); });
+    on("cancel", () => { editing = null; renderSites(sites, excluded, true); });
+    const f = el.querySelector(".sedit");
+    let picked;  // undefined: location unchanged; null: no fixed spot; {lat, lon}: a pin
+    if (s.address && !s.pinned && s.lat != null) {  // the address the crawl found on the website itself
+      const set = el.querySelector(".c-set");
+      if (set) set.title = `adres van de website: ${s.address}`;
+    } else if (s.lat != null) {
+      const loc = { lat: s.lat, lon: s.lon }, out = el.querySelector(".where-out"), set = el.querySelector(".c-set");
+      if (out) { out.dataset.loc = addrKey(loc); showAddress(loc, out, s.pinned ? "speld: " : "adres van de website: "); }
+      addressOf(loc).then(a => { if (a && set) set.title = `${s.pinned ? "speld" : "adres van de website"}: ${a}`; });
+    }
+    const choose = loc => {
+      picked = loc;
+      const out = f.querySelector(".where-out");
+      if (loc) checkLoc(loc, out);
+      else { out.dataset.loc = ""; out.textContent = "geen vaste plek: het adres van de website, anders het hele gebied"; }
+    };
+    on("pick", async () => {
+      const loc = await pickLocation(picked !== undefined ? picked : s.lat != null ? { lat: s.lat, lon: s.lon } : null, s.name || s.url);  // its pin or its address
+      if (loc !== undefined) choose(loc);
+    });
+    on("nofix", () => choose(null));
+    if (f) f.onsubmit = async ev => {
+      ev.preventDefault();
+      const body = { name: f.name.value.trim(), max_pages: f.max_pages.value ? +f.max_pages.value : null,
+                     scope: f.scope.value.trim() || null, local: f.kind.value === "local", types: checkedTypes(f) };
+      if (picked !== undefined) Object.assign(body, picked || { lat: null, lon: null });  // only a changed location is sent
+      const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/${encodeURIComponent(s.id)}`, {
+        method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      const r = await res.json();
+      if (!res.ok) { msg(errText(r), "err"); return; }
+      editing = null;
+      msg(`${s.url} opgeslagen; de wijzigingen gelden vanaf de volgende crawl.`, "ok");
+      loadSites();
+    };
+  });
+  list.querySelectorAll("[data-include]").forEach(b => b.onclick = async () => {
+    const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/include`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url: b.dataset.include }) });
+    const r = await res.json();
+    if (!res.ok) msg(errText(r), "err"); else msg(`${b.dataset.include} staat weer in de lijst; klik Indexeren om de pagina’s op te halen.`, "ok");
+    loadSites();
+  });
+  list.querySelectorAll("[data-forget]").forEach(b => b.onclick = async () => {
+    const url = b.dataset.forget;
+    if (!confirm(`${url} definitief verwijderen?\nDe site staat dan niet meer in de lijst en wordt ook niet meer tegengehouden: een latere crawl die hem tegenkomt kan hem weer indexeren.`)) return;
+    const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/excluded?url=${encodeURIComponent(url)}`, { method: "DELETE" });
+    const r = await res.json();
+    if (!res.ok) msg(errText(r), "err"); else msg(`${url} is definitief verwijderd.`, "ok");
+    loadSites();
+  });
+}
+
+async function siteAction(s, act) {
+  const base = `/regions/${encodeURIComponent(region)}/sites/${encodeURIComponent(s.id)}`;
+  let res;
+  if (act === "remove") {
+    if (!confirm(`${s.url} verwijderen uit ${regionName(peers[region]) || region}` + (s.doc_count ? ` en de ${s.doc_count} geïndexeerde pagina’s wissen?` : "?") +
+                 "\nDe site wordt uitgesloten, ook voor crawls vanaf de commandoregel, tot je hem weer toestaat of opnieuw toevoegt.")) return;
+    res = await fetch(base, { method: "DELETE" });
+  } else {
+    res = await fetch(base + "/crawl", { method: "POST" });
+  }
+  const r = await res.json();
+  if (!res.ok) msg(errText(r), "err");
+  else msg(act === "remove" ? `${s.url} verwijderd` + (r.docs_removed ? `, samen met ${r.docs_removed} pagina’s` : "") : `${s.url} wordt gecrawld…`, "ok");
+  loadSites();
+}
+
+$("s-form").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const body = { url: $("s-url").value.trim(), name: $("s-name").value.trim(),
+                 max_pages: $("s-max").value ? +$("s-max").value : null, scope: $("s-scope").value.trim() || null,
+                 local: document.querySelector('input[name="s-kind"]:checked').value === "local",
+                 types: checkedTypes($("s-types")), crawl: true };
+  if (pin && body.local) Object.assign(body, pin);
+  $("s-add").disabled = true;
+  try {
+    const res = await fetch(`/regions/${encodeURIComponent(region)}/sites`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const r = await res.json();
+    if (!res.ok) { msg(errText(r), "err"); return; }
+    msg(`${r.url} toegevoegd aan ${regionName(peers[region]) || region} — wordt nu gecrawld.`, "ok");
+    ["s-url", "s-name", "s-max", "s-scope"].forEach(id => $(id).value = "");
+    document.querySelector('input[name="s-kind"][value="local"]').checked = true; showKind();
+    $("s-types").innerHTML = typeChips("type");
+    setPin(null);
+    loadSites();
+  } catch (e) { msg("node niet bereikbaar", "err"); }
+  finally { $("s-add").disabled = false; }
+});
+
+// ---------------------------------------------------------------- contact: who runs this node (the User-Agent links here)
+async function loadContact() {
+  let s;
+  try { s = await (await fetch("/settings")).json(); }
+  catch { $("ct-who").innerHTML = `<dd class="err">node niet bereikbaar</dd>`; return; }
+  const name = selfName || "deze regio";
+  $("ct-title").textContent = selfName ? `Contact · ${selfName}` : "Contact";
+  const rows = [["Contactpersoon", s.name], ["Organisatie", s.organisation],
+    ["E-mail", s.email && `<a href="mailto:${esc(s.email)}">${esc(s.email)}</a>`],
+    ["Telefoon", s.phone && `<a href="tel:${esc(s.phone.replace(/\s/g, ""))}">${esc(s.phone)}</a>`],
+    ["Website", s.website && `<a href="${esc(s.website)}" target="_blank" rel="noopener">${esc(s.website)}</a>`]]
+    .filter(([, v]) => v).map(([k, v]) => `<dt>${k}</dt><dd>${["E-mail", "Telefoon", "Website"].includes(k) ? v : esc(v)}</dd>`);
+  $("ct-who").innerHTML = rows.length ? rows.join("") : `<dd class="f" style="grid-column:1/-1">De beheerder heeft nog geen contactgegevens ingevuld.</dd>`;
+  const token = (s.effective_user_agent.split(" ")[0] || "geofed-crawler").split("/")[0];
+  $("ct-crawler").innerHTML = s.crawls ? `<h3>De crawler</h3>
+    <p>Deze node bezoekt websites over ${esc(name)} om ze doorzoekbaar te maken. De crawler houdt zich aan robots.txt (ook Crawl-delay),
+       vraagt één pagina tegelijk per website en volgt geen links naar andere sites. Hij stelt zich voor als:</p>
+    <div class="codebox">${esc(s.effective_user_agent)}</div>
+    <p>Liever niet gecrawld worden? Zet in uw robots.txt:</p>
+    <div class="codebox">User-agent: ${esc(token)}\nDisallow: /</div>`
+    : `<p class="f">Deze node crawlt zelf niets: hij vraagt de nodes in ${esc(name)} om resultaten.</p>`;
+}
+
+// ---------------------------------------------------------------- settings: the node's owner and its crawler
+const smsg = (text, cls) => { $("set-msg").textContent = text; $("set-msg").className = "meta " + cls; };
+const SET_FIELDS = ["name", "organisation", "email", "phone", "website"];
+function showSettings(s) {
+  $("set-ua").placeholder = s.generated_user_agent || "bijv. geofed-crawler/0.1 (+https://www.vught.nl/zoeken; zoeken@vught.nl)";
+  $("set-ua-now").textContent = s.effective_user_agent;
+  $("set-ua-why").textContent = { custom: "(zelf ingesteld)", contact: "(uit de contactgegevens)",
+    config: "(uit de crawlconfiguratie: vul een website of e-mailadres in, zodat websitebeheerders weten wie crawlt)" }[s.user_agent_source] || "";
+  $("set-crawler").hidden = !s.crawls;
+  loadPlaces(s.crawls);
+  $("set-contact-link").href = "/contact";
+}
+// ---------------------------------------------------------------- system: versions, storage, metrics (operator only)
+const bytes = n => n == null ? "–" : n < 1e3 ? `${n} B` : n < 1e6 ? `${(n / 1e3).toFixed(0)} kB` : n < 1e9 ? `${(n / 1e6).toFixed(1).replace(".", ",")} MB` : `${(n / 1e9).toFixed(2).replace(".", ",")} GB`;
+const dur = s => s < 120 ? `${s} s` : s < 7200 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.round(s / 3600)} uur` : `${Math.round(s / 86400)} dagen`;
+const num = n => n == null ? "–" : Number(n).toLocaleString("nl-NL");
+const ms = v => v == null ? "–" : `${num(v)} ms`;
+let systemTimer = null;
+async function loadSystem() {
+  clearTimeout(systemTimer);
+  if (view !== "settings" || document.body.classList.contains("locked")) { $("sys").hidden = true; return; }
+  let x;
+  try { const res = await fetch("/admin/system"); if (!res.ok) { $("sys").hidden = true; return; } x = await res.json(); }
+  catch { return; }
+  $("sys").hidden = false;
+  const dl = rows => `<dl class="ct">${rows.filter(r => r[1] != null && r[1] !== "").map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+  const sw = x.software, st = x.storage, pr = x.process, se = x.search, fe = x.federation, cr = x.crawl;
+  const fromCache = se.searches ? ` (${Math.round(100 * (se.cached + se.not_modified) / se.searches)}% uit de cache)` : "";
+  $("sys-body").innerHTML =
+    `<h4>Software</h4>` + dl([
+      ["geofed", esc(sw.geofed) + (sw.commit ? ` · <code>${esc(sw.commit)}</code>` : "")],
+      ["Python", esc(sw.python)], ["SQLite", esc(sw.sqlite)], ["Platform", esc(sw.platform)],
+      ["Bibliotheken", Object.entries(sw.libraries).map(([k, v]) => `${esc(k)} ${esc(v || "?")}`).join(", ")]]) +
+    `<h4>Opslag</h4>` + dl([
+      ["Index", st.index === "sqlite" ? "SQLite (index.sqlite)" : st.index === "memory" ? "in het geheugen (docs.jsonl op schijf)" : "geen: deze node bewaart zelf niets"],
+      ["Documenten", x.node.role === "aggregator" ? null : num(st.documents)],
+      ["Map", st.data_dir ? `<code>${esc(st.data_dir)}</code> · ${bytes(st.bytes)}` : "geen: alles in het geheugen"],
+      ["Bestanden", st.files.length ? st.files.map(f => `${esc(f.name)} ${bytes(f.bytes)}`).join(", ") : null]]) +
+    `<h4>Proces</h4>` + dl([
+      ["Draait", dur(pr.uptime_s)], ["Geheugen", pr.memory_mb == null ? null : `${num(pr.memory_mb)} MB`],
+      ["Processortijd", `${num(pr.cpu_s)} s`], ["Threads", num(pr.threads)]]) +
+    `<h4>Zoeken sinds de start</h4>` + dl([
+      ["Zoekopdrachten", num(se.searches) + fromCache],
+      ["Antwoordtijd", se.measured ? `mediaan ${ms(se.median_ms)}, p95 ${ms(se.p95_ms)} (laatste ${num(se.measured)} zonder cache)` : "nog niet gemeten"],
+      ["Onvolledig", se.partial ? `${num(se.partial)} keer gaf een node geen antwoord` : null],
+      ["Cache", `${num(se.cache.entries)} van ${num(se.cache.size)} antwoorden, elk hooguit ${dur(se.cache.ttl_s)}`]]) +
+    `<h4>Federatie</h4>` + dl([
+      ["Rol", x.node.role === "aggregator" ? "aggregatie-node" : "node met een eigen index"],
+      ["Nodes bekend", `${num(fe.peers)}, waarvan ${num(fe.alive)} online`],
+      ["Onderliggend", fe.children.length ? fe.children.map(c => `${esc(c.id)}${c.p95_ms != null ? ` (p95 ${ms(c.p95_ms)})` : ""}`).join(", ") : null],
+      ["Gossip, time-out", `elke ${num(fe.gossip_interval_s)} s, ${num(fe.timeout_s)} s`]]) +
+    (cr ? `<h4>Crawlen</h4>` + dl([
+      ["Websites", num(cr.sites)], ["Pagina’s bekend", num(cr.pages)],
+      ["Nu bezig", cr.running.length ? cr.running.map(esc).join(", ") : "niets"],
+      ["User-Agent", `<code>${esc(cr.user_agent)}</code>`]]) : "");
+  systemTimer = setTimeout(loadSystem, 10_000);
+}
+
+async function loadSettings() {
+  $("set-title").textContent = `Instellingen${selfName ? " · " + selfName : ""}`;
+  loadRegion(); loadParent(); loadSystem();
+  try {
+    const s = await (await fetch("/settings")).json();
+    SET_FIELDS.forEach(k => $("set-" + k).value = s[k] || "");
+    $("set-ua").value = s.user_agent || "";
+    showSettings(s);
+  } catch { smsg("node niet bereikbaar", "err"); }
+}
+$("set-form").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const body = Object.fromEntries(SET_FIELDS.map(k => [k, $("set-" + k).value.trim()]));
+  body.user_agent = $("set-ua").value.trim();
+  $("set-save").disabled = true;
+  try {
+    const name = $("set-nodename").value.trim();
+    if (regionInfo && name !== regionInfo.name) {
+      const res = await fetch("/region", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }) });
+      const r = await res.json();
+      if (!res.ok) { smsg(errText(r), "err"); return; }
+      showRegion(r); loadPeers();
+    }
+    const res = await fetch("/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const r = await res.json();
+    if (!res.ok) { smsg(errText(r), "err"); return; }
+    showSettings(r);
+    smsg("Opgeslagen.", "ok");
+  } catch { smsg("node niet bereikbaar", "err"); }
+  finally { $("set-save").disabled = false; }
+});
+
+// ---------------------------------------------------------------- region: outline and name, edited on the map
+let regionInfo = null, edit = null, dragging = null, drawQueued = false;
+const rmsg = (text, cls) => { $("rg-msg").textContent = text; $("rg-msg").className = "meta " + (cls || ""); };
+let nodeReady = true;
+function showRegion(r) {
+  regionInfo = r;
+  const was = nodeReady;
+  nodeReady = r.configured !== false;
+  $("setup").hidden = nodeReady;
+  $("rg-edit").textContent = nodeReady ? "Contour bewerken op de kaart" : "Contour tekenen op de kaart";
+  if (was !== nodeReady) { loadPeers(); if (view === "settings") loadParent(); }
+  $("set-nodename").value = r.name;
+  $("set-nodename-reset").hidden = !r.custom || !r.original_name || r.original_name === r.name;
+  $("rg-info").textContent = `${r.vertices} hoekpunten · ${r.polygons} ${r.polygons === 1 ? "vlak" : "vlakken"} · ` +
+    (r.custom ? "aangepast op deze pagina" : "uit het regiobestand van de node (GEOFED_REGION)");
+  $("rg-reset").hidden = !r.custom;
+}
+async function loadRegion() {
+  try { showRegion(await (await fetch("/region")).json()); }
+  catch { rmsg("node niet bereikbaar", "err"); }
+}
+// polygons as lists of open rings ([lon, lat] corners, without the closing repeat)
+function polysOf(g) {
+  const out = [];
+  const add = poly => out.push(poly.map(ring => {
+    const r = ring.map(c => [c[0], c[1]]);
+    if (r.length > 1 && r[0][0] === r.at(-1)[0] && r[0][1] === r.at(-1)[1]) r.pop();
+    return r;
+  }).filter(r => r.length >= 3));
+  const walk = x => {
+    if (!x || typeof x !== "object") return;
+    if (x.type === "FeatureCollection") (x.features || []).forEach(walk);
+    else if (x.type === "Feature") walk(x.geometry);
+    else if (x.type === "GeometryCollection") (x.geometries || []).forEach(walk);
+    else if (x.type === "Polygon") add(x.coordinates);
+    else if (x.type === "MultiPolygon") x.coordinates.forEach(add);
+  };
+  walk(g);
+  return out.filter(p => p.length);
+}
+function editGeometry() {
+  const close = r => [...r, r[0]];
+  const polys = edit.polys.map(p => p.map(close));
+  return polys.length === 1 ? { type: "Polygon", coordinates: polys[0] } : { type: "MultiPolygon", coordinates: polys };
+}
+function drawEdit() {
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => {
+    drawQueued = false;
+    if (!edit || !HAS_MAP) return;
+    const verts = [], mids = [];
+    edit.polys.forEach((poly, p) => poly.forEach((ring, r) => ring.forEach((c, i) => {
+      const n = ring[(i + 1) % ring.length];
+      verts.push({ type: "Feature", geometry: { type: "Point", coordinates: c }, properties: { p, r, i } });
+      mids.push({ type: "Feature", geometry: { type: "Point", coordinates: [(c[0] + n[0]) / 2, (c[1] + n[1]) / 2] }, properties: { p, r, i } });
+    })));
+    map.getSource("edit-shape").setData({ type: "Feature", geometry: editGeometry(), properties: {} });
+    map.getSource("edit-verts").setData({ type: "FeatureCollection", features: verts });
+    map.getSource("edit-mids").setData({ type: "FeatureCollection", features: mids });
+    $("rg-count").textContent = `${verts.length} hoekpunten`;
+  });
+}
+function hideOwnRegion(hide) {
+  const not = ["!=", ["get", "id"], selfId];
+  map.setFilter("region-fill", hide ? not : null);
+  map.setFilter("region-line", hide ? ["all", ["get", "alive"], not] : ["get", "alive"]);
+  map.setFilter("region-line-down", hide ? ["all", ["!", ["get", "alive"]], not] : ["!", ["get", "alive"]]);
+}
+async function startEdit(geojson, what) {
+  if (!HAS_MAP) { rmsg("De kaart is niet beschikbaar.", "err"); return; }
+  const polys = polysOf(geojson);
+  if (!polys.length) { rmsg("Geen vlak (Polygon of MultiPolygon) gevonden in de GeoJSON.", "err"); return; }
+  await mapReady;
+  edit = { polys };
+  $("rg-what").textContent = what;
+  $("rg-editing").hidden = false; $("rg-acts").hidden = true;
+  rmsg("");
+  hideOwnRegion(true);
+  map.dragRotate.disable(); map.doubleClickZoom.disable(); map.touchZoomRotate.disableRotation();
+  drawEdit();
+  map.fitBounds(boundsOf(polys), { padding: 30, maxZoom: 14 });
+}
+function stopEdit() {
+  if (!edit) return;
+  edit = null; dragging = null;
+  $("rg-editing").hidden = true; $("rg-acts").hidden = false;
+  if (HAS_MAP) mapReady.then(() => {
+    for (const s of ["edit-shape", "edit-verts", "edit-mids"]) map.getSource(s).setData(empty());
+    hideOwnRegion(false);
+    map.dragPan.enable(); map.dragRotate.enable(); map.doubleClickZoom.enable(); map.touchZoomRotate.enableRotation();
+  });
+}
+$("rg-edit").onclick = () => {
+  if (!regionInfo) return;
+  if (nodeReady || !HAS_MAP) return startEdit(regionInfo.geojson, "Contour bewerken");
+  // not set up yet: start from a rectangle in the middle of the map view, to be dragged into shape
+  const b = map.getBounds(), w = b.getWest(), e = b.getEast(), s = b.getSouth(), n = b.getNorth();
+  const x = (e - w) / 4, y = (n - s) / 4;
+  startEdit({ type: "Polygon", coordinates: [[[w + x, s + y], [e - x, s + y], [e - x, n - y], [w + x, n - y], [w + x, s + y]]] },
+            "Contour tekenen: zoom in op het gebied en sleep de hoekpunten");
+};
+$("rg-upload").onclick = () => $("rg-file").click();
+$("rg-file").onchange = async () => {
+  const file = $("rg-file").files[0];
+  $("rg-file").value = "";
+  if (!file) return;
+  if (file.size > 150e6) { rmsg("Bestand te groot (max. 150 MB).", "err"); return; }
+  rmsg(`${file.name} lezen…`);
+  let g;
+  try { g = JSON.parse(await file.text()); } catch { rmsg(`${file.name} is geen geldige JSON.`, "err"); return; }
+  rmsg("");
+  // a file with several areas (e.g. every gemeente of PDOK): use one, never all of them merged
+  const areas = featuresOf(g).filter(f => ["Polygon", "MultiPolygon"].includes(f.geometry?.type));
+  if (areas.length <= 1) { startEdit(areas[0] || g, `Geüpload: ${file.name} — controleer de contour en sla op`); return; }
+  const nameOf = f => { const p = f.properties || {}; return String(p.naam || p.name || p.gemeentenaam || p.statnaam || p.NAME || p.id || ""); };
+  const plain = s => s.toLowerCase().replace(/^(gemeente|provincie)\s+/, "").trim();
+  const want = plain(regionInfo?.name || selfName || "");
+  const match = areas.filter(f => plain(nameOf(f)) === want);
+  if (match.length === 1) {
+    startEdit(match[0], `${nameOf(match[0])} uit ${file.name} (${areas.length} gebieden in het bestand) — controleer de contour en sla op`);
+    return;
+  }
+  const order = areas.map((f, i) => [nameOf(f) || `gebied ${i + 1}`, i]).sort((a, b) => a[0].localeCompare(b[0], "nl"));
+  $("rg-feature").innerHTML = order.map(([n, i]) => `<option value="${i}">${esc(n)}</option>`).join("");
+  $("rg-choose-why").textContent = `${file.name} bevat ${areas.length} gebieden. Kies het gebied van deze node:`;
+  $("rg-choose").hidden = false; $("rg-acts").hidden = true;
+  $("rg-use").onclick = () => {
+    const f = areas[+$("rg-feature").value];
+    $("rg-choose").hidden = true;
+    startEdit(f, `${nameOf(f)} uit ${file.name} — controleer de contour en sla op`);
+  };
+};
+$("rg-choose-cancel").onclick = () => { $("rg-choose").hidden = true; $("rg-acts").hidden = false; rmsg("Niet geüpload."); };
+$("rg-cancel").onclick = () => { stopEdit(); rmsg("Niet opgeslagen."); };
+$("rg-save").onclick = async () => {
+  if (!edit) return;
+  $("rg-save").disabled = true;
+  try {
+    const res = await fetch("/region", { method: "PUT", headers: { "content-type": "application/json" },
+                                         body: JSON.stringify({ geojson: editGeometry() }) });
+    const r = await res.json();
+    if (!res.ok) { rmsg(errText(r), "err"); return; }
+    stopEdit(); showRegion(r); loadPeers();
+    rmsg("Contour opgeslagen.", "ok");
+  } catch { rmsg("node niet bereikbaar", "err"); }
+  finally { $("rg-save").disabled = false; }
+};
+$("rg-reset").onclick = async () => {
+  if (!confirm("Terug naar het oorspronkelijke gebied uit het regiobestand? De aangepaste contour en naam gaan verloren.")) return;
+  const r = await (await fetch("/region", { method: "DELETE" })).json();
+  stopEdit(); showRegion(r); loadPeers();
+  rmsg("Oorspronkelijk gebied hersteld.", "ok");
+};
+$("set-nodename-reset").onclick = () => { if (regionInfo) $("set-nodename").value = regionInfo.original_name; };
+
+// ---------------------------------------------------------------- places: which articles of general websites are about the region
+let places = [];
+const plmsg = (text, cls = "") => { $("pl-msg").textContent = text; $("pl-msg").className = "meta " + cls; };
+const SOURCE_NL = { gemeente: "gemeente", woonplaats: "woonplaats", wijk: "wijk", buurt: "buurt", eigen: "eigen" };
+function showPlaces(p) {
+  places = p.names.map(n => ({ ...n }));
+  $("pl-code").value = p.code || "";
+  $("pl-pc").value = (p.postcodes || []).join(", ");
+  $("pl-info").textContent = p.default
+    ? "Nog niet opgehaald: alleen de naam van het gebied telt. Haal de woonplaatsen, wijken en buurten op bij het CBS en de BAG."
+    : `${p.gemeente || ""}${p.code ? " (" + p.code + ")" : ""} · ${places.filter(n => n.strength === "strong").length} sterk, ` +
+      `${places.filter(n => n.strength === "weak").length} zwak` + (p.fetched ? ` · opgehaald ${new Date(p.fetched * 1000).toLocaleDateString(LOCALE)}` : "");
+  renderPlaces();
+}
+function renderPlaces() {
+  $("pl-list").innerHTML = places.map((n, i) => `<div class="plrow"><span>${esc(n.name)}</span><span class="src">${esc(SOURCE_NL[n.source] || n.source || "")}</span>
+      <select data-i="${i}">${[["strong", "Sterk"], ["weak", "Zwak"], ["off", "Uit"]].map(([v, l]) =>
+        `<option value="${v}" ${n.strength === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+      ${n.source === "eigen" ? `<button type="button" class="sec admin" data-rm="${i}" title="verwijderen">×</button>` : "<span></span>"}</div>`).join("");
+  $("pl-list").querySelectorAll("select").forEach(sel => sel.onchange = () => places[+sel.dataset.i].strength = sel.value);
+  $("pl-list").querySelectorAll("[data-rm]").forEach(b => b.onclick = () => { places.splice(+b.dataset.rm, 1); renderPlaces(); });
+  $("pl-list").querySelectorAll("select").forEach(sel => sel.disabled = document.body.classList.contains("locked"));
+}
+async function loadPlaces(crawls) {
+  $("pl").hidden = !crawls;
+  if (!crawls) return;
+  try { showPlaces(await (await fetch("/places")).json()); } catch { plmsg("node niet bereikbaar", "err"); }
+}
+$("pl-add").onclick = () => {
+  const name = $("pl-new").value.trim();
+  if (!name) return;
+  if (!places.some(n => n.name.toLowerCase() === name.toLowerCase())) places.push({ name, strength: "strong", source: "eigen" });
+  $("pl-new").value = ""; renderPlaces();
+};
+$("pl-fetch").onclick = async () => {
+  $("pl-fetch").disabled = true; plmsg("Ophalen bij PDOK…");
+  try {
+    const res = await fetch("/places/fetch", { method: "POST", headers: { "content-type": "application/json" },
+                                               body: JSON.stringify({ code: $("pl-code").value.trim() || null }) });
+    const r = await res.json();
+    if (!res.ok) { plmsg(errText(r), "err"); return; }
+    showPlaces(r); plmsg("Opgehaald. Kijk de sterktes na en sla op als je iets wijzigt.", "ok");
+  } catch { plmsg("node niet bereikbaar", "err"); }
+  finally { $("pl-fetch").disabled = false; }
+};
+$("pl-save").onclick = async () => {
+  const res = await fetch("/places", { method: "PUT", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ names: places, postcodes: $("pl-pc").value.split(/[\s,;]+/).filter(Boolean) }) });
+  const r = await res.json();
+  if (!res.ok) { plmsg(errText(r), "err"); return; }
+  showPlaces(r); plmsg("Opgeslagen. Geldt vanaf de volgende keer dat de algemene websites worden opgezocht.", "ok");
+};
+
+// ---------------------------------------------------------------- federation: the parent this node hangs under
+const fmsg = (text, cls = "") => { $("fed-msg").textContent = text; $("fed-msg").className = "meta " + cls; };
+const FED_STATE = {
+  none: "Deze node hangt nog nergens onder: hij is alleen hier te doorzoeken.",
+  setup: "Aangemeld bij <b>{url}</b>. Zodra het gebied is ingesteld, meldt deze node zich daar.",
+  waiting: "Aangemeld bij <b>{url}</b>, maar die node is nog niet bereikt.",
+  requested: "Aangemeld bij <b>{name}</b>; wacht tot zijn beheerder deze node toevoegt.",
+  member: "Opgenomen in <b>{name}</b>: zoekopdrachten daar vragen ook deze node.",
+};
+function showParent(p) {
+  const role = p.node.role === "aggregator"
+    ? "Dit is een <b>aggregatie-node</b>: hij heeft zelf geen index, maar vraagt bij elke zoekopdracht de nodes onder zich. Daaronder kunnen crawl-nodes en andere aggregatie-nodes hangen."
+    : "Dit is een <b>crawl-node</b>: hij indexeert de websites van zijn gebied. Het is het laagste niveau: er kunnen geen nodes onder hangen.";
+  $("fed-role").innerHTML = role + ` Id: <code>${esc(p.node.id)}</code>.`;
+  const name = p.parent ? esc(p.parent.name) : esc(p.url || "");
+  $("fed-state").innerHTML = (FED_STATE[p.state] || "").replace("{url}", esc(p.url || "")).replace("{name}", name);
+  $("fed-form").hidden = p.derived;
+  if (p.derived) $("fed-state").innerHTML += p.url
+    ? ` <span class="f">De bovenliggende node volgt uit de naam van deze node.</span>`
+    : ` <span class="f">Dit is de bovenste node van de federatie.</span>`;
+  $("fed-url").value = p.url || "";
+  $("fed-leave").hidden = !p.url;
+  $("fed-go").textContent = p.url ? "Wijzigen" : "Aanmelden";
+}
+async function loadParent() {
+  try { showParent(await (await fetch("/federation/parent")).json()); } catch { fmsg("node niet bereikbaar", "err"); }
+}
+$("fed-form").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  $("fed-go").disabled = true; fmsg("Verbinden…");
+  try {
+    const res = await fetch("/federation/parent", { method: "PUT", headers: { "content-type": "application/json" },
+                                                    body: JSON.stringify({ url: $("fed-url").value.trim() }) });
+    const r = await res.json();
+    if (!res.ok) { fmsg(errText(r), "err"); return; }
+    showParent(r); fmsg("Aangemeld.", "ok");
+  } catch { fmsg("node niet bereikbaar", "err"); }
+  finally { $("fed-go").disabled = false; }
+});
+$("fed-leave").onclick = async () => {
+  if (!confirm("Deze node loskoppelen van zijn bovenliggende node? Daar wordt hij dan niet meer als aanmelding getoond.")) return;
+  const res = await fetch("/federation/parent", { method: "DELETE" });
+  const r = await res.json();
+  if (res.ok) { showParent(r); fmsg("Losgekoppeld.", "ok"); } else fmsg(errText(r), "err");
+};
+setInterval(() => { if (view === "settings" && !$("fed-url").matches(":focus")) loadParent(); }, 5000);
+
+// ---------------------------------------------------------------- admin login
+// Searching and reading are public; changing this node needs its operator's password
+// (a session cookie set by /admin/login). Without a password on a test setup it stays open.
+let admin = { required: false, logged_in: true, domain: null, child_suffix: null };
+function applyAdmin() {
+  const locked = admin.required && !admin.logged_in;
+  document.body.classList.toggle("locked", locked);
+  statusNav();
+  if (view === "settings") loadSystem();
+  $("nav-login").hidden = !admin.required;
+  $("nav-login").textContent = admin.logged_in ? "Uitloggen" : "Inloggen";
+  $("set-form").querySelectorAll("input").forEach(i => i.disabled = locked);
+  $("fed-url").disabled = locked;
+  // in a federation with a domain a child's address follows from its id: no address field
+  $("c-url").hidden = !!admin.domain; derivedHint();
+}
+function derivedHint() {
+  const d = $("c-derived");
+  if (!admin.domain) { d.hidden = true; return; }
+  const id = $("c-id").value.trim().toLowerCase() || "<id>";
+  d.hidden = false;
+  d.textContent = `Adres: https://${id}.${admin.child_suffix} — de beheerder van het domein ${admin.domain} zet die naam in de DNS, de beheerder van de node draait hem daar.`;
+}
+$("c-id").addEventListener("input", derivedHint);
+async function loadAdmin() {
+  try { admin = await (await realFetch("/admin/session")).json(); } catch { /* old node: stay open */ }
+  applyAdmin();
+}
+let loginDone = null;
+function login(why) {
+  $("login-why").textContent = why || (admin.has_password === false
+    ? "Deze node heeft nog geen beheerderswachtwoord. Zet er een met: python -m geofed.admin set-password --data <datamap>"
+    : "Wijzigen kan alleen de beheerder van deze node.");
+  $("login-msg").textContent = ""; $("login-pw").value = "";
+  if (!$("login-modal").open) $("login-modal").showModal();
+  $("login-pw").focus();
+  return new Promise(r => loginDone = r);
+}
+$("login-form").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  $("login-go").disabled = true;
+  try {
+    const res = await realFetch("/admin/login", { method: "POST", headers: { "content-type": "application/json" },
+                                                   body: JSON.stringify({ password: $("login-pw").value }) });
+    if (!res.ok) { $("login-msg").textContent = res.status === 401 ? "Onjuist wachtwoord." : errText(await res.json()); return; }
+    $("login-modal").close(); addresses.clear();
+    await loadAdmin(); fromUrl(); loginDone?.(true);
+  } catch { $("login-msg").textContent = "node niet bereikbaar"; }
+  finally { $("login-go").disabled = false; }
+});
+$("login-cancel").onclick = () => { $("login-modal").close(); loginDone?.(false); };
+$("nav-login").onclick = async ev => {
+  ev.preventDefault();
+  if (!admin.logged_in) return login();
+  await realFetch("/admin/logout", { method: "POST" });
+  if (view === "settings") history.replaceState(null, "", "/");  // Instellingen is only for the operator
+  await loadAdmin(); fromUrl();
+};
+document.addEventListener("click", ev => { if (ev.target.closest("[data-login]")) { ev.preventDefault(); login(); } });
+// a change refused for want of a login (session expired, other tab logged out): ask for the password
+const realFetch = window.fetch.bind(window);
+window.fetch = async (url, opts = {}) => {
+  const res = await realFetch(url, opts);
+  if (res.status === 401 && (opts.method || "GET") !== "GET") {
+    admin.logged_in = false; applyAdmin();
+    login("Log opnieuw in en probeer het daarna nog eens.");
+  }
+  return res;
+};
+
+loadPeers(); setInterval(loadPeers, 3000);
+loadAdmin().then(fromUrl);
+fetch("/region").then(r => r.json()).then(r => { if (view !== "settings") showRegion(r); }).catch(() => {});
