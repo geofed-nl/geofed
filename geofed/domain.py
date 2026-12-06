@@ -21,6 +21,7 @@ from the child list, as before.
 """
 from __future__ import annotations
 
+from typing import Any
 from urllib.parse import urlsplit
 
 
@@ -46,11 +47,14 @@ class Domain:
 
     def name_ok(self, host: str, node_id: str) -> bool:
         """Is this the right kind of name for this node: the domain itself (the root),
-        or a name under it whose first label is the node's id?"""
-        host = (host or "").lower()
-        if host == self.base:
+        or a name under it whose first label is the node's id? Without a domain any name is."""
+        base = self.base
+        if base is None:
             return True
-        return host.endswith("." + self.base) and host.split(".", 1)[0] == node_id
+        host = (host or "").lower()
+        if host == base:
+            return True
+        return host.endswith("." + base) and host.split(".", 1)[0] == node_id
 
     def child_url(self, child_id: str) -> str:
         """Where a child lives: one label below this node's own name."""
@@ -85,7 +89,7 @@ class Domain:
                 or host == parent                              # its parent
                 or (host.split(".", 1)[1] if "." in host else "") == parent)  # a sibling
 
-    def accepts(self, entry: dict) -> bool:
+    def accepts(self, entry: dict[str, Any]) -> bool:
         """Gossip about a node is believed only if its address fits the domain."""
         if not self.enabled:
             return True
