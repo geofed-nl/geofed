@@ -41,7 +41,7 @@ from .geocode import GEOCODERS, PDOK, ReverseGeocoder
 from .geo import BBox, Region
 from .missed import FEW, MissedLog
 from .system import info as system_info
-from .nodedb import NodeDB
+from .nodedb import FILE as NODE_DB, NodeDB
 from .index import (BACKENDS, LINKS, PART, SPLIT_MIN_DF, STEM, LocalIndex, Stats, open_index, rescore, spelling_score,
                     split_candidates, split_compound, stem, tokenize)
 from .latency import Latency
@@ -340,7 +340,10 @@ class Node:
         self.places = PlaceList(self, os.path.join(cfg.data_dir, "places.json") if cfg.data_dir else None)
         self.sites = SiteManager(self, cfg.sites_file)
         self.sites.sync()  # the config's seeds into the list (once), and an entry for unclaimed documents
-        self.missed = MissedLog(self.sites.db)  # the searches here that found nothing or little (missed.py)
+        # the searches here that found nothing or little (missed.py): in the node database, also on
+        # an aggregator, which has no site list (its node.sqlite is in the data dir)
+        self.missed = MissedLog(self.sites.db if cfg.sites_file or not cfg.data_dir
+                                else NodeDB.at(os.path.join(cfg.data_dir, NODE_DB)))
         # for the operator (system.py): since when, how many searches, their recent answer times
         self.started = time.time()
         self.counts: Counter[str] = Counter()
