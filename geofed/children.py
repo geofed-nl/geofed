@@ -17,16 +17,21 @@ import json
 import re
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from .federation import Peer, Registry
+    from .node import Node
 
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 
 class ChildIn(BaseModel):
     id: str = Field(min_length=1, max_length=63)
-    name: str = Field("", max_length=120)
-    url: str | None = Field(None, max_length=300)
+    name: str = Field(default="", max_length=120)
+    url: str | None = Field(default=None, max_length=300)
 
 
 class ChildError(ValueError):
@@ -40,16 +45,16 @@ def default_name(cid: str) -> str:
 
 
 class ChildManager:
-    def __init__(self, node, path: str | None, initial: list[str]):
+    def __init__(self, node: Node, path: str | None, initial: list[str]):
         self.node = node
         self.path = Path(path) if path else None
-        self.entries: dict[str, dict] = {}
+        self.entries: dict[str, dict[str, Any]] = {}
         self.declined: set[str] = set()
         if self.path and self.path.exists():
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data: Any = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(data, list):  # the old format: only the children
-                data = {"children": data}
-            for e in data.get("children") or []:
+                data = {"children": cast(list[Any], data)}
+            for e in data.get("children") or ():
                 self.entries[e["id"]] = e
             self.declined = set(data.get("declined") or [])
         else:
@@ -89,7 +94,7 @@ class ChildManager:
         p = self.node.registry.peers.get(cid)
         return e.get("name") or (p.name if p and p.name != cid else default_name(cid))
 
-    def upsert(self, body: ChildIn) -> dict:
+    def upsert(self, body: ChildIn) -> dict[str, Any]:
         cid = body.id.strip().lower()
         if not ID.match(cid):
             raise ChildError("id: lowercase letters, digits and hyphens, e.g. 'sint-michielsgestel'")
@@ -111,7 +116,7 @@ class ChildManager:
         self._publish()
         return self.entries[cid]
 
-    def remove(self, cid: str) -> dict:
+    def remove(self, cid: str) -> dict[str, Any]:
         e = self.entries.pop(cid)  # KeyError → 404
         self.declined.add(cid)  # don't let it join again by itself
         self.save()
@@ -119,7 +124,7 @@ class ChildManager:
         return e
 
 
-    def requests(self) -> list:
+    def requests(self) -> list[Peer]:
         """Nodes that named this one as their parent and are not in the list yet."""
         from .membership import same_node
         reg, me = self.node.registry, self.node.registry.me
@@ -136,7 +141,7 @@ class ChildManager:
         """Under a domain: add every node that asked and lives one name below this one."""
         if not self.node.domain.enabled:
             return []
-        added = []
+        added: list[str] = []
         for p in self.requests():
             if self.node.domain.is_child_url(p.url, p.id):
                 try:
@@ -147,11 +152,11 @@ class ChildManager:
         return added
 
 
-def _all_below(reg, cid: str, seen: set[str] | None = None) -> list[str]:
+def _all_below(reg: Registry, cid: str, seen: set[str] | None = None) -> list[str]:
     """Every region id below cid (aggregators included), to refuse loops."""
     seen = seen if seen is not None else set()
     p = reg.peers.get(cid)
-    out = []
+    out: list[str] = []
     for c in (p.children if p else []):
         if c not in seen:
             seen.add(c)

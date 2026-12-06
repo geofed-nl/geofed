@@ -24,7 +24,7 @@ def parse_feed(xml: str, base: str) -> list[FeedItem]:
         root = ET.fromstring(xml.lstrip("﻿ \n\r\t"))
     except ET.ParseError:
         return []
-    items = []
+    items: list[FeedItem] = []
     for el in root.iter():
         if _local(el.tag) not in ("item", "entry"):
             continue
@@ -37,7 +37,7 @@ def parse_feed(xml: str, base: str) -> list[FeedItem]:
                 if href and rel == "alternate":
                     link = href
                 elif (c.text or "").strip() and not link:
-                    link = c.text.strip()
+                    link = (c.text or "").strip()
             elif name == "title":
                 title = (c.text or "").strip()
             elif name in ("pubdate", "published", "date", "issued") and not date:

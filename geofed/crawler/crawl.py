@@ -21,6 +21,7 @@ import asyncio
 import datetime as dt
 import hashlib
 import heapq
+import importlib
 import json
 import logging
 import os
@@ -31,7 +32,7 @@ import time
 import urllib.robotparser
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 import httpx
@@ -41,13 +42,13 @@ from .discover import SiteSeed
 from .extract import Event, Page, extract, host_of, normalize_url
 from .feeds import parse_feed
 from .lookup import parse_sitemap
-from .geoparse import Gazetteer
+from .geoparse import Placement, Placer
 from .state import EXTRACTOR_VERSION, HOUR, ROBOTS_TTL_H, CrawlState
 
 log = logging.getLogger("geofed.crawler")
 # pages where a website gives its own address
 CONTACT_PAGE = re.compile(r"(?i)contact|over-?ons|about|adres|route|bezoek|locatie|vind-ons|colofon")
-Sink = Callable[[list[dict]], Awaitable[None]]
+Sink = Callable[[list[dict[str, Any]]], Awaitable[None]]
 Deleter = Callable[[list[str]], Awaitable[None]]
 WARM_PAGES = 8  # pages a site needs before its boilerplate is known and its documents are released
 FEED_ACCEPT = "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.9, */*;q=0.5"
@@ -68,10 +69,11 @@ class Site:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_fetch: float = 0.0
     boiler: Boilerplate = field(default_factory=Boilerplate)
-    pending: list = field(default_factory=list)   # (url, docs, old_ids, simhash) awaiting release
+    pending: list[tuple[str, list[dict[str, Any]], list[str]]] = field(
+        default_factory=list[tuple[str, list[dict[str, Any]], list[str]]])  # (url, docs, old_ids) awaiting release
     warm: bool = False
     address: str | None = None    # the site's own postal address, if found and located
-    sitemaps: list[str] = field(default_factory=list)  # from robots.txt
+    sitemaps: list[str] = field(default_factory=list[str])  # from robots.txt
     sitemaps_read: bool = False
     other_name: bool = False      # the start page was tried with or without www. (see _other_name)
 
@@ -101,9 +103,9 @@ class CrawlStats:
     feeds: int = 0
     # why pages could not be had (failure_of, or "http 403", "cloudflare", "not html"): the
     # site list says so when nothing was fetched
-    failures: Counter = field(default_factory=Counter)
+    failures: Counter[str] = field(default_factory=Counter[str])
     # start pages tried under the other name (with or without www.): {url: the other url}
-    other_name: dict = field(default_factory=dict)
+    other_name: dict[str, str] = field(default_factory=dict[str, str])
 
     def __str__(self) -> str:
         return " ".join(f"{k}={v}" for k, v in self.__dict__.items())
@@ -166,9 +168,9 @@ class Frontier:
     Keyed by the Site object: a host and its aliases (vught.nl, www.vught.nl) share one."""
 
     def __init__(self) -> None:
-        self.urls: dict[int, list] = {}         # per site: heap of (priority, n, url, depth)
+        self.urls: dict[int, list[tuple[int, int, str, int]]] = {}  # per site: heap of (priority, n, url, depth)
         self.sites: dict[int, Site] = {}
-        self.ready: list = []                   # heap of (due, n, site key): sites with URLs, not in use
+        self.ready: list[tuple[float, int, int]] = []  # heap of (due, n, site key): sites with URLs, not in use
         self.busy: set[int] = set()
         self.unfinished = 0                     # URLs put in and not yet done
         self.idle = asyncio.Event()
@@ -197,7 +199,7 @@ class Frontier:
         """The best URL of the website that is due first; waits until one is."""
         while True:
             self._wake.clear()
-            wait = None
+            wait: float | None = None
             if self.ready:
                 due, _, k = self.ready[0]
                 wait = due - time.monotonic()
@@ -228,13 +230,13 @@ class Frontier:
 
 def _has_h2() -> bool:
     try:
-        import h2  # noqa: F401  (httpx[http2])
+        importlib.import_module("h2")  # httpx[http2]
         return True
     except ImportError:
         return False
 
 
-def crawl_client(c: dict) -> httpx.AsyncClient:
+def crawl_client(c: dict[str, Any]) -> httpx.AsyncClient:
     """The crawler's HTTP client: HTTP/2 where the server offers it (crawl.http2, on by default;
     requests to one host share a connection) and connections limited to what the workers use."""
     n = max(1, int(c.get("concurrency", 4)))
@@ -298,12 +300,12 @@ def _norm_name(s: str) -> str:
 
 
 class Crawler:
-    def __init__(self, cfg: dict, gazetteer: Gazetteer, sink: Sink,
+    def __init__(self, cfg: dict[str, Any], gazetteer: Placer, sink: Sink,
                  client: httpx.AsyncClient | None = None, *, deleter: Deleter | None = None,
                  state: CrawlState | None = None, today: dt.date | None = None,
-                 force: bool = False, news_only: bool = False, venues: Gazetteer | None = None,
+                 force: bool = False, news_only: bool = False, venues: Placer | None = None,
                  geocoder: "Callable[[str], Awaitable[tuple[float, float] | None]] | None" = None):
-        self.c = cfg["crawl"]
+        self.c: dict[str, Any] = cfg["crawl"]
         self.gaz = gazetteer
         self.sink = sink
         self.deleter = deleter
@@ -315,25 +317,25 @@ class Crawler:
         # a postal address → (lat, lon) inside the region, or None (e.g. the node's Nominatim lookup)
         self.geocoder = geocoder
         self.client = client or crawl_client(self.c)
-        self.ua = self.c["user_agent"]
+        self.ua: str = self.c["user_agent"]
         self.client.headers["User-Agent"] = self.ua  # also on a client handed in
         self.sites: dict[str, Site] = {}
         self.seen: set[str] = set()
         self.frontier = Frontier()
-        self.batch: list[dict] = []
+        self.batch: list[dict[str, Any]] = []
         self.stats = CrawlStats()
         self._n = 0
-        self.skip_hosts = set(self.c.get("skip_hosts", []))  # with their subdomains (facebook.com)
-        self.other_hosts = set(self.c.get("other_hosts", []))  # exactly these: other entries of the list
+        self.skip_hosts: set[str] = set(self.c.get("skip_hosts", []))  # with their subdomains (facebook.com)
+        self.other_hosts: set[str] = set(self.c.get("other_hosts", []))  # exactly these: other entries of the list
         self.feed_dates: dict[str, str | None] = {}
         self.feeds_done: set[str] = set()
         self.emitted: set[str] = set()
         self.event_body: dict[str, int] = {}
         self.near = NearDuplicates()
-        self.suggested: dict[str, dict] = {}  # other websites linked from this one: host -> {url, n}
+        self.suggested: dict[str, dict[str, Any]] = {}  # other websites linked from this one: host -> {url, n}
         self.redirects: dict[str, str] = {}  # host -> the skipped host its pages redirect to
         self.lastmod: dict[str, float] = {}  # url -> when its sitemap says it last changed (epoch)
-        for url, e in self.state.pages.items():  # pages indexed in earlier runs count as "seen" text
+        for e in self.state.pages.values():  # pages indexed in earlier runs count as "seen" text
             if e.get("sim") is not None and e.get("docs"):
                 self.near.add(e["sim"], e["docs"][0])
 
@@ -389,11 +391,11 @@ class Crawler:
             rp = urllib.robotparser.RobotFileParser()
             if refused:
                 # the server refuses us outright (usually a firewall); treat as disallowed
-                rp.disallow_all = True
+                rp.disallow_all = True  # pyright: ignore[reportAttributeAccessIssue]  # not in typeshed's RobotFileParser
                 self.stats.refused += 1
                 log.warning("%s refuses the crawler (HTTP %s on robots.txt)", netloc, refused)
             elif text is None:
-                rp.allow_all = True  # none, or not reachable: everything may be fetched
+                rp.allow_all = True  # pyright: ignore[reportAttributeAccessIssue]  # not in typeshed; none, or not reachable: everything may be fetched
             else:
                 rp.parse(text.splitlines())
             site.robots = rp
@@ -415,7 +417,7 @@ class Crawler:
         if known and now - known.get("fetched", 0) < ROBOTS_TTL_H * HOUR:
             self.stats.robots_cached += 1
             return known.get("text"), None
-        headers = {}
+        headers: dict[str, str] = {}
         if known and known.get("etag"):
             headers["If-None-Match"] = known["etag"]
         if known and known.get("lm"):
@@ -471,7 +473,7 @@ class Crawler:
                     self.stats.sitemap_urls += 1
                     self.enqueue(n, 1, site)
 
-    def _unchanged_by_sitemap(self, url: str, entry: dict | None) -> bool | None:
+    def _unchanged_by_sitemap(self, url: str, entry: dict[str, Any] | None) -> bool | None:
         """True: the sitemap says the page has not changed since it was fetched; False: it
         has; None: no word on it. Overview pages and feeds change without their lastmod
         (a new item in a list), so for them the sitemap has no say."""
@@ -481,12 +483,12 @@ class Crawler:
             return None
         return when <= entry["fetched"]
 
-    async def _fetch(self, site: Site, url: str, validators: dict | None = None,
+    async def _fetch(self, site: Site, url: str, validators: dict[str, Any] | None = None,
                      feed: bool = False) -> Fetched:
         """One request at a time per host, spaced by the site's delay (the frontier hands a
         website out only when due; this also covers a feed read while processing). Sends the
         validators from the last visit, so an unchanged page answers 304."""
-        headers = {}
+        headers: dict[str, str] = {}
         if validators:
             if validators.get("etag"):
                 headers["If-None-Match"] = validators["etag"]
@@ -512,7 +514,8 @@ class Crawler:
                         if r.status_code == 200:
                             res.status = 415  # not a page we can read
                         return res
-                    chunks, size = [], 0
+                    chunks: list[bytes] = []
+                    size = 0
                     async for chunk in r.aiter_bytes():
                         size += len(chunk)
                         if size > self.c["max_bytes"]:
@@ -652,7 +655,7 @@ class Crawler:
         digest = hashlib.sha1(json.dumps([d.get("title") + d.get("body", "") + str(d.get("date"))
                                           for d in docs], ensure_ascii=False).encode()).hexdigest()
         events = [e.end or e.start for e in page.events if e.start]
-        new_entry = {"v": EXTRACTOR_VERSION, "fetched": now, "status": 200, "etag": res.etag,
+        new_entry: dict[str, Any] = {"v": EXTRACTOR_VERSION, "fetched": now, "status": 200, "etag": res.etag,
                      "lm": res.last_modified,
                      "kind": page.kind, "published": page.published, "hash": digest,
                      "last_event": max(events) if events else None,
@@ -660,7 +663,7 @@ class Crawler:
         self.state.put_page(url, new_entry)
         if final_url != url:
             self.state.drop_page(final_url)
-        if current and entry.get("hash") == digest:
+        if current and entry is not None and entry.get("hash") == digest:
             self.stats.unchanged += 1
             return
         site.pending.append((url, docs, entry.get("docs", []) if entry else []))
@@ -697,7 +700,7 @@ class Crawler:
                 ev.geo = pt
                 self.stats.addresses += 1
 
-    def _follow(self, page: Page, final_url: str, depth: int, site: Site, relevant: bool, pl) -> None:
+    def _follow(self, page: Page, final_url: str, depth: int, site: Site, relevant: bool, pl: Placement) -> None:
         # scoped sites (a regional news section): only hub pages under the scope are
         # expanded within the site; the articles they link to are fetched, not expanded
         expand_site = not site.scope or urlsplit(final_url).path.startswith(site.scope)
@@ -727,10 +730,10 @@ class Crawler:
                 s["n"] += 1
 
     # ---- documents ------------------------------------------------------
-    def _documents(self, page: Page, pl, site: Site, relevant: bool) -> list[dict]:
+    def _documents(self, page: Page, pl: Placement, site: Site, relevant: bool) -> list[dict[str, Any]]:
         tags = [t for t in [site.host, pl.place, "local-site" if site.local else "mentions",
                             f"geo:{pl.how}", page.lang, *site.seed.categories] if t]
-        docs = []
+        docs: list[dict[str, Any]] = []
         for ev in page.events:
             placed = self._place_event(ev, page, pl, relevant)
             if placed is None:
@@ -748,7 +751,7 @@ class Crawler:
                 "title": ev.name[:300], "body": body[:5000], "url": ev.url or page.url,
                 "tags": [t for t in [site.host, place, "event", f"geo:{how}", page.lang,
                                      ev.status or None] if t],
-                "location": {"lat": round(lat, 6), "lon": round(lon, 6)} if lat is not None else None,
+                "location": {"lat": round(lat, 6), "lon": round(lon, 6)} if lat is not None and lon is not None else None,
                 "kind": "event", "date": ev.start, "ends": ev.end, "venue": ev.venue[:300] or None,
             })
         if not relevant or page.kind == "event":
@@ -765,12 +768,13 @@ class Crawler:
             "body": body[:5000],
             "url": page.url,
             "tags": tags + (["news"] if kind == "news" else []),
-            "location": {"lat": round(pl.lat, 6), "lon": round(pl.lon, 6)} if pl.lat is not None else None,
+            "location": {"lat": round(pl.lat, 6), "lon": round(pl.lon, 6)} if pl.lat is not None and pl.lon is not None else None,
             "kind": kind, "date": page.published if kind == "news" else None,
         })
         return docs
 
-    def _place_event(self, ev: Event, page: Page, pl, page_relevant: bool):
+    def _place_event(self, ev: Event, page: Page, pl: Placement,
+                     page_relevant: bool) -> tuple[float | None, float | None, str | None, str] | None:
         """An event is placed by its own venue. Venues outside the region are dropped,
         so a regional agenda only contributes the events that happen here."""
         if ev.geo:
@@ -794,7 +798,7 @@ class Crawler:
         duplicates dropped, and documents a page no longer produces deleted."""
         pending, site.pending = site.pending, []
         for url, docs, old_ids in pending:
-            ids = []
+            ids: list[str] = []
             for doc in docs:
                 if doc["kind"] == "event":
                     n = len(doc["body"])
@@ -865,7 +869,7 @@ class Crawler:
                     if site:
                         self.enqueue(url, 1, site)
 
-        async def worker():
+        async def worker() -> None:
             while True:
                 url, depth, site = await self.frontier.get()
                 try:
@@ -876,7 +880,7 @@ class Crawler:
                 finally:
                     self.frontier.done(site)
 
-        async def progress():
+        async def progress() -> None:
             while True:
                 await asyncio.sleep(progress_every)
                 log.info("%s queued=%d", self.stats, self.frontier.qsize())
@@ -898,7 +902,7 @@ class Crawler:
 
 
 # ---- sinks ---------------------------------------------------------------
-def node_headers() -> dict:
+def node_headers() -> dict[str, str]:
     """The node's admin password (GEOFED_NODE_PASSWORD), for nodes that need a login to take documents."""
     pw = os.environ.get("GEOFED_NODE_PASSWORD")
     return {"Authorization": f"Bearer {pw}"} if pw else {}
@@ -907,7 +911,7 @@ def node_headers() -> dict:
 def node_sink(node_url: str) -> Sink:
     client = httpx.AsyncClient(timeout=60, headers=node_headers())
 
-    async def send(docs: list[dict]) -> None:
+    async def send(docs: list[dict[str, Any]]) -> None:
         r = await client.post(f"{node_url.rstrip('/')}/documents/bulk", json=docs)
         r.raise_for_status()
         log.info("indexed %d docs → %s", len(docs), r.json().get("stored"))
@@ -925,7 +929,7 @@ def node_deleter(node_url: str) -> Deleter:
 
 
 def jsonl_sink(path: str) -> Sink:
-    async def send(docs: list[dict]) -> None:
+    async def send(docs: list[dict[str, Any]]) -> None:
         with open(path, "a", encoding="utf-8") as f:
             for d in docs:
                 f.write(json.dumps(d, ensure_ascii=False) + "\n")

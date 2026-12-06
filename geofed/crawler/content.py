@@ -9,8 +9,11 @@ the block that holds the most paragraph text with the fewest links.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from html.parser import HTMLParser
+
+Attrs = list[tuple[str, str | None]]  # as HTMLParser gives them
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
         "track", "wbr", "param"}
@@ -35,12 +38,15 @@ HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 class El:
     __slots__ = ("tag", "attrs", "children", "parent", "junk", "in_junk")
 
-    def __init__(self, tag: str, attrs: dict, parent: "El | None"):
-        self.tag, self.attrs, self.children, self.parent = tag, attrs, [], parent
-        self.junk = self.in_junk = None  # is_junk() and _in_junk(), worked out once
+    def __init__(self, tag: str, attrs: dict[str, str], parent: "El | None"):
+        self.tag, self.attrs, self.parent = tag, attrs, parent
+        self.children: list[El | str] = []
+        # is_junk() and _in_junk(), worked out once
+        self.junk: bool | None = None
+        self.in_junk: bool | None = None
 
-    def iter(self):
-        stack = [self]
+    def iter(self) -> Iterator[El]:
+        stack: list[El] = [self]
         while stack:
             e = stack.pop()
             yield e
@@ -56,7 +62,7 @@ class El:
     def classes(self) -> str:
         return f"{self.attrs.get('class', '')} {self.attrs.get('id', '')}"
 
-    def ancestors(self):
+    def ancestors(self) -> Iterator[El]:
         p = self.parent
         while p is not None:
             yield p
@@ -72,15 +78,18 @@ class Builder(HTMLParser):
                "td": {"td", "th"}, "th": {"td", "th"}, "option": {"option"}}
     SCOPE = {"ul", "ol", "table", "dl", "div", "section", "article", "body", "select"}
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.root = El("#root", {}, None)
         self.cur = self.root
 
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(self, tag: str, attrs: Attrs) -> None:
+        self._open(tag, attrs)
+
+    def _open(self, tag: str, attrs: Attrs) -> El:
         if tag in self.IMPLIED:
             e = self.cur
-            while e is not self.root and e.tag not in self.SCOPE:
+            while e.parent is not None and e.tag not in self.SCOPE:  # only the root has no parent
                 if e.tag in self.IMPLIED[tag]:
                     self.cur = e.parent
                     break
@@ -91,19 +100,22 @@ class Builder(HTMLParser):
             self.cur = el
         return el
 
-    def handle_startendtag(self, tag, attrs):
+    def handle_startendtag(self, tag: str, attrs: Attrs) -> None:
+        self._open_void(tag, attrs)
+
+    def _open_void(self, tag: str, attrs: Attrs) -> El:
         el = El(tag, {k.lower(): (v or "") for k, v in attrs}, self.cur)
         self.cur.children.append(el)
         return el
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         e = self.cur
-        while e is not self.root and e.tag != tag:
+        while e.parent is not None and e.tag != tag:
             e = e.parent
-        if e is not self.root:
+        if e.parent is not None:
             self.cur = e.parent
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         if data:
             self.cur.children.append(data)
 
@@ -172,11 +184,11 @@ class Measure:
         return l / t if t else 0.0
 
 
-def text_of(e: El, skip=None) -> str:
+def text_of(e: El, skip: Callable[[El], bool] | None = None) -> str:
     """Readable text with line breaks between blocks."""
     out: list[str] = []
 
-    def walk(x: El):
+    def walk(x: El) -> None:
         for c in x.children:
             if isinstance(c, str):
                 out.append(c)
@@ -215,7 +227,7 @@ def main_content(root: El) -> Content:
         return e.tag in ("ul", "ol", "div", "section", "table", "nav", "p") and \
             m.link_density(e) > 0.6 and m.text_len(e) < 1500
 
-    node = None
+    node: El | None = None
     articles = [e for e in body.iter() if e.tag == "article" and not _in_junk(e)]
     mains = [e for e in body.iter() if (e.tag == "main" or e.attrs.get("role") == "main") and not _in_junk(e)]
     if len(articles) == 1 and m.text_len(articles[0]) >= 140:
@@ -232,15 +244,15 @@ def main_content(root: El) -> Content:
 def _in_junk(e: El) -> bool:
     """e or one of its ancestors is junk (kept per element, so each is looked at once)."""
     if e.in_junk is None:
-        chain = []
-        x = e
+        chain: list[El] = []
+        x: El | None = e
         while x is not None and x.in_junk is None:
             chain.append(x)
             x = x.parent
         inside = bool(x is not None and x.in_junk)
         for y in reversed(chain):  # from the top down
             inside = y.in_junk = inside or is_junk(y)
-    return e.in_junk
+    return bool(e.in_junk)
 
 
 def _best_block(scope: El, m: Measure) -> El | None:
@@ -260,7 +272,8 @@ def _best_block(scope: El, m: Measure) -> El | None:
                 nodes[id(parent)] = parent
     if not scores:
         # no real paragraphs: take the block with the most non-link text
-        best, best_v = None, 0.0
+        best: El | None = None
+        best_v = 0.0
         for e in scope.iter():
             if e.tag in ("div", "section", "td", "article", "main") and not _in_junk(e):
                 v = m.text_len(e) * (1 - m.link_density(e)) ** 2

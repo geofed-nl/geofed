@@ -57,7 +57,7 @@ class Boilerplate:
     def __init__(self, min_pages: int = 3, share: float = 0.3):
         self.min_pages, self.share = min_pages, share
         self.pages = 0
-        self.counts: Counter = Counter()
+        self.counts: Counter[int] = Counter()
 
     @staticmethod
     def _key(line: str) -> int:

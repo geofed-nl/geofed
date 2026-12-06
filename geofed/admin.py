@@ -19,7 +19,6 @@ sets it from the environment instead (handy in docker compose).
 from __future__ import annotations
 
 import argparse
-import base64
 import getpass
 import hashlib
 import hmac
@@ -29,6 +28,7 @@ import secrets
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 ITERATIONS = 240_000
 SESSION_HOURS = 12
@@ -45,8 +45,8 @@ class Admin:
         self.path = Path(path) if path else None
         self.public = public  # part of a public federation (GEOFED_DOMAIN)
         self.from_env = bool(env_password)
-        self.data: dict = {}
-        self._mtime = None
+        self.data: dict[str, Any] = {}
+        self._mtime: float | None = None
         self._reload()
         if env_password:
             salt = secrets.token_bytes(16)

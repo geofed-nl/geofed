@@ -4,16 +4,17 @@ import datetime as dt
 from pathlib import Path
 
 import httpx
+import pytest
 
 from geofed.missed import MAX_PER_DAY, MissedLog
-from geofed.node import Config, create_app
+from geofed.node import Config, Node, create_app
 from geofed.nodedb import NodeDB
 
 ROOT = Path(__file__).resolve().parent.parent
 DAY = dt.date(2026, 12, 5)
 
 
-def test_counted_per_query_with_what_came_next_and_kept_for_30_days():
+def test_counted_per_query_with_what_came_next_and_kept_for_30_days() -> None:
     log = MissedLog(NodeDB(None))
     log.record("Zwembat!", 0, today=DAY)
     log.record("zwembat", 0, today=DAY)
@@ -35,7 +36,7 @@ def test_counted_per_query_with_what_came_next_and_kept_for_30_days():
     assert log.db.run(lambda db: db.execute("SELECT min(day) FROM missed").fetchone()[0]) > DAY.isoformat()
 
 
-def test_a_flood_of_new_queries_stops_at_the_daily_limit():
+def test_a_flood_of_new_queries_stops_at_the_daily_limit() -> None:
     log = MissedLog(NodeDB(None))
     log.db.transaction(lambda db: db.executemany("INSERT INTO missed VALUES (?, ?, 1, 1)",
                                                   [(DAY.isoformat(), f"q{i}") for i in range(MAX_PER_DAY)]))
@@ -45,12 +46,12 @@ def test_a_flood_of_new_queries_stops_at_the_daily_limit():
     assert "nieuw" not in rows and rows["q7"] == 2
 
 
-def test_the_search_fills_the_log_and_the_operator_reads_it(monkeypatch, tmp_path):
+def test_the_search_fills_the_log_and_the_operator_reads_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_URL": "http://vught",
                  "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"), "GEOFED_DATA_DIR": str(tmp_path)}.items():
         monkeypatch.setenv(k, v)
     app = create_app(Config())
-    node = app.state.node
+    node: Node = app.state.node
 
     async def go():
         node.http = httpx.AsyncClient()
@@ -73,12 +74,12 @@ def test_the_search_fills_the_log_and_the_operator_reads_it(monkeypatch, tmp_pat
     assert got["queries"] == [{"query": "speeltuin", "searches": 3, "zero": 3, "next": [{"query": "zwembad", "times": 1}]}]
 
 
-def test_an_aggregator_keeps_its_log_through_a_restart(monkeypatch, tmp_path):
+def test_an_aggregator_keeps_its_log_through_a_restart(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for k, v in {"GEOFED_NODE_ID": "noord-brabant", "GEOFED_CHILDREN": "vught",
                  "GEOFED_DATA_DIR": str(tmp_path)}.items():
         monkeypatch.setenv(k, v)
-    node = create_app(Config()).state.node
+    node: Node = create_app(Config()).state.node
     assert node.cfg.role == "aggregator" and node.missed.db.path == str(tmp_path / "node.sqlite")
     node.missed.record("speeltuin", 0, today=DAY)
-    again = create_app(Config()).state.node  # restarted
+    again: Node = create_app(Config()).state.node  # restarted
     assert again.missed.top(today=DAY)["queries"][0]["query"] == "speeltuin"

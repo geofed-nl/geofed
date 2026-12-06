@@ -26,7 +26,7 @@ def fetch(urls_file: str, d: str) -> None:
     import httpx
     from geofed.sites import crawl_settings
     os.makedirs(d, exist_ok=True)
-    index = {}
+    index: dict[str, str] = {}
     with httpx.Client(headers={"User-Agent": crawl_settings()["user_agent"]}, follow_redirects=True,
                       timeout=15) as c:
         for u in json.load(open(urls_file)):

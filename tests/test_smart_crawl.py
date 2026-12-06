@@ -5,21 +5,22 @@ import datetime as dt
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 
-from geofed.crawler.crawl import Crawler
+from geofed.crawler.crawl import Crawler, CrawlStats
 from geofed.crawler.dates import find_dates, norm_iso
 from geofed.crawler.discover import SiteSeed
 from geofed.crawler.extract import extract
 from geofed.crawler.feeds import parse_feed
 from geofed.crawler.geoparse import Gazetteer
-from geofed.crawler.state import CrawlState
+from geofed.crawler.state import CrawlState, Rows
 from geofed.geo import Region
 from geofed.index import open_index
 
 ROOT = Path(__file__).resolve().parent.parent
-CFG = json.loads((ROOT / "crawl" / "vught.json").read_text())
+CFG: dict[str, Any] = json.loads((ROOT / "crawl" / "vught.json").read_text())
 VUGHT = Region(json.loads((ROOT / "regions" / "vught.geojson").read_text()))
 TODAY = dt.date(2026, 12, 4)
 
@@ -33,12 +34,12 @@ FOOTER = '<footer>Dorpsblad Vught · Taalstraat 1, 5261 BA Vught · <a href="/pr
 TEMPLATE = "<p>Steun de lokale journalistiek en word vandaag nog lid van onze vereniging.</p>"
 
 
-def page(title, body, head="", body_class=""):
+def page(title: str, body: str, head: str = "", body_class: str = "") -> str:
     return (f"<html lang='nl'><head><title>{title}</title>{head}</head><body class='{body_class}'>"
             f"{NAV}<div class='content-wrap'>{body}</div>{SIDEBAR}{FOOTER}</body></html>")
 
 
-def article(title, date_text, paragraphs, teaser=True):
+def article(title: str, date_text: str, paragraphs: list[str], teaser: bool = True) -> str:
     t = ('<div class="teaser"><span class="meta">7 december 2021</span><a href="/familieberichten/">'
          'Familieberichten</a></div>') if teaser else ""
     ps = "".join(f"<p>{p}</p>" for p in paragraphs)
@@ -70,13 +71,13 @@ CARDS = "".join(
                              ("koor", "Open repetitie koor", "18-12-2026 19:30")])
 
 
-def feed_xml(items):
+def feed_xml(items: list[tuple[str, str, str]]) -> str:
     return ('<?xml version="1.0"?><rss version="2.0"><channel><title>Dorpsblad</title>' +
             "".join(f"<item><title>{t}</title><link>https://dorpsblad.example{u}</link>"
                     f"<pubDate>{d}</pubDate></item>" for t, u, d in items) + "</channel></rss>")
 
 
-def make_sites():
+def make_sites() -> dict[str, dict[str, tuple[str, dict[str, str]]]]:
     long_text = ["Zondag 6 december is het de tweede adventszondag, een moment van bezinning en "
                  "voorbereiding op het kerstfeest, met muziek van het koor.",
                  "Voorganger is dominee Van Alphen uit Zaltbommel, de organist is Nico Olie, en na afloop "
@@ -120,7 +121,7 @@ def make_sites():
 
 
 SITES = make_sites()
-REQUESTS: list[tuple[str, dict]] = []
+REQUESTS: list[tuple[str, dict[str, str]]] = []
 
 
 def handler(request: httpx.Request) -> httpx.Response:
@@ -141,18 +142,21 @@ def handler(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, text=body, headers=h)
 
 
-def crawl(state=None, force=False, news_only=False, seeds=None, **crawl_cfg):
-    cfg = json.loads(json.dumps(CFG))
+def crawl(state: CrawlState | None = None, force: bool = False, news_only: bool = False,
+          seeds: list[SiteSeed] | None = None, **crawl_cfg: Any
+          ) -> tuple[dict[str, dict[str, Any]], list[str], Crawler, CrawlStats]:
+    cfg: dict[str, Any] = json.loads(json.dumps(CFG))
     cfg["crawl"].update(per_host_delay_s=0, concurrency=4, **crawl_cfg)
-    out, deleted = {}, []
+    out: dict[str, dict[str, Any]] = {}
+    deleted: list[str] = []
 
-    async def sink(batch):
+    async def sink(batch: list[dict[str, Any]]) -> None:
         out.update({d["id"]: d for d in batch})
 
-    async def deleter(ids):
+    async def deleter(ids: list[str]) -> None:
         deleted.extend(ids)
 
-    async def go():
+    async def go() -> tuple[Crawler, CrawlStats]:
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
         c = Crawler(cfg, Gazetteer(cfg["gazetteer"], VUGHT), sink, client, deleter=deleter,
                     state=state, today=TODAY, force=force, news_only=news_only)
@@ -165,12 +169,12 @@ def crawl(state=None, force=False, news_only=False, seeds=None, **crawl_cfg):
     return out, deleted, c, stats
 
 
-def by_url(docs):
+def by_url(docs: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {d["url"]: d for d in docs.values()}
 
 
 # ---------------------------------------------------------------- extraction
-def test_article_main_content_and_date():
+def test_article_main_content_and_date() -> None:
     p = extract(SITES["dorpsblad.example"]["/nieuws/advent/"][0],
                 "https://dorpsblad.example/nieuws/advent/", TODAY)
     assert p.kind == "news" and p.published == "2026-12-04"  # not the 2021 teaser date
@@ -181,7 +185,7 @@ def test_article_main_content_and_date():
     assert p.feeds == ["https://dorpsblad.example/feed/"]
 
 
-def test_jsonld_events_and_listing_events():
+def test_jsonld_events_and_listing_events() -> None:
     p = extract(SITES["agenda.example"]["/"][0], "https://agenda.example/", TODAY)
     assert [e.name for e in p.events] == ["Kerstconcert Oude Kerk", "Winterglow Oisterwijk", "Sinterklaasavond"]
     e = p.events[0]
@@ -193,12 +197,12 @@ def test_jsonld_events_and_listing_events():
     assert q.events[0].url == "https://dorpsblad.example/activiteiten/bingo/"
 
 
-def test_hub_page_keeps_only_intro():
+def test_hub_page_keeps_only_intro() -> None:
     p = extract(SITES["dorpsblad.example"]["/"][0], "https://dorpsblad.example/", TODAY)
     assert p.kind == "hub"
 
 
-def test_dates_and_feeds():
+def test_dates_and_feeds() -> None:
     assert find_dates("za 12 dec 19:30", TODAY, future=True) == [(3, "2026-12-12T19:30")]
     assert find_dates("6 januari", TODAY, future=True)[0][1] == "2027-01-06"
     assert find_dates("6 januari", TODAY)[0][1] == "2026-01-06"
@@ -210,8 +214,8 @@ def test_dates_and_feeds():
 
 
 # ---------------------------------------------------------------- crawling
-def test_smart_crawl_documents():
-    docs, _, crawler, stats = crawl(CrawlState())
+def test_smart_crawl_documents() -> None:
+    docs, _, _, stats = crawl(CrawlState())
     urls = by_url(docs)
     # events: one document each, filtered by their own venue
     events = {d["title"]: d for d in docs.values() if d["kind"] == "event"}
@@ -234,7 +238,7 @@ def test_smart_crawl_documents():
     assert len(urls["https://dorpsblad.example/"]["body"]) < 200
 
 
-def test_incremental_recrawl(tmp_path):
+def test_incremental_recrawl(tmp_path: Path) -> None:
     state = CrawlState(tmp_path / "state.json")
     first, _, _, _ = crawl(state)
     advent_id = by_url(first)["https://dorpsblad.example/nieuws/advent/"]["id"]
@@ -264,7 +268,7 @@ def test_incremental_recrawl(tmp_path):
     assert advent_id not in deleted
 
 
-def test_revisit_policy_skips_old_news(tmp_path):
+def test_revisit_policy_skips_old_news(tmp_path: Path) -> None:
     state = CrawlState(tmp_path / "state.json")
     crawl(state)
     REQUESTS.clear()
@@ -274,17 +278,17 @@ def test_revisit_policy_skips_old_news(tmp_path):
     assert "https://dorpsblad.example/" in fetched                     # hubs: every run
 
 
-def test_news_only_reads_feeds(tmp_path):
+def test_news_only_reads_feeds(tmp_path: Path) -> None:
     state = CrawlState(tmp_path / "state.json")
     crawl(state)
     REQUESTS.clear()
-    docs, _, _, stats = crawl(CrawlState(tmp_path / "state.json"), news_only=True, seeds=[])
+    _, _, _, stats = crawl(CrawlState(tmp_path / "state.json"), news_only=True, seeds=[])
     fetched = {u.split("dorpsblad.example")[-1] for u, _ in REQUESTS if "dorpsblad" in u}
     assert "/feed/" in fetched and "/agenda/" not in fetched and stats.feeds == 1
 
 
 # ---------------------------------------------------------------- index
-def test_index_kinds_dates_and_freshness():
+def test_index_kinds_dates_and_freshness() -> None:
     idx = open_index()
     idx.put({"id": "old", "title": "Markt nieuws", "body": "markt", "kind": "news", "date": "2026-01-10"}, "v")
     idx.put({"id": "new", "title": "Markt nieuws", "body": "markt", "kind": "news", "date": "2026-12-03"}, "v")
@@ -292,7 +296,8 @@ def test_index_kinds_dates_and_freshness():
     idx.put({"id": "soon", "title": "Markt", "body": "markt", "kind": "event", "date": "2026-12-06"}, "v")
     idx.put({"id": "later", "title": "Markt", "body": "markt", "kind": "event", "date": "2027-02-01"}, "v")
     idx.put({"id": "page", "title": "Markt", "body": "markt"}, "v")
-    ids = lambda **kw: [h["id"] for h in idx.search(["markt"], None, today=TODAY, **kw)]
+    def ids(**kw: Any) -> list[str]:
+        return [h["id"] for h in idx.search(["markt"], None, today=TODAY, **kw)]
     assert ids(kind="news")[0] == "new"                                   # fresher news ranks higher
     assert ids(kind="event", date_from="2026-12-04", sort="soonest") == ["soon", "later"]
     assert ids(kind="news", sort="newest") == ["new", "old"]
@@ -300,7 +305,7 @@ def test_index_kinds_dates_and_freshness():
     assert ids(past_events=True).index("past") > ids(past_events=True).index("page")  # and sink when asked for
 
 
-def test_embedded_agenda_is_crawled_without_following_external_links():
+def test_embedded_agenda_is_crawled_without_following_external_links() -> None:
     docs, _, crawler, _ = crawl(CrawlState(), follow_external=False, max_sites=1, seeds=[
         SiteSeed("https://dorpsblad.example/", "Dorpsblad", 51.6535, 5.29, "osm", True)])
     titles = {d["title"] for d in docs.values() if d["kind"] == "event"}
@@ -308,7 +313,7 @@ def test_embedded_agenda_is_crawled_without_following_external_links():
     assert crawler.sites["agenda.example"].seed.source == "embedded"
 
 
-def test_event_listed_on_two_pages_survives_when_one_drops_it(tmp_path):
+def test_event_listed_on_two_pages_survives_when_one_drops_it(tmp_path: Path) -> None:
     site = SITES["dorpsblad.example"]
     saved = dict(site)
     detail = page("Bingo-avond", "<h1>Bingo-avond</h1><p>za 12 december 20:00 · Wijkcentrum De Wolfskamer, "
@@ -326,7 +331,7 @@ def test_event_listed_on_two_pages_survives_when_one_drops_it(tmp_path):
         site.update(saved)
 
 
-def test_embedded_site_stays_local_when_embedding_page_is_not_modified(tmp_path):
+def test_embedded_site_stays_local_when_embedding_page_is_not_modified(tmp_path: Path) -> None:
     site = SITES["dorpsblad.example"]
     saved = dict(site)
     try:
@@ -344,7 +349,7 @@ def test_embedded_site_stays_local_when_embedding_page_is_not_modified(tmp_path)
         site.update(saved)
 
 
-def test_frame_makes_existing_site_local(tmp_path):
+def test_frame_makes_existing_site_local(tmp_path: Path) -> None:
     seeds = [SiteSeed("https://dorpsblad.example/agenda/", "Dorpsblad", 51.6535, 5.29, "osm", True)]
     state = CrawlState(tmp_path / "s.json")
     state.pages["https://agenda.example/"] = {"docs": ["x"], "fetched": 1, "v": 0}  # known, not local yet
@@ -352,12 +357,12 @@ def test_frame_makes_existing_site_local(tmp_path):
     assert crawler.sites["agenda.example"].local and state.sites["agenda.example"]["local"]
 
 
-def test_which_pages_produce_a_document_stays_right_without_walking_all_pages():
+def test_which_pages_produce_a_document_stays_right_without_walking_all_pages() -> None:
     import random
     rnd = random.Random(2)
     state = CrawlState(data={"pages": {f"u{i}": {"docs": [f"d{i}"]} for i in range(50)}})
 
-    def scan(doc):  # what _orphans used to do for every document
+    def scan(doc: str) -> bool:  # what _orphans used to do for every document
         return any(doc in e.get("docs", ()) for e in state.pages.values())
 
     assert state.claimed("d3") and not state.claimed("nergens")  # built from what was there
@@ -373,7 +378,7 @@ def test_which_pages_produce_a_document_stays_right_without_walking_all_pages():
         if step % 50 == 0:
             assert all(state.claimed(f"d{i}") == scan(f"d{i}") for i in range(120)), step
 
-    def per_check(n):
+    def per_check(n: int) -> float:
         big = CrawlState(data={"pages": {f"u{i}": {"docs": [f"d{i}", "agenda"]} for i in range(n)}})
         big.claimed("x")  # the map is built once
         t0 = time.perf_counter()
@@ -386,7 +391,7 @@ def test_which_pages_produce_a_document_stays_right_without_walking_all_pages():
     assert large < 3 * small + 0.00005  # 25 times the pages; scanning them was 25 times the time
 
 
-def test_the_crawl_state_is_stored_in_sqlite_and_saved_incrementally(tmp_path):
+def test_the_crawl_state_is_stored_in_sqlite_and_saved_incrementally(tmp_path: Path) -> None:
     old = tmp_path / "vught.state.json"
     old.write_text(json.dumps({"pages": {f"https://v.example/{i}": {"v": 7, "fetched": 1.0, "docs": [f"d{i}"]}
                                          for i in range(100)},
@@ -396,10 +401,14 @@ def test_the_crawl_state_is_stored_in_sqlite_and_saved_incrementally(tmp_path):
     assert state.path == tmp_path / "vught.state.sqlite" and (tmp_path / "vught.state.json.imported").exists()
     assert len(state.pages) == 100 and state.claimed("d7") and state.sites["v.example"]["lat"] == 51.6
 
-    written = []
+    written: list[tuple[set[str], set[str]]] = []
+    assert state.store is not None
     real = state.store.write_rows
-    state.store.write_rows = lambda scope, rows: (written.append(({r[1] for r in rows[1]}, {r[1] for r in rows[0]})),
-                                                  real(scope, rows))
+
+    def spy(scope: str, rows: Rows) -> None:
+        written.append(({r[1] for r in rows[1]}, {r[1] for r in rows[0]}))
+        real(scope, rows)
+    state.store.write_rows = spy
     state.save()
     assert written[-1] == (set(), set())                     # nothing changed: nothing written
     state.put_page("https://v.example/new", {"v": 7, "fetched": 2.0, "docs": ["dn"]})

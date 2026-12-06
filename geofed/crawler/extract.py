@@ -13,6 +13,7 @@ import html as htmllib
 import json
 import re
 from dataclasses import dataclass, field
+from typing import Any, cast
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from . import content as C
@@ -77,17 +78,17 @@ class Page:
     main_text: str = ""           # the content that matters, for the search index
     lang: str | None = None
     canonical: str | None = None
-    links: list[str] = field(default_factory=list)
-    geo_points: list[tuple[float, float]] = field(default_factory=list)  # (lat, lon)
-    postal_codes: list[str] = field(default_factory=list)
-    addresses: list[str] = field(default_factory=list)   # postal addresses of the site itself (not of event venues)
+    links: list[str] = field(default_factory=list[str])
+    geo_points: list[tuple[float, float]] = field(default_factory=list[tuple[float, float]])  # (lat, lon)
+    postal_codes: list[str] = field(default_factory=list[str])
+    addresses: list[str] = field(default_factory=list[str])   # postal addresses of the site itself (not of event venues)
     noindex: bool = False
     nofollow: bool = False
     kind: str = "page"            # page | news | event | hub
     published: str | None = None  # news: publication date
-    events: list[Event] = field(default_factory=list)
-    feeds: list[str] = field(default_factory=list)
-    frames: list[str] = field(default_factory=list)  # embedded pages (an agenda widget): part of this page
+    events: list[Event] = field(default_factory=list[Event])
+    feeds: list[str] = field(default_factory=list[str])
+    frames: list[str] = field(default_factory=list[str])  # embedded pages (an agenda widget): part of this page
 
 
 class _Parser(C.Builder):
@@ -104,23 +105,23 @@ class _Parser(C.Builder):
         self.jsonld: list[str] = []
         self.meta: dict[str, str] = {}
         self.links: list[str] = []
-        self.lang = None
-        self.canonical = None
+        self.lang: str | None = None
+        self.canonical: str | None = None
         self.feeds: list[str] = []
         self.frames: list[str] = []
 
-    def handle_starttag(self, tag, attrs):
-        self._start(tag, super().handle_starttag(tag, attrs).attrs)
+    def handle_starttag(self, tag: str, attrs: C.Attrs) -> None:
+        self._start(tag, self._open(tag, attrs).attrs)
 
-    def handle_startendtag(self, tag, attrs):
-        self._start(tag, super().handle_startendtag(tag, attrs).attrs)
+    def handle_startendtag(self, tag: str, attrs: C.Attrs) -> None:
+        self._start(tag, self._open_void(tag, attrs).attrs)
         self._end(tag)
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         super().handle_endtag(tag)
         self._end(tag)
 
-    def _start(self, tag, a):
+    def _start(self, tag: str, a: dict[str, str]) -> None:
         if tag == "html" and a.get("lang"):
             self.lang = a["lang"].split("-")[0].lower()
         elif tag == "title":
@@ -145,7 +146,7 @@ class _Parser(C.Builder):
         if tag in BLOCK_TAGS:
             self.text.append("\n")
 
-    def _end(self, tag):
+    def _end(self, tag: str) -> None:
         if tag == "title":
             self.in_title = False
         elif tag == "script":
@@ -153,7 +154,7 @@ class _Parser(C.Builder):
         if tag in SKIP_TAGS and self.skip:
             self.skip -= 1
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         super().handle_data(data)
         if self.in_title:
             self.title.append(data)
@@ -163,23 +164,27 @@ class _Parser(C.Builder):
             self.text.append(data)
 
 
-def _walk_jsonld(obj, points: list, postcodes: list, addresses: list | None = None, in_event: bool = False) -> None:
+def _walk_jsonld(obj: Any, points: list[tuple[float, float]], postcodes: list[str],
+                 addresses: list[str] | None = None, in_event: bool = False) -> None:
     if isinstance(obj, list):
-        for o in obj:
+        for o in cast(list[Any], obj):
             _walk_jsonld(o, points, postcodes, addresses, in_event)
     elif isinstance(obj, dict):
+        obj = cast(dict[str, Any], obj)
         types = obj.get("@type")
-        in_event = in_event or any("Event" in str(x) for x in (types if isinstance(types, list) else [types]))
+        in_event = in_event or any("Event" in str(x) for x in (cast(list[Any], types) if isinstance(types, list) else [types]))
         geo = obj.get("geo")
         if isinstance(geo, dict):
+            geo = cast(dict[str, Any], geo)
             try:
                 points.append((float(geo["latitude"]), float(geo["longitude"])))
             except (KeyError, TypeError, ValueError):
                 pass
-        addr = obj.get("address")
-        if isinstance(addr, dict) and addr.get("postalCode"):
+        found = obj.get("address")
+        addr = cast(dict[str, Any], found) if isinstance(found, dict) else None
+        if addr is not None and addr.get("postalCode"):
             postcodes.append(str(addr["postalCode"]))
-        if addresses is not None and not in_event and isinstance(addr, dict):  # an event's venue is not the site's address
+        if addresses is not None and not in_event and addr is not None:  # an event's venue is not the site's address
             a = address_line(addr.get("streetAddress"), addr.get("postalCode"), addr.get("addressLocality"))
             if a and a not in addresses:
                 addresses.append(a)
@@ -188,13 +193,13 @@ def _walk_jsonld(obj, points: list, postcodes: list, addresses: list | None = No
                 _walk_jsonld(v, points, postcodes, addresses, in_event)
 
 
-def address_line(street, postcode, locality) -> str | None:
+def address_line(street: object, postcode: object, locality: object) -> str | None:
     """'Taalstraat 1', '5261 BD', 'Vught' → 'Taalstraat 1, 5261 BD Vught' (a street and a postcode or place needed)."""
-    street = " ".join(str(street or "").split())
-    if not street or not re.search(r"\d", street) or re.match(r"(?i)postbus|antwoordnummer|p\.?o\.? box", street):
+    line = " ".join(str(street or "").split())
+    if not line or not re.search(r"\d", line) or re.match(r"(?i)postbus|antwoordnummer|p\.?o\.? box", line):
         return None  # no number, or a PO box: not a place you can stand
     rest = " ".join(x for x in (" ".join(str(postcode or "").split()), " ".join(str(locality or "").split())) if x)
-    return f"{street}, {rest}" if rest else None
+    return f"{line}, {rest}" if rest else None
 
 
 # "Taalstraat 1, 5261 BD Vught" or the same over two lines, in the text of a page (a full postcode needed)
@@ -221,7 +226,7 @@ def _street_name(words: str) -> str:
 
 
 def text_addresses(text: str, limit: int = 5) -> list[str]:
-    out = []
+    out: list[str] = []
     for m in ADDRESS_NL.finditer(text):
         a = address_line(f"{_street_name(m['street'])} {m['nr']}", m["pc"], m["town"])
         if a and a not in out:
@@ -270,7 +275,7 @@ def extract(html: str, url: str, today: dt.date | None = None,
         noindex="noindex" in robots,
         nofollow="nofollow" in robots,
     )
-    seen = set()
+    seen: set[str] = set()
     for href in p.links:
         n = normalize_url(href, url)
         if n and n not in seen:
@@ -290,7 +295,7 @@ def extract(html: str, url: str, today: dt.date | None = None,
                 and not (n.startswith(own) and n != own and urlsplit(url).path not in ("", "/"))):
             page.feeds.append(n)
 
-    objects: list[dict] = []
+    objects: list[dict[str, Any]] = []
     for block in p.jsonld:
         try:
             data = json.loads(block)
@@ -357,24 +362,25 @@ def _feed_url(href: str, base: str) -> str | None:
 
 
 # ---------------------------------------------------------------- schema.org JSON-LD
-def _flatten(data, out: list[dict]) -> None:
+def _flatten(data: Any, out: list[dict[str, Any]]) -> None:
     """All typed objects in a JSON-LD block, including those inside @graph."""
     if isinstance(data, list):
-        for d in data:
+        for d in cast(list[Any], data):
             _flatten(d, out)
     elif isinstance(data, dict):
+        data = cast(dict[str, Any], data)
         if "@graph" in data:
             _flatten(data["@graph"], out)
         if "@type" in data:
             out.append(data)
 
 
-def _types(obj: dict) -> set[str]:
-    t = obj.get("@type", [])
-    return {x.lower() for x in (t if isinstance(t, list) else [t]) if isinstance(x, str)}
+def _types(obj: dict[str, Any]) -> set[str]:
+    t: Any = obj.get("@type", [])
+    return {x.lower() for x in (cast(list[Any], t) if isinstance(t, list) else [t]) if isinstance(x, str)}
 
 
-def _clean(s) -> str:
+def _clean(s: object) -> str:
     """JSON-LD text is often HTML, sometimes escaped twice."""
     if not isinstance(s, str):
         return ""
@@ -383,12 +389,15 @@ def _clean(s) -> str:
     return " ".join(s.split())
 
 
-def _first(v):
-    return v[0] if isinstance(v, list) and v else v
+def _first(v: Any) -> Any:
+    if isinstance(v, list):
+        items = cast(list[Any], v)
+        return items[0] if items else items
+    return v
 
 
-def _jsonld_events(objects: list[dict], page_url: str) -> list[Event]:
-    events = []
+def _jsonld_events(objects: list[dict[str, Any]], page_url: str) -> list[Event]:
+    events: list[Event] = []
     for o in objects:
         types = _types(o)
         if not any(t.endswith("event") for t in types) or "eventseries" in types:
@@ -397,9 +406,10 @@ def _jsonld_events(objects: list[dict], page_url: str) -> list[Event]:
         start = norm_iso(_first(o.get("startDate")))
         # the dates it actually happens on: some sites put the date the item was created in
         # startDate (visitvught.nl: 2022 for a run in December 2026) and the real ones in eventSchedule
-        sched = o.get("eventSchedule")
-        sched = sorted(d for d in (norm_iso(_first(x.get("startDate"))) for x in
-                                   (sched if isinstance(sched, list) else [sched]) if isinstance(x, dict)) if d)
+        schedule = o.get("eventSchedule")
+        items: list[Any] = cast(list[Any], schedule) if isinstance(schedule, list) else [schedule]
+        sched = sorted(d for d in (norm_iso(_first(cast(dict[str, Any], x).get("startDate"))) for x in
+                                   items if isinstance(x, dict)) if d)
         if sched and (not start or start[:10] < sched[0][:10]):
             start = sched[0]
         if not name or not start:
@@ -410,9 +420,11 @@ def _jsonld_events(objects: list[dict], page_url: str) -> list[Event]:
         if isinstance(loc, str):
             ev.venue = _clean(loc)
         elif isinstance(loc, dict):
+            loc = cast(dict[str, Any], loc)
             addr = loc.get("address")
             parts = [_clean(loc.get("name"))]
             if isinstance(addr, dict):
+                addr = cast(dict[str, Any], addr)
                 ev.locality = _clean(addr.get("addressLocality"))
                 ev.postal_code = _clean(addr.get("postalCode"))
                 ev.street = _clean(addr.get("streetAddress"))
@@ -422,6 +434,7 @@ def _jsonld_events(objects: list[dict], page_url: str) -> list[Event]:
             ev.venue = ", ".join(x for x in dict.fromkeys(parts) if x)
             geo = loc.get("geo")
             if isinstance(geo, dict):
+                geo = cast(dict[str, Any], geo)
                 try:
                     ev.geo = (float(geo["latitude"]), float(geo["longitude"]))
                 except (KeyError, TypeError, ValueError):
@@ -436,7 +449,7 @@ def _jsonld_events(objects: list[dict], page_url: str) -> list[Event]:
 
 
 def _microdata_events(root: C.El, page_url: str, today: dt.date) -> list[Event]:
-    events = []
+    events: list[Event] = []
     for e in root.iter():
         if "itemscope" not in e.attrs or not re.search(r"schema\.org/\w*Event$", e.attrs.get("itemtype", "")):
             continue
@@ -463,7 +476,7 @@ def _listing_events(root: C.El, page_url: str, context: str, today: dt.date) -> 
     newsish = bool(NEWS_WORDS.search(context))
     best: list[Event] = []
     for cards in C.find_cards(root):
-        dated = []
+        dated: list[tuple[C.Card, str]] = []
         for c in cards:
             start = norm_iso(c.datetime) or first_date(c.text, today, future=True)
             if start:
@@ -473,7 +486,7 @@ def _listing_events(root: C.El, page_url: str, context: str, today: dt.date) -> 
         upcoming = sum(1 for _, d in dated if d[:10] >= today.isoformat())
         if not (eventish or (upcoming >= 0.6 * len(dated) and not newsish)):
             continue
-        events = []
+        events: list[Event] = []
         for c, start in dated:
             desc = c.text.replace(c.title, "", 1).strip()
             events.append(Event(c.title, start, url=normalize_url(c.url, page_url) if c.url else None,
@@ -499,7 +512,7 @@ def _first_date_in(content: C.Content, today: dt.date, future: bool) -> str | No
 
 
 # ---------------------------------------------------------------- news
-def _news_date(objects: list[dict], meta: dict, root: C.El, content: C.Content,
+def _news_date(objects: list[dict[str, Any]], meta: dict[str, str], root: C.El, content: C.Content,
                today: dt.date) -> tuple[str | None, bool]:
     """(publication date, looks like a news/blog article)."""
     for o in objects:

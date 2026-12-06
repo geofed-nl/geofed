@@ -19,9 +19,13 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
 import httpx
+
+if TYPE_CHECKING:
+    from .node import Node
 
 
 class MembershipError(ValueError):
@@ -30,7 +34,7 @@ class MembershipError(ValueError):
 
 def same_node(a: str, b: str) -> bool:
     """Do two addresses name the same node (ignoring case, a trailing slash, default ports)?"""
-    def norm(u: str):
+    def norm(u: str) -> tuple[str, str, int | None]:
         p = urlsplit((u or "").strip().rstrip("/"))
         port = p.port or {"http": 80, "https": 443}.get(p.scheme)
         return p.scheme, (p.hostname or "").lower(), port
@@ -38,10 +42,10 @@ def same_node(a: str, b: str) -> bool:
 
 
 class Membership:
-    def __init__(self, node, path: str | None):
+    def __init__(self, node: Node, path: str | None):
         self.node = node
         self.path = Path(path) if path else None
-        self.data = {"parent": None}
+        self.data: dict[str, Any] = {"parent": None}
         if self.path and self.path.exists():
             self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
         self._publish()
@@ -66,18 +70,18 @@ class Membership:
         tmp.write_text(json.dumps(self.data), encoding="utf-8")
         tmp.replace(self.path)
 
-    async def ask(self, url: str) -> dict:
+    async def ask(self, url: str) -> dict[str, Any]:
         """Who is at this address? Its id, name and role, from its own peer list."""
         try:
-            r = await self.node.http.get(f"{url}/federation/peers", timeout=5)
+            r = await self.node.client.get(f"{url}/federation/peers", timeout=5)
             r.raise_for_status()
-            j = r.json()
-            me = next(p for p in j["peers"] if p["id"] == j["self"])
+            j = cast(dict[str, Any], r.json())
+            me: dict[str, Any] = next(p for p in j["peers"] if p["id"] == j["self"])
         except (httpx.HTTPError, ValueError, KeyError, StopIteration):
             raise MembershipError(f"op {url} antwoordt geen geofed-node")
         return me
 
-    async def set_parent(self, url: str) -> dict:
+    async def set_parent(self, url: str) -> dict[str, Any]:
         if self.derived:
             raise MembershipError("in een federatie met een domein volgt de bovenliggende node uit de naam")
         url = (url or "").strip().rstrip("/")
@@ -95,14 +99,14 @@ class Membership:
         self._save()
         return self.info()
 
-    def clear(self) -> dict:
+    def clear(self) -> dict[str, Any]:
         if self.derived:
             raise MembershipError("in een federatie met een domein volgt de bovenliggende node uit de naam")
         self.data["parent"] = None
         self._save()
         return self.info()
 
-    def info(self) -> dict:
+    def info(self) -> dict[str, Any]:
         url = self.parent_url
         reg = self.node.registry
         p = next((x for x in reg.peers.values() if x is not reg.me and same_node(x.url, url or "")), None)

@@ -16,7 +16,9 @@ import asyncio
 import json
 import logging
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -146,6 +148,7 @@ def check_node(url: str, node_id: str | None) -> str | None:
     if node_id and h.get("id") != node_id:
         return (f"this config is for crawl node {node_id!r}, but the node at {url} is {h.get('id')!r}; "
                 "each crawl node crawls into its own index")
+    s: dict[str, Any]
     try:
         s = httpx.get(f"{url.rstrip('/')}/admin/session", headers=node_headers(), timeout=10).json()
     except (httpx.HTTPError, ValueError):
@@ -156,15 +159,15 @@ def check_node(url: str, node_id: str | None) -> str | None:
     return None
 
 
-def node_geocoder(url: str):
+def node_geocoder(url: str) -> Callable[[str], Awaitable[tuple[float, float] | None]]:
     """Postal addresses found while crawling → spots, looked up by the node (which caches them)."""
-    async def locate(address: str):
+    async def locate(address: str) -> tuple[float, float] | None:
         try:
             async with httpx.AsyncClient(timeout=20, headers=node_headers()) as c:
                 r = (await c.get(f"{url.rstrip('/')}/geo/search", params={"q": address})).json()
         except (httpx.HTTPError, ValueError):
             return None
-        hits = r.get("results") or []
+        hits: list[dict[str, Any]] = r.get("results") or []
         return (hits[0]["lat"], hits[0]["lon"]) if hits else None
     return locate
 

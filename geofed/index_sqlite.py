@@ -35,11 +35,13 @@ import zlib
 from array import array
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from typing import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager
+from typing import Any, Literal, cast
 
 from .geo import BBox
-from .index import (COMPOUND_EXTRA, PRUNE_MIN, SOUND, Doc, RWLock, Stats, Stream, _cell, as_hit, derived, filing_keys,
-                    index_terms, sound_key,
+from .index import (COMPOUND_EXTRA, PRUNE_MIN, SOUND, Doc, Filters, Group, Ranked, RWLock, Stats, Stream, as_hit,
+                    derived, filing_keys, grid_cell, index_terms, sound_key,
                     bucket_of, close_to, compound_range, date_low, dated_rank, doc_tokens, impact,
                     near_keys, pick_variants, pruned_rank, query_groups, rank)
 
@@ -77,7 +79,7 @@ KEY_SCALE = 10_000  # postings.impact: impact() in ten-thousandths (see _key)
 DOC_COLS = "d.id, d.owner, d.length, d.lat, d.lon, d.kind, d.date, d.ends, d.terms"
 
 
-def _chunks(items: list, n: int = CHUNK) -> Iterator[list]:
+def _chunks[T](items: list[T], n: int = CHUNK) -> Iterator[list[T]]:
     for i in range(0, len(items), n):
         yield items[i:i + n]
 
@@ -86,7 +88,7 @@ def _marks(n: int) -> str:
     return ",".join("?" * n)
 
 
-_WIDTH = {1: "B", 2: "H", 4: "I"}
+_WIDTH: dict[int, Literal["B", "H", "I"]] = {1: "B", 2: "H", 4: "I"}
 
 
 def _width(top: int) -> int:
@@ -105,7 +107,7 @@ def _pack(pairs: Iterable[tuple[int, int]]) -> bytes:
     return bytes([wi << 4 | wt]) + ids.tobytes() + tfs.tobytes()
 
 
-def _arrays(blob: bytes) -> tuple[array, array]:
+def _arrays(blob: bytes) -> tuple[array[int], array[int]]:
     wi, wt = blob[0] >> 4, blob[0] & 15
     n = (len(blob) - 1) // (wi + wt)
     ids, tfs = array(_WIDTH[wi]), array(_WIDTH[wt])
@@ -123,7 +125,8 @@ def _tf(blob: bytes, wanted: dict[int, str]) -> dict[str, int]:
     wi, wt = blob[0] >> 4, blob[0] & 15
     n = (len(blob) - 1) // (wi + wt)
     mv = memoryview(blob)
-    ids, out = mv[1:1 + n * wi].cast(_WIDTH[wi]), {}
+    ids = mv[1:1 + n * wi].cast(_WIDTH[wi])
+    out: dict[str, int] = {}
     for t, w in wanted.items():
         i = bisect_left(ids, t)
         if i < n and ids[i] == t:
@@ -140,7 +143,7 @@ def _key(tf: int, length: int, ref: float) -> int:
 ZDICT_AFTER = 500  # documents: then a zlib dictionary is made from a sample of them (see _compress)
 
 
-def _compress(data: dict, zdict: bytes | None) -> bytes:
+def _compress(data: dict[str, Any], zdict: bytes | None) -> bytes:
     """docs.data: the document as JSON, compressed. A first byte says how: 0 plain zlib, 1 with
     the index's dictionary (meta 'zdict', made once from its first documents: small documents
     share their field names and common words, which plain zlib cannot use)."""
@@ -154,11 +157,12 @@ def _compress(data: dict, zdict: bytes | None) -> bytes:
 class _DocsView:
     """index.docs for code outside the index: read-only, a Doc per id, loaded when asked."""
 
-    def __init__(self, ix: "SqliteIndex") -> None:
-        self.ix = ix
+    def __init__(self, ix: "SqliteIndex", db: Callable[[], sqlite3.Connection],
+                 load: Callable[[list[str], bool], list[Doc]]) -> None:
+        self.ix, self._conn, self._load = ix, db, load
 
-    def get(self, doc_id: str, default=None):
-        rows = self.ix._load([doc_id], with_tf=True)
+    def get(self, doc_id: str, default: Doc | None = None) -> Doc | None:
+        rows = self._load([doc_id], True)
         return rows[0] if rows else default
 
     def __getitem__(self, doc_id: str) -> Doc:
@@ -167,26 +171,26 @@ class _DocsView:
             raise KeyError(doc_id)
         return d
 
-    def __contains__(self, doc_id) -> bool:
-        return self.ix._db().execute("SELECT 1 FROM docs WHERE id = ?", (doc_id,)).fetchone() is not None
+    def __contains__(self, doc_id: object) -> bool:
+        return self._conn().execute("SELECT 1 FROM docs WHERE id = ?", (doc_id,)).fetchone() is not None
 
     def __len__(self) -> int:
         return self.ix.count()
 
     def __iter__(self) -> Iterator[str]:
-        return iter([r[0] for r in self.ix._db().execute("SELECT id FROM docs")])
+        return iter([r[0] for r in self._conn().execute("SELECT id FROM docs")])
 
-    def keys(self):
+    def keys(self) -> list[str]:
         return list(self)
 
     def values(self) -> list[Doc]:
-        return [d for ids in _chunks(list(self)) for d in self.ix._load(ids, with_tf=True)]
+        return [d for ids in _chunks(list(self)) for d in self._load(ids, True)]
 
     def items(self) -> list[tuple[str, Doc]]:
         return [(d.id, d) for d in self.values()]
 
 
-class _Postings(Stream):
+class _Postings(Stream[int]):
     """A word's postings in one bucket, highest key first, read from SQL as they are needed
     (the order of the postings table's key: no sorting)."""
 
@@ -224,10 +228,10 @@ class SqliteIndex:
         self.path = os.path.join(data_dir, FILE)
         self._local = threading.local()
         self._lock = RWLock()
-        self.docs = _DocsView(self)
+        self.docs = _DocsView(self, self._db, self._load)
         self.prune = True  # top-k shortcuts (pruned_rank, dated_rank); off: score every candidate
         self.version = 0  # goes up with every write (see LocalIndex._changed)
-        self.on_change = None  # called with the new version after a write, in the writer's thread
+        self.on_change: Callable[[int], object] | None = None  # called with the new version after a write, in the writer's thread
         old = self._older_file()
         db = self._db()
         db.executescript(SCHEMA)
@@ -246,7 +250,7 @@ class SqliteIndex:
 
     # ---- connection ---------------------------------------------------
     def _db(self) -> sqlite3.Connection:
-        db = getattr(self._local, "db", None)
+        db: sqlite3.Connection | None = getattr(self._local, "db", None)
         if db is None:
             db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
             db.execute("PRAGMA synchronous = NORMAL")
@@ -254,10 +258,14 @@ class SqliteIndex:
             self._local.db = db
         return db
 
-    def _data(self, blob: bytes) -> dict:
+    def close(self) -> None:
+        """Close this thread's connection."""
+        self._db().close()
+
+    def _data(self, blob: bytes) -> dict[str, Any]:
         """A document's data from docs.data (see _compress)."""
         if blob[0] == 1:
-            d = zlib.decompressobj(zdict=self._zdict)
+            d = zlib.decompressobj(zdict=cast(bytes, self._zdict))  # made with it: there is one
             return json.loads(d.decompress(blob[1:]) + d.flush())
         return json.loads(zlib.decompress(blob[1:]))
 
@@ -282,7 +290,7 @@ class SqliteIndex:
             for table in ("docs", "data", "postings", "terms", "deletes", "alphabet", "owners", "buckets"):
                 db.execute(f"DELETE FROM {table}")
             db.execute("COMMIT")
-            by_owner: dict[str, list[dict]] = defaultdict(list)
+            by_owner: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for owner, blob in rows:
                 by_owner[owner].append(self._data(blob))
             for owner, docs in by_owner.items():
@@ -330,7 +338,8 @@ class SqliteIndex:
         """The documents of an index file of an earlier layout, indexed again (once)."""
         src = sqlite3.connect(old)
         try:
-            n, batch, owner = 0, [], None
+            n, owner = 0, ""  # owner: set before the first batch is put
+            batch: list[dict[str, Any]] = []
             for doc_owner, data in src.execute("SELECT owner, data FROM docs ORDER BY owner"):
                 if batch and (doc_owner != owner or len(batch) >= 2000):
                     self.put_many(batch, owner)
@@ -364,8 +373,8 @@ class SqliteIndex:
     def _import_log(self, path: str) -> None:
         from .index import LocalIndex
         old = LocalIndex(None)
-        old._replay(path)
-        by_owner: dict[str, list[dict]] = {}
+        old.replay(path)
+        by_owner: dict[str, list[dict[str, Any]]] = {}
         for d in old.docs.values():
             by_owner.setdefault(d.owner, []).append(d.data)
         for owner, docs in by_owner.items():
@@ -373,13 +382,13 @@ class SqliteIndex:
                 self.put_many(part, owner)
 
     # ---- mutation -----------------------------------------------------
-    def reading(self):
+    def reading(self) -> AbstractContextManager[None]:
         return self._lock.read()
 
-    def put(self, doc: dict, owner: str) -> None:
+    def put(self, doc: dict[str, Any], owner: str) -> None:
         self.put_many([doc], owner)
 
-    def put_many(self, docs: list[dict], owner: str) -> None:
+    def put_many(self, docs: list[dict[str, Any]], owner: str) -> None:
         with self._lock.write():
             db = self._db()
             db.execute("BEGIN")
@@ -425,7 +434,8 @@ class SqliteIndex:
 
     def _term_ids(self, db: sqlite3.Connection, words: Iterable[str]) -> dict[str, int]:
         """Each word's id, made for new words; every word's df goes up by one."""
-        ids, new = {}, []
+        ids: dict[str, int] = {}
+        new: list[str] = []
         for t in words:
             row = db.execute("SELECT id FROM terms WHERE term = ?", (t,)).fetchone()
             if row:
@@ -434,7 +444,7 @@ class SqliteIndex:
                 new.append(t)
         db.executemany("UPDATE terms SET df = df + 1 WHERE id = ?", [(i,) for i in ids.values()])
         for t in new:
-            ids[t] = db.execute("INSERT INTO terms (term, df, rev) VALUES (?, 1, ?)", (t, t[::-1])).lastrowid
+            ids[t] = cast(int, db.execute("INSERT INTO terms (term, df, rev) VALUES (?, 1, ?)", (t, t[::-1])).lastrowid)
         new = [t for t in new if not derived(t)]  # stems and compound parts are no spelling variants
         if new:
             db.executemany("INSERT OR IGNORE INTO deletes VALUES (?,?)", [(k, ids[t]) for t in new for k in filing_keys(t)])
@@ -445,13 +455,17 @@ class SqliteIndex:
         db.execute("INSERT INTO buckets (name, n) VALUES (?, 1) ON CONFLICT (name) DO UPDATE SET n = n + 1", (name,))
         return db.execute("SELECT id FROM buckets WHERE name = ?", (name,)).fetchone()[0]
 
-    def _put(self, db: sqlite3.Connection, doc: dict, owner: str, length: int, tf: Counter) -> None:
+    def _put(self, db: sqlite3.Connection, doc: dict[str, Any], owner: str, length: int, tf: Counter[str]) -> None:
         if self._ref is None:  # the first document: keys need some average length to start with
             self._ref = float(length or 1)
             db.execute("INSERT OR REPLACE INTO meta VALUES ('ref_len', ?)", (self._ref,))
         loc = doc.get("location")
-        lat, lon = (loc["lat"], loc["lon"]) if loc else (None, None)
-        cell = _cell(lat, lon) if loc else (None, None)
+        if loc:
+            lat, lon = loc["lat"], loc["lon"]
+            cell: tuple[int, int] | tuple[None, None] = grid_cell(lat, lon)
+        else:
+            lat = lon = None
+            cell = (None, None)
         bucket = self._bucket_id(db, bucket_of(doc))
         ids = self._term_ids(db, tf)
         rid = db.execute("INSERT INTO docs (id, owner, length, lat, lon, cell_lat, cell_lon, kind, date, "
@@ -470,9 +484,10 @@ class SqliteIndex:
             return False
         rid, owner, length, bucket, blob = row
         pairs = _unpack(blob)
+        ref = cast(float, self._ref)  # set with the first document
         # by key: the impact is what _put or the last _rekey computed, with the same ref_len
         done = db.executemany("DELETE FROM postings WHERE term = ? AND bucket = ? AND impact = ? AND doc = ?",
-                              [(t, bucket, _key(n, length, self._ref), rid) for t, n in pairs]).rowcount
+                              [(t, bucket, _key(n, length, ref), rid) for t, n in pairs]).rowcount
         if done < len(pairs):  # (should not happen) the slow way: within the word's bucket
             db.executemany("DELETE FROM postings WHERE term = ? AND bucket = ? AND doc = ?",
                            [(t, bucket, rid) for t, _ in pairs])
@@ -482,7 +497,7 @@ class SqliteIndex:
         db.execute("DELETE FROM buckets WHERE id = ? AND n <= 0", (bucket,))
         term_ids = [t for t, _ in pairs]
         db.executemany("UPDATE terms SET df = df - 1 WHERE id = ?", [(t,) for t in term_ids])
-        gone = []
+        gone: list[tuple[int, str]] = []
         for part in _chunks(term_ids):
             gone += db.execute(f"SELECT id, term FROM terms WHERE df <= 0 AND id IN ({_marks(len(part))})", part).fetchall()
         if gone:
@@ -502,7 +517,8 @@ class SqliteIndex:
 
     def _terms(self, db: sqlite3.Connection, words: Iterable[str]) -> dict[str, tuple[int, int]]:
         """The indexed ones of these words: word -> (id, df)."""
-        words, out = list(set(words)), {}
+        words = list(set(words))
+        out: dict[str, tuple[int, int]] = {}
         for part in _chunks(words):
             out.update({t: (i, df) for t, i, df in
                         db.execute(f"SELECT term, id, df FROM terms WHERE term IN ({_marks(len(part))})", part)})
@@ -513,7 +529,7 @@ class SqliteIndex:
         out = dict.fromkeys(terms, 0)
         db = self._db()
         known = self._terms(db, terms)
-        if self._covers(owners):
+        if owners is None or self._covers(owners):
             out.update({t: df for t, (_, df) in known.items()})
             return out
         word = {i: t for t, (i, _) in known.items()}
@@ -535,7 +551,7 @@ class SqliteIndex:
         with self._lock.read():
             db = self._db()
 
-            def one(sql: str):
+            def one(sql: str) -> Any:
                 return db.execute(sql, (owner,)).fetchone()[0]
             min_lat = one("SELECT MIN(lat) FROM docs WHERE owner = ? AND lat IS NOT NULL")
             if min_lat is None:
@@ -586,7 +602,7 @@ class SqliteIndex:
     def _load(self, ids: list[str], with_tf: bool = False) -> list[Doc]:
         """Whole documents, as Doc (tf: all its words when with_tf, else none)."""
         db = self._db()
-        out = []
+        out: list[Doc] = []
         for part in _chunks(ids):
             rows = db.execute(f"SELECT d.id, d.owner, x.data, d.length, d.lat, d.lon, d.terms FROM docs d "
                               f"JOIN data x ON x.rid = d.rid "
@@ -595,7 +611,7 @@ class SqliteIndex:
             if with_tf and rows:
                 pairs = {r[0]: _unpack(r[6]) for r in rows}
                 tids = list({t for ps in pairs.values() for t, _ in ps})
-                word = {}
+                word: dict[int, str] = {}
                 for p in _chunks(tids):
                     word.update(db.execute(f"SELECT id, term FROM terms WHERE id IN ({_marks(len(p))})", p).fetchall())
                 for i, ps in pairs.items():
@@ -608,8 +624,8 @@ class SqliteIndex:
                near: tuple[float, float] | None = None, half_life_km: float = 500.0,
                k: int = 10, groups: list[list[tuple[str, float]]] | None = None,
                kind: str | None = None, date_from: str | None = None, sort: str = "relevance",
-               today=None, past_events: bool = False,
-               area_in: bool = False, explain: bool = False) -> list[dict]:
+               today: dt.date | None = None, past_events: bool = False,
+               area_in: bool = False, explain: bool = False) -> list[dict[str, Any]]:
         """See LocalIndex.search. SQL narrows the candidates (words, grid cells, owner, kind);
         rank() checks every filter and scores them, as in the in-memory index."""
         groups, terms = query_groups(terms, groups)
@@ -617,15 +633,16 @@ class SqliteIndex:
             db = self._db()
             if circle and not bbox:
                 bbox = BBox.around(*circle)
-            where, args = [], []
-            box = None
+            where: list[str] = []
+            args: list[Any] = []
+            box: str | None = None
             if bbox:
-                lat0, lon0 = _cell(bbox.min_lat, bbox.min_lon)
-                lat1, lon1 = _cell(bbox.max_lat, bbox.max_lon)
+                lat0, lon0 = grid_cell(bbox.min_lat, bbox.min_lon)
+                lat1, lon1 = grid_cell(bbox.max_lat, bbox.max_lon)
                 box = "(d.cell_lat BETWEEN ? AND ? AND d.cell_lon BETWEEN ? AND ?)"
                 where.append(f"({box} OR d.lat IS NULL)" if area_in else box)
                 args += [lat0, lat1, lon0, lon1]
-            if not self._covers(owners):  # on a crawl node the owners hold everything: no condition
+            if owners is not None and not self._covers(owners):  # on a crawl node the owners hold everything: no condition
                 own = sorted(owners)
                 where.append(f"d.owner IN ({_marks(len(own))})")
                 args += own
@@ -636,7 +653,7 @@ class SqliteIndex:
             word = {i: t for t, (i, _) in known.items()}
             docs: dict[str, Doc] = {}
 
-            def doc(r) -> Doc | None:
+            def doc(r: Any) -> Doc | None:
                 """A row of DOC_COLS as Doc, with the query's words from its blob (None: it has
                 none of them, so it is no candidate of a search with words)."""
                 d = docs.get(r[0])
@@ -644,7 +661,7 @@ class SqliteIndex:
                     tf = _tf(r[8], word) if word else {}
                     if terms and not tf:
                         return None
-                    data = {"kind": r[5]}
+                    data: dict[str, Any] = {"kind": r[5]}
                     if r[6] is not None:
                         data["date"] = r[6]
                     if r[7] is not None:
@@ -652,21 +669,21 @@ class SqliteIndex:
                     d = docs[r[0]] = Doc(r[0], r[1], data, r[2], tf, r[3], r[4])  # tf: only the query's words
                 return d
 
-            filters = dict(owners=owners, bbox=bbox, circle=circle, near=near, half_life_km=half_life_km,
-                           kind=kind, date_from=date_from, past_events=past_events, area_in=area_in)
+            filters = Filters(owners=owners, bbox=bbox, circle=circle, near=near, half_life_km=half_life_km,
+                              kind=kind, date_from=date_from, past_events=past_events, area_in=area_in)
             today = today or dt.date.today()
             if self.prune and not terms and kind and sort in ("soonest", "newest"):
                 top = self._dated(db, where, args, kind, sort, k, today, date_from, past_events, doc, groups, filters)
             elif terms:
                 postings = sum(df for _, df in known.values())
                 in_box = db.execute("SELECT COUNT(*) FROM docs d WHERE " + box, args[:4]).fetchone()[0] \
-                    if bbox is not None and not area_in else None
+                    if box is not None and not area_in else None
                 if (self.prune and sort == "relevance" and postings >= PRUNE_MIN and self._ref
                         and (in_box is None or in_box >= max(PRUNE_MIN, sum(n for n, _ in self._owners().values()) // 2))):
                     # many documents have the words, and the place (if any) holds at least half of
                     # all documents: a smaller one narrows the candidates down better than pruning
                     top = self._pruned(db, terms, word, groups, stats or self._stats(terms, owners), k, today,
-                                       doc, filters)
+                                       doc, filters, self._ref)
                     full = {d.id: d.data for d in self._load([x[2].id for x in top])}
                     return [as_hit(x, groups, explain, full[x[2].id]) for x in top]
                 if in_box is not None and in_box < postings:
@@ -692,8 +709,9 @@ class SqliteIndex:
             full = {d.id: d.data for d in self._load([x[2].id for x in top])}
             return [as_hit(x, groups, explain, full[x[2].id]) for x in top]
 
-    def _dated(self, db: sqlite3.Connection, where: list[str], args: list, kind: str, sort: str, k: int,
-               today, date_from, past_events, doc, groups, filters) -> list[tuple]:
+    def _dated(self, db: sqlite3.Connection, where: list[str], args: list[Any], kind: str, sort: str, k: int,
+               today: dt.date, date_from: str | None, past_events: bool, doc: Callable[[Any], Doc | None],
+               groups: list[Group], filters: Filters) -> list[Ranked]:
         """dated_rank over the documents of this kind by date (index docs_kind_date, read as far
         as needed): from the first day they may end on, plus those that began before it and
         still run (index docs_kind_ends)."""
@@ -701,34 +719,36 @@ class SqliteIndex:
         rest = "".join(f" AND {w}" for w in where[:-1])  # where ends with the kind (asked here)
         rest_args = args[:-1]
         order = "ASC" if sort == "soonest" else "DESC"
+        row_doc = cast(Callable[[Any], Doc], doc)  # no words asked: every row is a Doc
         cond, params = "d.kind = ? AND d.date IS NOT NULL", [kind]
-        extra = []
+        extra: list[Doc] = []
         if low:
             cond += " AND d.date >= ?"
             params.append(low)
-            extra = [doc(r) for r in db.execute(
+            extra = [row_doc(r) for r in db.execute(
                 f"SELECT {DOC_COLS} FROM docs d WHERE d.kind = ? AND d.ends >= ? AND d.date < ?{rest}",
                 [kind, low, low] + rest_args)]
         cur = db.execute(f"SELECT {DOC_COLS} FROM docs d INDEXED BY docs_kind_date WHERE {cond}{rest} "
                          f"ORDER BY d.kind {order}, d.date {order}", params + rest_args)
 
-        def batches():
+        def batches() -> Iterator[list[Doc]]:
             size = max(k * 2, 32)
             try:
                 while rows := cur.fetchmany(size):
-                    yield [doc(r) for r in rows]
+                    yield [row_doc(r) for r in rows]
                     size = min(size * 2, 4096)
             finally:
                 cur.close()
         return dated_rank(batches(), extra, [], groups, Stats(), k=k, sort=sort, today=today, **filters)
 
-    def _pruned(self, db: sqlite3.Connection, terms: list[str], word: dict[int, str], groups, stats: Stats,
-                k: int, today, doc, filters: dict) -> list[tuple]:
-        """pruned_rank over the postings by (term, bucket, impact); doc: a row as Doc."""
+    def _pruned(self, db: sqlite3.Connection, terms: list[str], word: dict[int, str], groups: list[Group],
+                stats: Stats, k: int, today: dt.date, doc: Callable[[Any], Doc | None], filters: Filters,
+                ref: float) -> list[Ranked]:
+        """pruned_rank over the postings by (term, bucket, impact); doc: a row as Doc; ref: self._ref."""
         kind = filters["kind"]
         buckets = [(i, name) for i, name in db.execute("SELECT id, name FROM buckets")
                    if not kind or name == "p" or name[0] == kind[0]]
-        streams = {name: {t: _Postings(db, i, b, self._ref) for i, t in word.items()} for b, name in buckets}
+        streams = {name: {t: _Postings(db, i, b, ref) for i, t in word.items()} for b, name in buckets}
 
         def fetch(rids: list[int]) -> list[Doc]:
             found: list[Doc] = []

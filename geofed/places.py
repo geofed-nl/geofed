@@ -34,8 +34,12 @@ import json
 import re
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import httpx
+
+if TYPE_CHECKING:
+    from .node import Node
 
 CBS = "https://service.pdok.nl/cbs/wijkenbuurten/2024/wfs/v1_0"
 BAG = "https://service.pdok.nl/lv/bag/wfs/v2_0"
@@ -61,7 +65,7 @@ def clean_names(raw: str) -> list[str]:
     s = re.sub(r"^Wijk\s+\d+\s*", "", raw.strip())
     s = re.sub(r"(?i)\bverspr(?:eide|\.)?\s+huizen\b", "", s)
     s = re.sub(r"(?i)\ben\s+omgeving\b", "", s)
-    out = []
+    out: list[str] = []
     for part in re.split(r"\s+en\s+|\s*[,/&]\s*", s):
         part = " ".join(part.split())
         if len(part) < 3 or part.lower() in GENERIC or re.search(r"(?i)str\.?$", part):
@@ -70,7 +74,7 @@ def clean_names(raw: str) -> list[str]:
     return out
 
 
-def _pattern(name: str) -> re.Pattern:
+def _pattern(name: str) -> re.Pattern[str]:
     return re.compile(r"(?<!\w)" + re.escape(name) + ENDINGS + r"(?!\w)")
 
 
@@ -81,15 +85,15 @@ def _slug(name: str) -> str:
 class Matcher:
     """Is this page about the region? (see the module docstring)"""
 
-    def __init__(self, names: list[dict], postcodes: list[str]):
-        self.strong = [(n["name"], _pattern(n["name"])) for n in names if n.get("strength") == "strong"]
-        self.weak = [(n["name"], _pattern(n["name"])) for n in names if n.get("strength") == "weak"]
+    def __init__(self, names: list[dict[str, Any]], postcodes: list[str]):
+        self.strong: list[tuple[str, re.Pattern[str]]] = [(n["name"], _pattern(n["name"])) for n in names if n.get("strength") == "strong"]
+        self.weak: list[tuple[str, re.Pattern[str]]] = [(n["name"], _pattern(n["name"])) for n in names if n.get("strength") == "weak"]
         self.postcodes = {p[:4] for p in postcodes if p[:4].isdigit()}
         slugs = [_slug(n) for n, _ in self.strong if _slug(n)]
         self.url_re = re.compile(r"(?<![a-z0-9])(" + "|".join(map(re.escape, slugs)) + r")(?![a-z0-9])") if slugs else None
 
     @staticmethod
-    def _hits(pats, text: str) -> list[str]:
+    def _hits(pats: list[tuple[str, re.Pattern[str]]], text: str) -> list[str]:
         return [n for n, p in pats if p.search(text or "")]
 
     def _count(self, text: str) -> int:
@@ -118,10 +122,10 @@ class Matcher:
 
 
 class PlaceList:
-    def __init__(self, node, path: str | None):
+    def __init__(self, node: Node, path: str | None):
         self.node = node
         self.path = Path(path) if path else None
-        self.data: dict = {"code": None, "gemeente": None, "names": [], "postcodes": [], "streets": [],
+        self.data: dict[str, Any] = {"code": None, "gemeente": None, "names": [], "postcodes": [], "streets": [],
                            "fetched": None}
         if self.path and self.path.exists():
             self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
@@ -135,7 +139,7 @@ class PlaceList:
         name = name_of(self.node.cfg.region.geojson) or self.node.id
         return re.sub(r"(?i)^gemeente\s+", "", name).strip()
 
-    def names(self) -> list[dict]:
+    def names(self) -> list[dict[str, Any]]:
         return self.data["names"] or [{"name": self.default_name(), "strength": "strong", "source": "gemeente"}]
 
     def known_words(self) -> frozenset[str]:
@@ -145,7 +149,7 @@ class PlaceList:
         if time.monotonic() - at < KNOWN_TTL:
             return words
         from .index import tokenize
-        names = [n["name"] for n in self.names() if n.get("strength") != "off"]
+        names: list[str] = [n["name"] for n in self.names() if n.get("strength") != "off"]
         names += self.data.get("streets") or []
         sites = getattr(self.node, "sites", None)
         names += [x.get("name") or "" for x in (sites.sites.values() if sites else ())]
@@ -156,7 +160,7 @@ class PlaceList:
     def matcher(self) -> Matcher:
         return Matcher(self.names(), self.data.get("postcodes") or [])
 
-    def public(self) -> dict:
+    def public(self) -> dict[str, Any]:
         return {**self.data, "names": self.names(), "default": not self.data["names"]}
 
     def _save(self) -> None:
@@ -167,8 +171,9 @@ class PlaceList:
         tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(self.path)
 
-    def update(self, names: list[dict], postcodes: list[str] | None = None) -> dict:
-        out, seen = [], set()
+    def update(self, names: list[dict[str, Any]], postcodes: list[str] | None = None) -> dict[str, Any]:
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
         for n in names:
             name = " ".join(str(n.get("name", "")).split())
             strength = n.get("strength", "weak")
@@ -189,43 +194,56 @@ class PlaceList:
         return self.public()
 
     # ---- fetched from PDOK
-    async def _wfs(self, url: str, params: dict) -> dict:
-        r = await self.node.http.get(url, timeout=30, params={"request": "GetFeature", "service": "WFS",
+
+    async def _wfs(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
+        r = await self.node.client.get(url, timeout=30, params={"request": "GetFeature", "service": "WFS",
                                                               "version": "2.0.0", **params})
         r.raise_for_status()
-        return r.json() if params.get("outputFormat") else {"hits": int(re.search(r'numberMatched="(\d+)"', r.text).group(1))}
+        odd = PlacesError("PDOK gaf een onverwacht antwoord; probeer het later opnieuw")
+        if params.get("outputFormat"):
+            try:
+                return r.json()
+            except ValueError:
+                raise odd from None
+        m = re.search(r'numberMatched="(\d+)"', r.text)
+        if m is None:  # f.i. an error message with status 200
+            raise odd
+        return {"hits": int(m.group(1))}
 
     async def _count(self, url: str, layer: str, prop: str, value: str) -> int:
         f = f"<Filter><PropertyIsEqualTo><PropertyName>{prop}</PropertyName><Literal>{_xml(value)}</Literal></PropertyIsEqualTo></Filter>"
-        return (await self._wfs(url, {"typeName": layer, "resultType": "hits", "filter": f}))["hits"]
+        hits: int = (await self._wfs(url, {"typeName": layer, "resultType": "hits", "filter": f}))["hits"]
+        return hits
 
     async def find_code(self, name: str) -> str:
         """The CBS gemeentecode for a gemeente name (GM0865 for Vught)."""
         f = f"<Filter><PropertyIsEqualTo matchCase=\"false\"><PropertyName>gemeentenaam</PropertyName><Literal>{_xml(name)}</Literal></PropertyIsEqualTo></Filter>"
         j = await self._wfs(CBS, {"typeName": "wijkenbuurten:gemeenten", "outputFormat": "application/json",
                                   "propertyName": "gemeentecode,gemeentenaam", "filter": f, "count": 2})
-        feats = j.get("features") or []
+        feats: list[dict[str, Any]] = j.get("features") or []
         if not feats:
             raise PlacesError(f"geen gemeente {name!r} bij het CBS; vul de gemeentecode in (bijv. GM0865)")
-        return feats[0]["properties"]["gemeentecode"]
+        code: str = feats[0]["properties"]["gemeentecode"]
+        return code
 
-    async def fetch(self, code: str | None = None) -> dict:
+    async def fetch(self, code: str | None = None) -> dict[str, Any]:
         """Build the list from CBS (wijken, buurten, postcodes) and BAG (woonplaatsen)."""
         try:
-            code = (code or self.data.get("code") or await self.find_code(self.default_name())).strip().upper()
+            given: str = code or self.data.get("code") or await self.find_code(self.default_name())
+            code = given.strip().upper()
             if not re.match(r"^GM\d{4}$", code):
                 raise PlacesError("gemeentecode: GM en vier cijfers, bijvoorbeeld GM0865")
             f = f"<Filter><PropertyIsEqualTo><PropertyName>gemeentecode</PropertyName><Literal>{code}</Literal></PropertyIsEqualTo></Filter>"
-            wijken = (await self._wfs(CBS, {"typeName": "wijkenbuurten:wijken", "outputFormat": "application/json",
+            wijken: list[dict[str, Any]] = (await self._wfs(CBS, {"typeName": "wijkenbuurten:wijken", "outputFormat": "application/json",
                                             "propertyName": "wijknaam,gemeentenaam", "filter": f, "count": 200}))["features"]
-            buurten = (await self._wfs(CBS, {"typeName": "wijkenbuurten:buurten", "outputFormat": "application/json",
+            buurten: list[dict[str, Any]] = (await self._wfs(CBS, {"typeName": "wijkenbuurten:buurten", "outputFormat": "application/json",
                                              "propertyName": "buurtnaam,gemeentenaam,meestVoorkomendePostcode",
                                              "filter": f, "count": 1000}))["features"]
             if not buurten:
                 raise PlacesError(f"het CBS kent geen buurten voor {code}")
-            gemeente = buurten[0]["properties"]["gemeentenaam"]
+            gemeente: str = buurten[0]["properties"]["gemeentenaam"]
             woonplaatsen = await self._woonplaatsen()
-            names: dict[str, dict] = {gemeente.lower(): {"name": gemeente, "strength": "strong", "source": "gemeente"}}
+            names: dict[str, dict[str, Any]] = {gemeente.lower(): {"name": gemeente, "strength": "strong", "source": "gemeente"}}
             for w in woonplaatsen:
                 if w.lower() not in names:
                     unique = await self._count(BAG, "bag:woonplaats", "woonplaats", w) <= 1
@@ -238,7 +256,8 @@ class PlaceList:
         except httpx.HTTPError as exc:
             raise PlacesError(f"PDOK is nu niet bereikbaar ({type(exc).__name__}); probeer het later opnieuw")
         # keep what the operator set by hand: own names, and strengths changed on the page
-        old = {n["name"].lower(): n for n in self.data.get("names") or []}
+        old_names: list[dict[str, Any]] = self.data.get("names") or []
+        old = {n["name"].lower(): n for n in old_names}
         for k, n in old.items():
             if n.get("source") == "eigen":
                 names[k] = n
@@ -259,13 +278,14 @@ class PlaceList:
         try:
             start, total = 0, 1
             while start < total and start < 5000:
-                r = await self.node.http.get(f"{base}/free", timeout=30, params={
+                r = await self.node.client.get(f"{base}/free", timeout=30, params={
                     "q": "*:*", "fq": ["type:weg", f"gemeentecode:{code[2:]}"], "fl": "straatnaam",
                     "rows": 100, "start": start})
                 r.raise_for_status()
-                resp = r.json()["response"]
+                resp: dict[str, Any] = r.json()["response"]
                 total = int(resp.get("numFound") or 0)
-                out.update(d["straatnaam"] for d in resp.get("docs") or [] if d.get("straatnaam"))
+                docs: list[dict[str, Any]] = resp.get("docs") or []
+                out.update(d["straatnaam"] for d in docs if d.get("straatnaam"))
                 start += 100
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return None
@@ -277,8 +297,9 @@ class PlaceList:
         j = await self._wfs(BAG, {"typeName": "bag:woonplaats", "outputFormat": "application/json",
                                   "srsName": "EPSG:4326", "propertyName": "woonplaats,geom", "count": 200,
                                   "bbox": f"{b.min_lat},{b.min_lon},{b.max_lat},{b.max_lon},urn:ogc:def:crs:EPSG::4326"})
-        out = []
-        for f in j.get("features") or []:
+        out: list[str] = []
+        features: list[dict[str, Any]] = j.get("features") or []
+        for f in features:
             pt = _middle(f.get("geometry") or {})
             if pt and self.node.cfg.region.contains(*pt):
                 out.append(f["properties"]["woonplaats"])
@@ -289,10 +310,11 @@ def _xml(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _middle(g: dict) -> tuple[float, float] | None:
+def _middle(g: dict[str, Any]) -> tuple[float, float] | None:
     """A rough middle (lat, lon) of a polygon: the average of its outer corners."""
-    t, c = g.get("type"), g.get("coordinates") or []
-    rings = [c[0]] if t == "Polygon" and c else [p[0] for p in c if p] if t == "MultiPolygon" else []
+    t = g.get("type")
+    c: list[Any] = g.get("coordinates") or []
+    rings: list[list[list[float]]] = [c[0]] if t == "Polygon" and c else [p[0] for p in c if p] if t == "MultiPolygon" else []
     pts = [pt for r in rings for pt in r]
     if not pts:
         return None

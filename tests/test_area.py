@@ -1,9 +1,9 @@
 """A node's own region: renamed, its outline edited or uploaded, and reset to the original."""
 import asyncio
-import json
 from pathlib import Path
 
 import httpx
+import pytest
 
 from geofed.node import Config, Node, create_app
 
@@ -12,7 +12,7 @@ SQUARE = [[5.25, 51.62], [5.33, 51.62], [5.33, 51.68], [5.25, 51.68], [5.25, 51.
 INSIDE, OUTSIDE = {"lat": 51.65, "lon": 5.29}, {"lat": 51.70, "lon": 5.29}
 
 
-def make(tmp_path, monkeypatch):
+def make(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_URL": "http://vught", "GEOFED_CHILDREN": "",
                  "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"),
                  "GEOFED_DATA_DIR": str(tmp_path)}.items():
@@ -21,9 +21,9 @@ def make(tmp_path, monkeypatch):
     return app, httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://vught")
 
 
-def test_rename_edit_upload_and_reset(tmp_path, monkeypatch):
+def test_rename_edit_upload_and_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app, c = make(tmp_path, monkeypatch)
-    node = app.state.node
+    node: Node = app.state.node
     original = node.registry.me.name
 
     async def go():
@@ -73,9 +73,9 @@ def test_rename_edit_upload_and_reset(tmp_path, monkeypatch):
     asyncio.run(go())
 
 
-def test_gossip_carries_the_new_region(tmp_path, monkeypatch):
-    app, c = make(tmp_path, monkeypatch)
-    node = app.state.node
+def test_gossip_carries_the_new_region(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, _ = make(tmp_path, monkeypatch)
+    node: Node = app.state.node
     node.area.update({"type": "Polygon", "coordinates": [SQUARE]}, "Vught (proef)")
     for k, v in {"GEOFED_NODE_ID": "noord-brabant", "GEOFED_CHILDREN": "vught",
                  "GEOFED_REGION": str(ROOT / "regions" / "noord-brabant.geojson"),
@@ -85,4 +85,5 @@ def test_gossip_carries_the_new_region(tmp_path, monkeypatch):
     nb.registry.merge([{**node.registry.me.to_dict(), "heartbeat": 5}])
     assert nb.registry.peers["vught"].name == "Vught (proef)"
     assert nb.children.name_of("vught") == "Vught (proef)"
-    assert nb.registry.owner_for_point(**INSIDE).id == "vught"
+    owner = nb.registry.owner_for_point(**INSIDE)
+    assert owner is not None and owner.id == "vught"

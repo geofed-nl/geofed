@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -26,14 +27,14 @@ ROOT = Path(__file__).resolve().parent.parent
 # list (data/noord-brabant/children.json), edited on the status page.
 PLANNED = ["boxtel", "sint-michielsgestel", "heusden", "oisterwijk", "tilburg", "eindhoven",
            "breda", "helmond", "oss"]
-NODES = [("nederland", 8001, ["noord-brabant"]),
+NODES: list[tuple[str, int, list[str]]] = [("nederland", 8001, ["noord-brabant"]),
          ("noord-brabant", 8002, ["s-hertogenbosch", "vught", *PLANNED]),
          ("s-hertogenbosch", 8003, []),
          ("vught", 8004, [])]
 
 
-def start_cluster(data_root: str) -> dict[str, subprocess.Popen]:
-    procs = {}
+def start_cluster(data_root: str) -> dict[str, subprocess.Popen[bytes]]:
+    procs: dict[str, subprocess.Popen[bytes]] = {}
     seed = f"http://127.0.0.1:{NODES[0][1]}"
     for name, port, children in NODES:
         env = {**os.environ, "GEOFED_NODE_ID": name, "GEOFED_URL": f"http://127.0.0.1:{port}",
@@ -73,7 +74,8 @@ def main() -> None:
             h = httpx.get(f"http://127.0.0.1:{port}/health").json()
             what = f"asks {', '.join(h['children'])}" if h["children"] else f"{h['docs']} documents"
             print(f"  {name:<16} :{port}  {h['type']:<10}  {what}")
-        q = lambda port, **p: httpx.get(f"http://127.0.0.1:{port}/search", params=p, timeout=10).json()
+        def q(port: int, **p: Any) -> dict[str, Any]:
+            return httpx.get(f"http://127.0.0.1:{port}/search", params=p, timeout=10).json()
         for name, port, _ in NODES:
             r = q(port, q="kerst", k=3)
             print(f"\n'kerst' on {name}: {len(r['hits'])} hits in {r['took_ms']} ms, "

@@ -2,6 +2,7 @@
 import asyncio
 import math
 from pathlib import Path
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -10,13 +11,18 @@ from geofed.node import Config, Node
 from geofed.places import Matcher, PlacesError, clean_names
 from geofed.sites import SiteIn, SiteManager
 
+
+class AskedNode(Node):
+    asked: list[str]  # the URLs the crawl fetched
+
+
 ROOT = Path(__file__).resolve().parent.parent
 NAMES = [{"name": "Vught", "strength": "strong"}, {"name": "Helvoirt", "strength": "strong"},
          {"name": "Cromvoirt", "strength": "strong"}, {"name": "Laar", "strength": "weak"},
          {"name": "Centrum", "strength": "off"}]
 
 
-def test_cbs_wording_becomes_place_names():
+def test_cbs_wording_becomes_place_names() -> None:
     assert clean_names("Verspr huizen Brokkenbroek en Laar") == ["Brokkenbroek", "Laar"]
     assert clean_names("Taalstraat en omgeving") == ["Taalstraat"]
     assert clean_names("Vughtse Heide en Lunetten") == ["Vughtse Heide", "Lunetten"]
@@ -25,7 +31,7 @@ def test_cbs_wording_becomes_place_names():
     assert clean_names("Centrum") == [] and clean_names("Villapark") == []
 
 
-def test_when_a_page_is_about_the_region():
+def test_when_a_page_is_about_the_region() -> None:
     m = Matcher(NAMES, ["5261", "5268"])
     assert m.about("Brand in woning Helvoirt", "De brandweer rukte uit.")[0]
     assert m.about("Nieuwe bakker", "In het centrum van Vught opent een bakker.")[0]            # in the opening
@@ -54,7 +60,7 @@ FEED = """<?xml version="1.0"?><rss><channel><item><title>Cromvoirt krijgt glasv
  <link>https://nieuws.example/artikel/5-cromvoirt</link></item></channel></rss>"""
 
 
-def article(title, body):
+def article(title: str, body: str) -> str:
     return f"<html><head><title>{title}</title></head><body><article><h1>{title}</h1><p>{body}</p></article></body></html>"
 
 
@@ -76,15 +82,15 @@ NEWS = {
 
 
 @pytest.fixture
-def node(tmp_path, monkeypatch):
+def node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AskedNode:
     for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"),
                  "GEOFED_DATA_DIR": str(tmp_path)}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("GEOFED_CRAWL_CONFIG", raising=False)
-    n = Node(Config())
+    n = AskedNode(Config())
     n.asked = []
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         n.asked.append(str(request.url))
         if request.url.host == "nieuws.example":
             body = NEWS.get(request.url.path)
@@ -105,10 +111,10 @@ def node(tmp_path, monkeypatch):
     return n
 
 
-def test_a_general_website_gives_only_its_articles_about_the_region(node):
+def test_a_general_website_gives_only_its_articles_about_the_region(node: AskedNode) -> None:
     node.places.update(NAMES, ["5261"])
 
-    async def go():
+    async def go() -> dict[str, Any]:
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url="nieuws.example", local=False, scope="/lokaal/vught"))
         await node.sites.tasks[s["id"]]
@@ -126,8 +132,8 @@ def test_a_general_website_gives_only_its_articles_about_the_region(node):
     assert s["state"] == "done" and s["last_stats"]["lookup"]["candidates"] == 5
 
 
-def test_links_to_other_websites_become_suggestions(node):
-    async def go():
+def test_links_to_other_websites_become_suggestions(node: AskedNode) -> None:
+    async def go() -> None:
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url="club.example"))
         await node.sites.tasks[s["id"]]
@@ -146,7 +152,7 @@ def test_links_to_other_websites_become_suggestions(node):
         node.sites.undismiss("sponsor.example")
 
 
-def test_links_to_a_dismissed_website_are_still_counted(node):
+def test_links_to_a_dismissed_website_are_still_counted(node: AskedNode) -> None:
     """Dismissed before its links were kept (an older version threw them away): the next crawl
     of a site linking to it fills them in again, and it is still not suggested."""
     node.sites.dismissed.add("sponsor.example")
@@ -159,7 +165,7 @@ def test_links_to_a_dismissed_website_are_still_counted(node):
     assert node.sites.suggestion_list() == []
 
 
-def test_every_suggestion_is_listed(node):
+def test_every_suggestion_is_listed(node: AskedNode) -> None:
     """Not only the first 100: the page shows them in pages, and its count is the real one."""
     for i in range(150):
         node.sites.suggestions[f"site{i}.example"] = {"url": f"https://site{i}.example/", "n": 1, "from": []}
@@ -169,37 +175,59 @@ def test_every_suggestion_is_listed(node):
     assert [x["host"] for x in node.sites.dismissed_list()] == ["site7.example"]
 
 
-def test_the_place_list_needs_a_strong_name(node):
+def test_the_place_list_needs_a_strong_name(node: AskedNode) -> None:
     assert node.places.public()["names"] == [{"name": "Vught", "strength": "strong", "source": "gemeente"}]
     with pytest.raises(PlacesError):
         node.places.update([{"name": "Laar", "strength": "weak"}])
 
 
-def test_street_names_come_from_the_locatieserver_page_by_page():
+def test_street_names_come_from_the_locatieserver_page_by_page() -> None:
     import asyncio
     from types import SimpleNamespace
 
     from geofed.places import PlaceList
 
-    asked = []
+    asked: list[tuple[str, list[str], int]] = []
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         start = int(request.url.params["start"])
         asked.append((request.url.path, request.url.params.get_list("fq"), start))
         docs = [{"straatnaam": f"Straat {i}"} for i in range(start, min(start + 100, 150))] + [{"straatnaam": "Straat 1"}]
         return httpx.Response(200, json={"response": {"numFound": 150, "docs": docs}})
 
-    async def go():
-        node = SimpleNamespace(http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    async def go() -> list[str] | None:
+        node = SimpleNamespace(client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
                                geocoder=SimpleNamespace(pdok="http://pdok.test/ls"))
-        return await PlaceList(node, None)._streets("GM0865")
+        return await PlaceList(cast(Node, node), None)._streets("GM0865")
 
     streets = asyncio.run(go())
+    assert streets is not None
     assert len(streets) == 150 and "Straat 149" in streets
     assert asked == [("/ls/free", ["type:weg", "gemeentecode:0865"], 0), ("/ls/free", ["type:weg", "gemeentecode:0865"], 100)]
 
 
-def test_street_and_site_names_are_known_words(node):
+@pytest.mark.parametrize("reply", [
+    httpx.Response(200, text="<ows:ExceptionReport>overbelast</ows:ExceptionReport>"),  # a count asked, no count given
+    httpx.Response(200, text="<html>onderhoud</html>", headers={"content-type": "text/html"}),  # JSON asked
+])
+def test_an_odd_answer_from_pdok_is_a_message_not_a_crash(reply: httpx.Response) -> None:
+    from types import SimpleNamespace
+
+    from geofed.places import BAG, PlaceList
+
+    async def go() -> None:
+        node = SimpleNamespace(client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: reply)))
+        places = PlaceList(cast(Node, node), None)
+        if reply.text.startswith("<html>"):
+            await places._wfs(BAG, {"typeName": "bag:woonplaats", "outputFormat": "application/json"})
+        else:
+            await places._count(BAG, "bag:woonplaats", "woonplaats", "Vught")
+
+    with pytest.raises(PlacesError, match="onverwacht antwoord"):
+        asyncio.run(go())
+
+
+def test_street_and_site_names_are_known_words(node: AskedNode) -> None:
     node.places.data["streets"] = ["Taalstraat", "Van Miertstraat"]
     node.places._known = (-math.inf, frozenset())
     words = node.places.known_words()

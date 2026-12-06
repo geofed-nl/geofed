@@ -37,7 +37,7 @@ import sqlite3
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 FILE = "node.sqlite"
 VERSION = 1
@@ -84,7 +84,7 @@ def create(db: sqlite3.Connection) -> None:
             db.execute(stmt)
 
 
-def dumps(v) -> str:
+def dumps(v: Any) -> str:
     return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -100,7 +100,7 @@ class NodeDB:
         self.db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
         self.lock = threading.RLock()
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nodedb")
-        self._last: Future | None = None
+        self._last: Future[Any] | None = None
         with self.lock:
             self.db.execute("PRAGMA busy_timeout = 10000")
             if path:
@@ -127,13 +127,13 @@ class NodeDB:
         return cls.at(Path(file).with_name(FILE) if file else None)
 
     # ---- running things ---------------------------------------------------
-    def run(self, fn: Callable[[sqlite3.Connection], object]):
+    def run[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:
         """fn(connection), now, in this thread, after the writes before it."""
         self.flush()
         with self.lock:
             return fn(self.db)
 
-    def transaction(self, fn: Callable[[sqlite3.Connection], object]):
+    def transaction[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:
         """fn(connection) in one transaction, now, in this thread."""
         with self.lock:
             self.db.execute("BEGIN")
@@ -168,12 +168,13 @@ class NodeDB:
             await asyncio.wrap_future(last)
 
     # ---- meta -------------------------------------------------------------
-    def get_meta(self, key: str, default=None):
-        row = self.run(lambda db: db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone())
+    def get_meta(self, key: str, default: Any = None) -> Any:
+        row: tuple[str] | None = self.run(
+            lambda db: db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone())
         return json.loads(row[0]) if row else default
 
     @staticmethod
-    def set_meta(db: sqlite3.Connection, key: str, value) -> None:
+    def set_meta(db: sqlite3.Connection, key: str, value: Any) -> None:
         db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, dumps(value)))
 
 
@@ -229,14 +230,14 @@ def _convert_old_crawl_tables(db: sqlite3.Connection) -> None:
         raise
 
 
-def insert_extra(db: sqlite3.Connection, scope: str, kind: str, key: str, value) -> None:
+def insert_extra(db: sqlite3.Connection, scope: str, kind: str, key: str, value: Any) -> None:
     """One of a crawl state's feeds, hosts or robots.txt files."""
     if kind == "feeds":
         db.execute("INSERT OR REPLACE INTO feeds VALUES (?, ?, ?)", (scope, key, dumps(value)))
     elif kind == "sites":
         db.execute("INSERT OR REPLACE INTO hosts VALUES (?, ?, ?)", (scope, key, dumps(value)))
     elif kind == "robots":
-        v = dict(value or {})
+        v: dict[str, Any] = dict(value or {})
         db.execute("INSERT OR REPLACE INTO robots VALUES (?, ?, ?, ?, ?, ?, ?)",
                    (scope, key, v.pop("text", None), v.pop("fetched", None), v.pop("etag", None),
                     v.pop("lm", None), dumps(v) if v else None))

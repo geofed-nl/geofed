@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -48,7 +49,7 @@ class NodeSettings:
             self.values.update({k: str(data.get(k) or "") for k in FIELDS})
 
     @property
-    def contact(self) -> dict:
+    def contact(self) -> dict[str, str]:
         return {k: self.values[k] for k in FIELDS if k != "user_agent"}
 
     def has_contact(self) -> bool:
@@ -70,11 +71,11 @@ class NodeSettings:
         return ("custom" if self.values["user_agent"] else
                 "contact" if self.has_contact() else "config")
 
-    def public(self) -> dict:
+    def public(self) -> dict[str, Any]:
         return {**self.values, "effective_user_agent": self.user_agent(), "user_agent_source": self.ua_source(),
                 "generated_user_agent": self.generated_user_agent(), "contact_page": f"{self.node_url}/contact"}
 
-    def update(self, body: SettingsIn) -> dict:
+    def update(self, body: SettingsIn) -> dict[str, Any]:
         v = {k: getattr(body, k).strip() for k in FIELDS}
         if v["email"] and not EMAIL.match(v["email"]):
             raise SettingsError("e-mail: geen geldig adres")

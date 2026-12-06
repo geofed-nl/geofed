@@ -1,13 +1,14 @@
 """Index work and page parsing run in worker threads: while a crawl node searches or crawls, its
 event loop keeps answering (gossip heartbeats go on, so it is never wrongly marked down)."""
 import asyncio
-import os
 import sqlite3
 import sys
 import threading
 import time
 import traceback
+from collections.abc import Awaitable
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BUSY = 0.3  # seconds of CPU work
 
 
-def busy(seconds=BUSY):
+def busy(seconds: float = BUSY) -> None:
     end = time.perf_counter() + seconds
     while time.perf_counter() < end:
         sum(range(200))
@@ -30,20 +31,21 @@ def busy(seconds=BUSY):
 STALL = {"stack": ""}  # where the loop was during the longest pause (for the failure message)
 
 
-async def longest_pause(work):
+async def longest_pause[T](work: Awaitable[T]) -> tuple[float, T]:
     """The longest the event loop went without running a 5 ms ticker, while `work` ran. A
     watchdog thread notes where the loop thread was when it had not ticked for 30 ms."""
-    gaps, done, last = [], False, [time.perf_counter()]
+    gaps: list[float] = []
+    done, last = False, [time.perf_counter()]
     loop_thread, worst = threading.get_ident(), [0.0]
 
-    async def ticker():
+    async def ticker() -> None:
         while not done:
             await asyncio.sleep(0.005)
             now = time.perf_counter()
             gaps.append(now - last[0])
             last[0] = now
 
-    def watchdog():
+    def watchdog() -> None:
         while not done:
             time.sleep(0.01)
             gap = time.perf_counter() - last[0]
@@ -72,7 +74,7 @@ def handler(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.fixture
-def node(tmp_path, monkeypatch):
+def node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Node:
     monkeypatch.setenv("GEOFED_NODE_ID", "vught")
     monkeypatch.setenv("GEOFED_REGION", str(ROOT / "regions" / "vught.geojson"))
     monkeypatch.setenv("GEOFED_DATA_DIR", str(tmp_path))
@@ -82,10 +84,10 @@ def node(tmp_path, monkeypatch):
     return n
 
 
-def test_the_loop_keeps_running_during_a_heavy_search(node, monkeypatch):
+def test_the_loop_keeps_running_during_a_heavy_search(node: Node, monkeypatch: pytest.MonkeyPatch) -> None:
     real = node.index.search
 
-    def slow_search(*a, **kw):
+    def slow_search(*a: Any, **kw: Any) -> list[dict[str, Any]]:
         busy()
         return real(*a, **kw)
     monkeypatch.setattr(node.index, "search", slow_search)
@@ -99,10 +101,10 @@ def test_the_loop_keeps_running_during_a_heavy_search(node, monkeypatch):
     assert pause < BUSY / 3
 
 
-def test_the_loop_keeps_running_during_a_crawl(node, monkeypatch):
+def test_the_loop_keeps_running_during_a_crawl(node: Node, monkeypatch: pytest.MonkeyPatch) -> None:
     real = crawl.extract
 
-    def slow_extract(*a, **kw):
+    def slow_extract(*a: Any, **kw: Any) -> Any:
         busy(0.15)
         return real(*a, **kw)
     monkeypatch.setattr(crawl, "extract", slow_extract)
@@ -119,13 +121,14 @@ def test_the_loop_keeps_running_during_a_crawl(node, monkeypatch):
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
-def test_a_crawl_does_no_sqlite_work_on_the_loop(tmp_path, monkeypatch, backend):
+def test_a_crawl_does_no_sqlite_work_on_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
     """The crawl state and (on SQLite) the index are read and written in worker threads: a
     slow disk (a checkpoint, an fsync) can then never hold up the loop."""
-    on_loop, watching, loop_thread = [], [False], threading.get_ident()
+    on_loop: list[str] = []
+    watching, loop_thread = [False], threading.get_ident()
     real_connect = sqlite3.connect
 
-    def connect(*a, **kw):
+    def connect(*a: Any, **kw: Any) -> sqlite3.Connection:
         db = real_connect(*a, **kw)
         db.set_trace_callback(lambda sql: on_loop.append(sql) if watching[0]
                               and threading.get_ident() == loop_thread else None)
@@ -154,18 +157,20 @@ def test_a_crawl_does_no_sqlite_work_on_the_loop(tmp_path, monkeypatch, backend)
     assert on_loop == [], on_loop[:5]
 
 
-def test_searches_read_at_the_same_time_and_a_write_waits_for_them():
-    lock, inside, order = RWLock(), [], []
+def test_searches_read_at_the_same_time_and_a_write_waits_for_them() -> None:
+    lock = RWLock()
+    inside: list[str] = []
+    order: list[str] = []
     both = threading.Barrier(2, timeout=2)
 
-    def reader(name):
+    def reader(name: str) -> None:
         with lock.read():
             inside.append(name)
             both.wait()          # only passes when both readers are in at once
             time.sleep(0.05)
             order.append(f"{name} done")
 
-    def writer():
+    def writer() -> None:
         with lock.write():
             order.append("write")
 

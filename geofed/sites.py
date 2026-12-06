@@ -33,12 +33,14 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import time
 import uuid
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlsplit
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable, cast
 
 import httpx
 from pydantic import BaseModel, Field
@@ -53,11 +55,14 @@ from .crawler.extract import normalize_url
 from .crawler.geoparse import Gazetteer, PinnedPlacer, PlaceListPlacer
 
 if TYPE_CHECKING:
+    from .crawler.crawl import CrawlStats
+    from .geo import Region
+    from .index import Doc
     from .node import Node
 
 log = logging.getLogger("geofed.sites")
 
-DEFAULT_CRAWL = {
+DEFAULT_CRAWL: dict[str, Any] = {
     "max_sites": 1, "max_pages_per_site": 50, "max_depth": 3,
     "min_relevance": 1, "per_host_delay_s": 1.0, "concurrency": 4,
     "timeout_s": 15, "max_bytes": 2_000_000, "user_agent": "geofed-crawler/0.1", "skip_hosts": [],
@@ -75,9 +80,9 @@ NOT_SUGGESTED = ("facebook.com", "instagram.com", "twitter.com", "x.com", "linke
 class SiteIn(BaseModel):
     url: str
     name: str = ""
-    lat: float | None = Field(None, ge=-90, le=90)
-    lon: float | None = Field(None, ge=-180, le=180)
-    max_pages: int | None = Field(None, ge=1, le=5000)
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lon: float | None = Field(default=None, ge=-180, le=180)
+    max_pages: int | None = Field(default=None, ge=1, le=5000)
     scope: str | None = None   # only crawl paths under this prefix, e.g. /nieuws
     local: bool = True         # False: a general website (nos.nl): only articles about this region
     types: list[str] = []      # overheid, bedrijf, vereniging, nieuws, evenementen, persoonlijk (sitetypes.py)
@@ -89,10 +94,10 @@ class SiteEdit(BaseModel):
     name: str | None = None
     local: bool | None = None
     types: list[str] | None = None
-    max_pages: int | None = Field(None, ge=1, le=5000)
+    max_pages: int | None = Field(default=None, ge=1, le=5000)
     scope: str | None = None
-    lat: float | None = Field(None, ge=-90, le=90)
-    lon: float | None = Field(None, ge=-180, le=180)
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lon: float | None = Field(default=None, ge=-180, le=180)
 
 
 class ProposalIn(BaseModel):
@@ -116,16 +121,16 @@ class SiteError(ValueError):
     pass
 
 
-def _crawl_config() -> dict:
+def _crawl_config() -> dict[str, Any]:
     path = os.environ.get("GEOFED_CRAWL_CONFIG")
     return json.loads(Path(path).read_text(encoding="utf-8")) if path and Path(path).exists() else {}
 
 
-def crawl_settings() -> dict:
+def crawl_settings() -> dict[str, Any]:
     return {**DEFAULT_CRAWL, **_crawl_config().get("crawl", {})}
 
 
-def config_seeds() -> list[dict]:
+def config_seeds() -> list[dict[str, Any]]:
     """The seed sites of the crawl config: its "seeds" list and the discovered .seeds.json."""
     path = os.environ.get("GEOFED_CRAWL_CONFIG")
     out = list(_crawl_config().get("seeds", []))
@@ -140,7 +145,7 @@ def host_of(url: str | None) -> str:
     return h[4:] if h.startswith("www.") else h
 
 
-def venue_gazetteer(region, node_id: str | None = None) -> Gazetteer | None:
+def venue_gazetteer(region: Region, node_id: str | None = None) -> Gazetteer | None:
     """The crawl config's place names and postcodes, if that config is about this region
     (its "name" is this node, or its region file is this region): used to place pages of
     regional sites and to drop events whose venue is elsewhere."""
@@ -154,7 +159,7 @@ def venue_gazetteer(region, node_id: str | None = None) -> Gazetteer | None:
     return Gazetteer(cfg["gazetteer"], region)
 
 
-def name_gazetteer(node) -> Gazetteer:
+def name_gazetteer(node: Node) -> Gazetteer:
     """Without a crawl config for this node: its region's own name (without "Gemeente ") as the
     only place name, so a page about the region can still be told from one that is not."""
     name = node.registry.me.name
@@ -170,12 +175,17 @@ AREA_VERSION = 1  # sites.json written since locations are only set from clear e
 
 
 
+def tags_of(d: Doc) -> list[str]:
+    tags: list[str] = d.data.get("tags") or []
+    return tags
+
+
 def name_of(url: str) -> str:
     """The host as written, www. included."""
     return (urlsplit(url).hostname or url).lower()
 
 
-def why_nothing(s: dict, stats) -> str:
+def why_nothing(s: dict[str, Any], stats: CrawlStats) -> str:
     """Why a crawl fetched no page at all, from what went wrong most often."""
     host = name_of(s["url"])
     tried = list(stats.other_name.values())
@@ -210,32 +220,32 @@ def why_nothing(s: dict, stats) -> str:
     }.get(reason, "Geen pagina's opgehaald: site onbereikbaar of geen HTML.")
 
 class SiteManager:
-    def __init__(self, node: "Node", path: str | None, crawl_cfg: dict | None = None,
+    def __init__(self, node: "Node", path: str | None, crawl_cfg: dict[str, Any] | None = None,
                  client_factory: Callable[[], httpx.AsyncClient] | None = None, parallel: int = 2):
         self.node = node
         self.path = Path(path) if path else None
         self.crawl_cfg = {**crawl_settings(), **(crawl_cfg or {})}  # overrides on top of defaults
         self.client_factory = client_factory
-        self.sites: dict[str, dict] = {}
-        self.excluded: list[dict] = []          # removed sites: {url, host, scope, name, at}
-        self.suggestions: dict[str, dict] = {}  # websites linked from local sites: host -> {url, n, from, at}
+        self.sites: dict[str, dict[str, Any]] = {}
+        self.excluded: list[dict[str, Any]] = []          # removed sites: {url, host, scope, name, at}
+        self.suggestions: dict[str, dict[str, Any]] = {}  # websites linked from local sites: host -> {url, n, from, at}
         self.dismissed: set[str] = set()        # suggestions the operator turned down
         self.config_imported = False            # the config's seeds are copied into the list once
         self.area_version = AREA_VERSION
         self.doc_site: dict[str, str] = {}      # document id → site id
         self.running: dict[str, Crawler] = {}
-        self.tasks: dict[str, asyncio.Task] = {}
+        self.tasks: dict[str, asyncio.Task[None]] = {}
         self._sem = asyncio.Semaphore(parallel)
         # the list and what each website's crawls found (pages, validators, documents): the node
         # database, node.sqlite next to sites.json
         self.db = NodeDB.beside(self.path)
         self.crawl_store = CrawlStore(db=self.db)
-        self._written: dict = {"sites": {}, "docs": {}, "excluded": None, "suggestions": {},
+        self._written: dict[str, Any] = {"sites": {}, "docs": {}, "excluded": None, "suggestions": {},
                                "dismissed": set(), "meta": {}}  # what the database holds
         if self.path and self.path.exists():  # a sites.json: taken over
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(data, list):           # older files: just the list of manual sites
-                data = {"sites": data}
+            raw: Any = json.loads(self.path.read_text(encoding="utf-8"))
+            # older files: just the list of manual sites
+            data: dict[str, Any] = {"sites": raw} if isinstance(raw, list) else raw
             self.db.transaction(lambda db: [db.execute(f"DELETE FROM {t}") for t in
                                             ("sites", "site_docs", "excluded", "suggestions", "dismissed")])
             self._take(data)
@@ -249,7 +259,7 @@ class SiteManager:
             self._take(self.stored())
             self._written = self._snapshot()
 
-    def _take(self, data: dict) -> None:
+    def _take(self, data: dict[str, Any]) -> None:
         """The list as stored (sites.json's shape) → this manager's state."""
         sites = data.get("sites", [])
         # files from before the single list: config seeds were in it already
@@ -268,13 +278,13 @@ class SiteManager:
         self.suggestions = data.get("suggestions", {})
         self.dismissed = set(data.get("dismissed", []))
 
-    def stored(self) -> dict:
+    def stored(self) -> dict[str, Any]:
         """The list as the database holds it, in the shape sites.json had."""
-        def read(db):
+        def read(db: sqlite3.Connection) -> dict[str, Any]:
             docs: dict[str, list[str]] = {}
             for site, doc in db.execute("SELECT site, doc FROM site_docs ORDER BY rowid"):
                 docs.setdefault(site, []).append(doc)
-            sites = []
+            sites: list[dict[str, Any]] = []
             for sid, value in db.execute("SELECT id, value FROM sites ORDER BY rowid"):
                 s = json.loads(value)
                 s["doc_ids"] = docs.get(sid, [])
@@ -289,25 +299,25 @@ class SiteManager:
                     "dismissed": sorted(h for (h,) in db.execute("SELECT host FROM dismissed"))}
         return self.db.run(read)
 
-    def _crawl_state(self, s: dict, revisit_hours: dict | None = None) -> CrawlState:
+    def _crawl_state(self, s: dict[str, Any], revisit_hours: dict[str, Any] | None = None) -> CrawlState:
         """A website's crawl state from the store (one still in its entry is moved there first)."""
         legacy = s.pop("crawl_state", None)
         return CrawlState(data=legacy, store=self.crawl_store, scope=s["id"], revisit_hours=revisit_hours)
 
-    async def _crawl_state_async(self, s: dict, revisit_hours: dict | None = None) -> CrawlState:
+    async def _crawl_state_async(self, s: dict[str, Any], revisit_hours: dict[str, Any] | None = None) -> CrawlState:
         """_crawl_state, with the store read in a worker thread (not on the event loop)."""
         if s.get("crawl_state") is not None:  # still in its entry: moved to the store, once
             return self._crawl_state(s, revisit_hours)
         stored = await self.crawl_store.load_async(s["id"])
         return CrawlState(store=self.crawl_store, scope=s["id"], revisit_hours=revisit_hours, stored=stored)
 
-    def _docs(self, ids) -> list:
+    def _docs(self, ids: Iterable[str]) -> list[Doc]:
         """These documents from the index (missing ones left out). On SQLite these are queries:
         from async code, call it in a worker thread."""
         return [d for d in (self.node.index.docs.get(i) for i in ids) if d is not None]
 
     # ---- storage ------------------------------------------------------
-    def _snapshot(self) -> dict:
+    def _snapshot(self) -> dict[str, Any]:
         """What the database should hold, in the shape _save compares (made on the loop)."""
         sites, docs = {}, {}
         for sid, s in self.sites.items():
@@ -330,7 +340,8 @@ class SiteManager:
         self._written = now
         gone = [sid for sid in was["sites"] if sid not in now["sites"]]
         changed = [(sid, *row) for sid, row in now["sites"].items() if was["sites"].get(sid) != row]
-        doc_adds, doc_dels = [], []
+        doc_adds: list[tuple[str, str]] = []
+        doc_dels: list[tuple[str, str]] = []
         for sid, ids in now["docs"].items():
             old = was["docs"].get(sid, ())
             if ids == old:
@@ -341,7 +352,7 @@ class SiteManager:
                 keep, had = set(ids), set(old)
                 doc_dels += [(sid, d) for d in had - keep]
                 doc_adds += [(sid, d) for d in ids if d not in had]
-        excluded = json.loads(now["excluded"]) if now["excluded"] != was["excluded"] else None
+        excluded: list[dict[str, Any]] | None = json.loads(now["excluded"]) if now["excluded"] != was["excluded"] else None
         sug_put = [(h, json.loads(v).get("n"), v) for h, v in now["suggestions"].items()
                    if was["suggestions"].get(h) != v]
         sug_del = [(h,) for h in was["suggestions"] if h not in now["suggestions"]]
@@ -349,7 +360,7 @@ class SiteManager:
         dis_del = [(h,) for h in was["dismissed"] - now["dismissed"]]
         meta = {k: v for k, v in now["meta"].items() if was["meta"].get(k, object()) != v}
 
-        def write(db):
+        def write(db: sqlite3.Connection) -> None:
             db.executemany("DELETE FROM sites WHERE id = ?", [(sid,) for sid in gone])
             db.executemany("DELETE FROM site_docs WHERE site = ?", [(sid,) for sid in gone])
             db.executemany("INSERT INTO sites (id, url, host, name, local, state, last_crawl, value) "
@@ -375,7 +386,7 @@ class SiteManager:
                 or dis_add or dis_del or meta:
             self.db.write(write)
 
-    def public(self, s: dict) -> dict:
+    def public(self, s: dict[str, Any]) -> dict[str, Any]:
         out = {k: v for k, v in s.items() if k not in ("doc_ids", "crawl_state")}
         out["doc_count"] = len(s.get("doc_ids", []))
         out["types"] = s.get("types") or []
@@ -390,28 +401,28 @@ class SiteManager:
         out["alias_of"] = {"id": main["id"], "name": main.get("name") or main["host"], "host": main["host"]} if main else None
         return out
 
-    def list(self) -> list[dict]:
-        out = []
+    def list(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
         for s in sorted(self.sites.values(), key=lambda s: ((s.get("name") or s["host"]).lower(), s["added"])):
             p = self.public(s)
             p["same_as"] = self.same_as(s)
             out.append(p)
         return out
 
-    def alias_of(self, s: dict) -> dict | None:
+    def alias_of(self, s: dict[str, Any]) -> dict[str, Any] | None:
         """The entry this one redirects to: then this one is an alias, and is not indexed itself."""
         o = next((x for x in self.same_as(s) if x["how"] == "redirects"), None)
         return self.sites.get(o["id"]) if o else None
 
-    def same_as(self, s: dict) -> list[dict]:
+    def same_as(self, s: dict[str, Any]) -> list[dict[str, Any]]:
         """The other entries that are the same website: one redirects to the other, both redirect
         to the same address, or they share a host (http/https, with/without www). Entries limited
         to a path (a section of a big site) are their own thing."""
-        def hosts(x: dict) -> set[str]:
+        def hosts(x: dict[str, Any]) -> set[str]:
             return {x["host"], *x.get("aliases", [])}
         if s.get("scope") or s.get("local") is False:
             return []
-        out = []
+        out: list[dict[str, Any]] = []
         for o in self.sites.values():
             if o["id"] == s["id"] or o.get("scope") or o.get("local") is False:
                 continue
@@ -425,7 +436,7 @@ class SiteManager:
         return out
 
     # ---- which site a document belongs to -------------------------------
-    def _match(self, url: str | None) -> dict | None:
+    def _match(self, url: str | None) -> dict[str, Any] | None:
         """The site a URL belongs to: same host, the longest matching scope first."""
         host, path = host_of(url), urlsplit(url or "").path or "/"
         cands = [s for s in self.sites.values() if s["host"] == host
@@ -439,17 +450,18 @@ class SiteManager:
 
     def _new_site(self, url: str, name: str = "", local: bool = True,
                   lat: float | None = None, lon: float | None = None, scope: str | None = None,
-                  max_pages: int | None = None, state: str = "new", types: list[str] | None = None) -> dict:
+                  max_pages: int | None = None, state: str = "new", types: list[str] | None = None) -> dict[str, Any]:
         # no position unless one is known: then the site is about the whole region
         pinned = lat is not None and lon is not None
-        s = {"id": uuid.uuid4().hex[:10], "url": url, "host": host_of(url), "name": name,
-             "local": local, "lat": round(lat, 6) if pinned else None, "lon": round(lon, 6) if pinned else None,
+        s: dict[str, Any] = {"id": uuid.uuid4().hex[:10], "url": url, "host": host_of(url), "name": name,
+             "local": local, "lat": round(lat, 6) if lat is not None and lon is not None else None,
+             "lon": round(lon, 6) if lat is not None and lon is not None else None,
              "pinned": pinned, "max_pages": max_pages, "scope": scope, "types": types or [], "added": time.time(),
              "state": state, "last_crawl": None, "last_stats": None, "error": None, "doc_ids": []}
         self.sites[s["id"]] = s
         return s
 
-    def _attach(self, s: dict, doc_id: str) -> None:
+    def _attach(self, s: dict[str, Any], doc_id: str) -> None:
         old = self.doc_site.get(doc_id)
         if old == s["id"]:
             return
@@ -460,7 +472,7 @@ class SiteManager:
         s.setdefault("doc_ids", []).append(doc_id)
         self.doc_site[doc_id] = s["id"]
 
-    def adopt(self, docs: list[dict]) -> None:
+    def adopt(self, docs: list[dict[str, Any]]) -> None:
         """Documents that arrived without a site (e.g. from the command-line crawler): attach
         each to the entry for its website, creating one if needed."""
         changed = False
@@ -469,7 +481,8 @@ class SiteManager:
                 continue
             s = self._match(d["url"])
             if s is None:
-                parts = urlsplit(d["url"])
+                url: str = d["url"]
+                parts = urlsplit(url)
                 s = self._new_site(f"{parts.scheme}://{parts.netloc}/", state="done",
                                    local="mentions" not in (d.get("tags") or []))
             self._attach(s, d["id"])
@@ -494,7 +507,7 @@ class SiteManager:
                                types=_types(seed.get("types")))
             self.config_imported = True
         with self.node.index.reading():  # documents may be written from a worker thread
-            orphans = [d.data for i, d in self.node.index.docs.items()
+            orphans: list[dict[str, Any]] = [d.data for i, d in self.node.index.docs.items()
                        if d.owner == self.node.id and i not in self.doc_site]
         self.adopt(orphans)
         for s in self.sites.values():  # documents already there: crawled before, from the command line
@@ -507,7 +520,7 @@ class SiteManager:
                 self._locate(s)
         self._save()
 
-    def _locate(self, s: dict, docs: list | None = None) -> None:
+    def _locate(self, s: dict[str, Any], docs: list[Doc] | None = None) -> None:
         """An entry without a pin gets a position only if its own pages clearly say where the
         website is: the same coordinates or postcode on its home page, or on several pages.
         Otherwise it has none: the website is about the whole region. docs: its documents,
@@ -518,9 +531,9 @@ class SiteManager:
         if docs is None:
             docs = self._docs(s.get("doc_ids", []))
         docs = [d for d in docs if d.has_location]
-        pts = Counter((d.lat, d.lon) for d in docs if any(t in EVIDENCE for t in d.data.get("tags") or []))
+        pts = Counter((d.lat, d.lon) for d in docs if any(t in EVIDENCE for t in tags_of(d)))
         home = next((d for d in docs if normalize_url(d.data.get("url") or "") == s["url"]
-                     and any(t in EVIDENCE for t in d.data.get("tags") or [])), None)
+                     and any(t in EVIDENCE for t in tags_of(d))), None)
         point, n = pts.most_common(1)[0] if pts else (None, 0)
         if home is not None:
             point, n = (home.lat, home.lon), max(n, 2)
@@ -537,10 +550,11 @@ class SiteManager:
         unpinned = {s["id"] for s in self.sites.values() if not s.get("pinned")}
         changed = 0
         for d in list(self.node.index.docs.values()):
-            tags = d.data.get("tags") or []
+            tags = tags_of(d)
             guessed = ("geo:region" in tags                                             # the centre, for lack of a place
                        or ("geo:pin" in tags and self.doc_site.get(d.id) in unpinned)        # an unpinned site's default spot
-                       or ("geo:site" in tags and d.has_location and (round(d.lat, 6), round(d.lon, 6)) == centre))
+                       or ("geo:site" in tags and d.lat is not None and d.lon is not None
+                           and (round(d.lat, 6), round(d.lon, 6)) == centre))
             if guessed and d.has_location:
                 data = {**d.data, "location": None,
                         "tags": [("geo:area" if t in ("geo:pin", "geo:region") else t) for t in tags]}
@@ -563,7 +577,7 @@ class SiteManager:
         if not self.node.is_leaf:
             raise SiteError(f"{self.node.id!r} is an aggregator: crawls run on the crawl node for that region")
 
-    def add(self, body: SiteIn) -> dict:
+    def add(self, body: SiteIn) -> dict[str, Any]:
         self._crawl_node_only()
         raw = body.url.strip()
         url = normalize_url(raw if "://" in raw else "https://" + raw)
@@ -587,7 +601,7 @@ class SiteManager:
     def _check_pin(self, lat: float | None, lon: float | None) -> None:
         if (lat is None) != (lon is None):
             raise SiteError("give both lat and lon, or neither")
-        if lat is None:
+        if lat is None or lon is None:
             return
         if not self._owns(lat, lon):
             owner = self.node.registry.owner_for_point(lat, lon)
@@ -596,7 +610,7 @@ class SiteManager:
             raise SiteError(f"point {lat:.5f},{lon:.5f} {where}, not {self.node.id!r}; "
                             "pick a location inside this region")
 
-    def edit(self, site_id: str, body: SiteEdit) -> dict:
+    def edit(self, site_id: str, body: SiteEdit) -> dict[str, Any]:
         """Change an entry's settings; they apply from its next crawl."""
         self._crawl_node_only()
         s = self.get(site_id)
@@ -614,7 +628,7 @@ class SiteManager:
             s["scope"] = _scope(body.scope)
         if given & {"lat", "lon"}:
             self._check_pin(body.lat, body.lon)
-            if body.lat is not None:
+            if body.lat is not None and body.lon is not None:  # both or neither: checked above
                 s.update(lat=round(body.lat, 6), lon=round(body.lon, 6), pinned=True, located=True)
                 s.pop("address", None)  # a pin set by hand replaces an address found by crawling
             else:  # no pin: the website's own address if its pages give one, else the whole region
@@ -627,12 +641,12 @@ class SiteManager:
         self._save()
         return self.public(s)
 
-    def get(self, site_id: str) -> dict:
+    def get(self, site_id: str) -> dict[str, Any]:
         if site_id not in self.sites:
             raise KeyError(site_id)
         return self.sites[site_id]
 
-    async def remove(self, site_id: str, keep_docs: bool = False) -> dict:
+    async def remove(self, site_id: str, keep_docs: bool = False) -> dict[str, Any]:
         s = self.get(site_id)
         task = self.tasks.pop(site_id, None)
         if task and not task.done():
@@ -656,7 +670,7 @@ class SiteManager:
         self._save()
         return {"removed": site_id, "docs_removed": removed}
 
-    def include(self, url: str) -> dict:
+    def include(self, url: str) -> dict[str, Any]:
         """"Weer toestaan": lift the exclusion and put the site back in the crawl list, with the
         settings it had (not crawled yet: its pages were deleted when it was removed)."""
         e = next((x for x in self.excluded if x["url"] == url), None)
@@ -671,7 +685,7 @@ class SiteManager:
         self._save()
         return {"included": url, "site": self.public(s)}
 
-    def forget(self, url: str) -> dict:
+    def forget(self, url: str) -> dict[str, Any]:
         """"Definitief verwijderen": drop the record of a removed site. It is no longer listed
         nor blocked: a later crawl that comes across it may index it again."""
         before = len(self.excluded)
@@ -682,13 +696,13 @@ class SiteManager:
         return {"forgotten": url}
 
     @staticmethod
-    def _types(types) -> list[str]:
+    def _types(types: Any) -> list[str]:
         try:
             return clean(types)
         except TypeError_ as exc:
             raise SiteError(str(exc))
 
-    def _profile(self, s: dict) -> dict:
+    def _profile(self, s: dict[str, Any]) -> dict[str, Any]:
         p = profile(s.get("types") or [], self.crawl_cfg)
         if not s.get("local", True) and not p["every_h"]:
             p["every_h"] = 24  # a general website: looked up daily (a sitemap and a feed, cheap)
@@ -700,7 +714,7 @@ class SiteManager:
                 or any(e["host"] == host for e in self.excluded)
                 or host in self.dismissed or any(host == h or host.endswith("." + h) for h in NOT_SUGGESTED))
 
-    def _collect(self, s: dict, found: dict[str, dict]) -> None:
+    def _collect(self, s: dict[str, Any], found: dict[str, dict[str, Any]]) -> None:
         for host, f in found.items():
             # a dismissed website is not suggested, but which sites link to it is still kept up
             # to date (the Genegeerd tab shows it, and Terugzetten brings it back as it is now)
@@ -739,20 +753,20 @@ class SiteManager:
         finally:
             await client.aclose()
 
-    def _suggestion(self, host: str, e: dict) -> dict:
+    def _suggestion(self, host: str, e: dict[str, Any]) -> dict[str, Any]:
         names = [self.sites[i].get("name") or self.sites[i]["host"] for i in e.get("from", []) if i in self.sites]
         out = {"host": host, "url": e.get("url") or f"https://{host}", "links": e.get("n", 0), "from": names}
         if e.get("visitor"):  # proposed by visitors: how often, the name they gave, their notes
             out["visitor"] = e["visitor"]
         return out
 
-    def suggestion_list(self) -> list[dict]:
+    def suggestion_list(self) -> list[dict[str, Any]]:
         """Every suggestion (the page shows them in pages, so its count is the real one); the
         ones visitors proposed first."""
         out = [self._suggestion(h, e) for h, e in self.suggestions.items() if not self._known_host(h)]
         return sorted(out, key=lambda x: (-("visitor" in x), -len(x["from"]), -x["links"], x["host"]))
 
-    def propose(self, body: ProposalIn) -> dict:
+    def propose(self, body: ProposalIn) -> dict[str, Any]:
         """A visitor proposes a website: it joins the suggestions, marked as proposed, for the
         operator to add or turn down. Nothing is fetched on a visitor's word. "status":
         "listed": in the crawl list already (also as an alias of an entry); "again": proposed
@@ -797,7 +811,7 @@ class SiteManager:
         self._count(e, body)
         return {"status": "received", "host": host}
 
-    def _count(self, e: dict, body: ProposalIn) -> None:
+    def _count(self, e: dict[str, Any], body: ProposalIn) -> None:
         """One more visitor wants this website: how often, the name they gave, their notes."""
         v = e.setdefault("visitor", {"times": 0, "notes": []})
         v["times"] = v.get("times", 0) + 1
@@ -808,19 +822,19 @@ class SiteManager:
             v["notes"] = (v.get("notes", []) + [body.note.strip()])[-PROPOSAL_NOTES:]
         self._save()
 
-    def dismissed_list(self) -> list[dict]:
+    def dismissed_list(self) -> list[dict[str, Any]]:
         """The suggestions the operator turned down, so they can be put back."""
         return sorted((self._suggestion(h, self.suggestions.get(h, {})) for h in self.dismissed),
                       key=lambda x: x["host"])
 
-    def dismiss(self, host: str) -> dict:
+    def dismiss(self, host: str) -> dict[str, Any]:
         """No longer suggested. What was found about it is kept, for "Terugzetten"."""
         host = host.strip().lower()
         self.dismissed.add(host)
         self._save()
         return {"dismissed": host}
 
-    def undismiss(self, host: str) -> dict:
+    def undismiss(self, host: str) -> dict[str, Any]:
         """A dismissed suggestion back among the suggestions."""
         host = host.strip().lower()
         if host not in self.dismissed:
@@ -831,13 +845,14 @@ class SiteManager:
 
     def types_of_doc(self, doc_id: str) -> list[str]:
         """The types of the website a document comes from (shown with search results)."""
-        s = self.sites.get(self.doc_site.get(doc_id))
+        sid = self.doc_site.get(doc_id)
+        s = self.sites.get(sid) if sid is not None else None
         return (s.get("types") or []) if s else []
 
     # ---- the schedule: a site with types is crawled again when its profile says so
     def due(self, now: float | None = None) -> list[str]:
         now = now or time.time()
-        out = []
+        out: list[str] = []
         for sid, s in self.sites.items():
             every = self._profile(s)["every_h"]
             busy = sid in self.tasks and not self.tasks[sid].done()
@@ -862,7 +877,7 @@ class SiteManager:
         if not self.node.ready:
             raise SiteError("deze node is nog niet ingesteld: kies eerst zijn gebied bij Instellingen")
 
-    def start(self, site_id: str, force: bool = True) -> dict:
+    def start(self, site_id: str, force: bool = True) -> dict[str, Any]:
         """force: check every known page now. Still incremental: unchanged pages answer
         304 or hash the same and are not re-indexed; gone pages are removed."""
         self._crawl_node_only()
@@ -880,7 +895,7 @@ class SiteManager:
         self.tasks[site_id] = asyncio.create_task(self._crawl(s, force))
         return self.public(s)
 
-    def start_all(self) -> dict:
+    def start_all(self) -> dict[str, Any]:
         """Crawl every entry of the list (a few at a time); entries already running are left alone."""
         self._crawl_node_only()
         self._ready()
@@ -893,7 +908,7 @@ class SiteManager:
         for doc_id in ids:
             await self.node.delete_everywhere(doc_id)
 
-    async def _crawl(self, s: dict, force: bool = True) -> None:
+    async def _crawl(self, s: dict[str, Any], force: bool = True) -> None:
         async with self._sem:
             s["state"] = "crawling"
             self._save()
@@ -901,7 +916,7 @@ class SiteManager:
             others = {x["host"] for x in self.sites.values() if x["id"] != s["id"] and x["host"] != s["host"]}
             # this website only (+ pages it embeds): the other entries are crawled by their own entry,
             # excluded websites not at all (an excluded section, like /lokaal/helvoirt, is not the whole site)
-            cfg = {"crawl": {**self.crawl_cfg, "max_sites": 1, "other_hosts": sorted(others),
+            cfg: dict[str, Any] = {"crawl": {**self.crawl_cfg, "max_sites": 1, "other_hosts": sorted(others),
                              "skip_hosts": sorted(set(self.crawl_cfg.get("skip_hosts", []))
                                                   | {e["host"] for e in self.excluded if not e.get("scope")})}}
             if getattr(self.node, "settings", None):
@@ -927,7 +942,8 @@ class SiteManager:
                 probe = client or httpx.AsyncClient(timeout=self.crawl_cfg["timeout_s"], headers={"User-Agent": ua})
                 try:
                     # the section page: the entry's scope, or the path of its URL (omroepbrabant.nl/lokaal/vught)
-                    path = urlsplit(s["url"]).path
+                    site_url: str = s["url"]
+                    path = urlsplit(site_url).path
                     section = s.get("scope") or (path if path not in ("", "/") else None)
                     urls, lookup = await candidates(probe, s["url"], section, matcher)
                 finally:
@@ -938,7 +954,7 @@ class SiteManager:
                 cfg["crawl"]["max_depth"] = 0
                 placer = PlaceListPlacer(matcher, self._owns)
 
-            async def sink(docs: list[dict]) -> None:
+            async def sink(docs: list[dict[str, Any]]) -> None:
                 r = await self.node.ingest(docs, adopt=False)
                 for d in docs:  # embedded pages (another host) belong to this site too
                     if d["id"] not in r["rejected"]:
@@ -947,7 +963,7 @@ class SiteManager:
             # what this site's earlier crawls found, so this one only does new work
             state = await self._crawl_state_async(s, prof["revisit"])
             # crawled before state was kept: old documents this crawl does not produce again go
-            legacy = set(s.get("doc_ids", [])) if not state.pages else set()
+            legacy: set[str] = set(s.get("doc_ids", [])) if not state.pages else set()
             known = await asyncio.to_thread(self._docs, list(s.get("doc_ids", [])))  # not on the loop
             if local:
                 # from before crawls stayed on their website: pages of other listed websites that a
@@ -985,7 +1001,7 @@ class SiteManager:
                     if s["host"] not in main.setdefault("redirected_from", []):
                         main["redirected_from"].append(s["host"])
                     produced = self._crawl_state(main).doc_ids()
-                    stale = []
+                    stale: list[str] = []
                     for doc_id in list(s.get("doc_ids", [])):
                         if doc_id in produced:
                             self._attach(main, doc_id)
@@ -1049,11 +1065,11 @@ class SiteManager:
                 await crawler.client.aclose()
 
 
-def _types(types) -> list[str]:
+def _types(types: Any) -> list[str]:
     try:
         return clean(types)
     except TypeError_:
-        return [t for t in (types or []) if t in TYPES]
+        return [t for t in cast("Iterable[str]", types or []) if t in TYPES]
 
 
 def _scope(scope: str | None) -> str | None:

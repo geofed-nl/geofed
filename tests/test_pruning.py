@@ -1,23 +1,29 @@
 """Top-k shortcuts (pruned_rank, dated_rank): the same hits and scores as scoring every candidate."""
 import datetime as dt
 import random
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from geofed.geo import BBox
-from geofed.index import (FRESH_BOOST, PRUNE_MIN, Stream, bucket_bound, bucket_of, freshness, impact,
-                          open_index, K1, B)
+from geofed.index import (FRESH_BOOST, PRUNE_MIN, Doc, LocalIndex, Ranked, Stats, Stream, bucket_bound, bucket_of,
+                          freshness, impact, open_index, K1, B)
+from geofed.index_sqlite import SqliteIndex
 from geofed.node import expand_query
+
+Index = LocalIndex | SqliteIndex
 
 TODAY = dt.date(2026, 12, 5)
 WORDS = ["kermis", "markt", "kerstmarkt", "adventszondag", "zondag", "koor", "fiets", "molen", "vught",
          "concert"] + [f"woord{i}" for i in range(40)]
 
 
-def corpus(n, seed=7):
+def corpus(n: int, seed: int = 7) -> Iterator[dict[str, Any]]:
     rnd = random.Random(seed)
     for i in range(n):
-        doc = {"id": f"d{i}", "title": " ".join(rnd.choices(WORDS[:10], k=rnd.randrange(1, 4))),
+        doc: dict[str, Any] = {"id": f"d{i}", "title": " ".join(rnd.choices(WORDS[:10], k=rnd.randrange(1, 4))),
                "body": " ".join(rnd.choices(WORDS, weights=[1 / (j + 1) for j in range(len(WORDS))],
                                             k=rnd.randrange(0, 200)))}
         r = rnd.random()
@@ -35,28 +41,37 @@ def corpus(n, seed=7):
 
 
 @pytest.fixture(scope="module", params=["memory", "sqlite"])
-def ix(request):
+def ix(request: pytest.FixtureRequest) -> Index:
     ix = open_index(None, request.param)
     ix.put_many(list(corpus(6000)), "vught")
     return ix
 
 
-def run(ix, q, prune):
+def sqlite_index(data_dir: str | None) -> SqliteIndex:
+    ix = open_index(data_dir, "sqlite")
+    assert isinstance(ix, SqliteIndex)
+    return ix
+
+
+def run(ix: Index, q: dict[str, Any], prune: bool) -> list[dict[str, Any]]:
     q = dict(q)
     expand = q.pop("expand", False)
-    stats, groups = None, None
+    stats: Stats | None = None
+    groups: list[list[tuple[str, float]]] | None = None
     if expand:
         variants = ix.variants(q["terms"], None)
         stats = ix.stats(q["terms"] + [v for vs in variants.values() for v in vs], None)
         groups, _, _ = expand_query(q["terms"], variants, stats)
     ix.prune = prune
     try:
-        return ix.search(q.pop("terms"), stats, groups=groups, **{"today": TODAY, **q})
+        terms = q.pop("terms")  # before the options: they are the rest of q
+        opts: dict[str, Any] = {"today": TODAY, **q}
+        return ix.search(terms, stats, groups=groups, **opts)
     finally:
         ix.prune = True
 
 
-def same_top(a, b):
+def same_top(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> None:
     """The same scores in the same order; the same documents, except where scores tie at the end."""
     assert [h["score"] for h in a] == [h["score"] for h in b]
     if a:
@@ -65,7 +80,7 @@ def same_top(a, b):
     assert a == b or all(x["score"] == y["score"] for x, y in zip(a, b))
 
 
-QUERIES = [
+QUERIES: list[dict[str, Any]] = [
     dict(terms=["kermis"]),
     dict(terms=["kermis"], k=1),
     dict(terms=["kermis"], k=100),
@@ -86,7 +101,7 @@ QUERIES = [
 
 
 @pytest.mark.parametrize("q", QUERIES)
-def test_pruning_finds_what_scoring_everything_finds(ix, q):
+def test_pruning_finds_what_scoring_everything_finds(ix: Index, q: dict[str, Any]) -> None:
     q = {"k": 10, **q}
     a, b = run(ix, q, prune=False), run(ix, q, prune=True)
     assert a, "the query should find something"
@@ -95,7 +110,7 @@ def test_pruning_finds_what_scoring_everything_finds(ix, q):
         assert all("_m" in h for h in b) and [h["_m"] for h in a] == [h["_m"] for h in b]
 
 
-def test_pruning_with_the_federations_statistics(ix):
+def test_pruning_with_the_federations_statistics(ix: Index) -> None:
     """A crawl node scores with statistics from elsewhere: larger documents on average, other df."""
     stats = ix.stats(["kermis", "markt"], None)
     stats.n_docs, stats.total_len = stats.n_docs * 40, stats.total_len * 400  # avgdl ×10
@@ -106,7 +121,7 @@ def test_pruning_with_the_federations_statistics(ix):
         same_top(a, b)
 
 
-def test_pruning_stays_right_as_documents_come_and_go(ix):
+def test_pruning_stays_right_as_documents_come_and_go(ix: Index) -> None:
     rnd = random.Random(3)
     docs = list(corpus(9000, seed=11))[6000:]
     for step in range(6):
@@ -119,16 +134,19 @@ def test_pruning_stays_right_as_documents_come_and_go(ix):
             same_top(run(ix, {"k": 10, **q}, prune=False), run(ix, {"k": 10, **q}, prune=True))
 
 
-def test_pruning_scores_only_a_part():
+def test_pruning_scores_only_a_part() -> None:
     """A word in nearly every document: the first batches settle the top 10."""
     ix = open_index(None, "memory")
     rnd = random.Random(1)
     ix.put_many([{"id": str(i), "title": "kermis " * rnd.randrange(1, 6), "body": "en " * rnd.randrange(5, 400)}
                  for i in range(30_000)], "vught")
-    scored = []
+    scored: list[Doc] = []
     import geofed.index as index
     real = index.rank
-    index.rank = lambda docs, *a, **kw: real(scored.extend(docs) or docs, *a, **kw)
+
+    def counting(docs: Iterable[Doc], *a: Any, **kw: Any) -> list[Ranked]:
+        return real(scored.extend(docs) or docs, *a, **kw)
+    index.rank = counting
     try:
         hits = ix.search(["kermis"], None, k=10)
     finally:
@@ -136,7 +154,7 @@ def test_pruning_scores_only_a_part():
     assert len(hits) == 10 and len(scored) < 30_000 // 20
 
 
-def test_the_bounds_hold():
+def test_the_bounds_hold() -> None:
     rnd = random.Random(2)
     for _ in range(2000):
         tf, length = rnd.randrange(1, 50), rnd.randrange(1, 5000)
@@ -156,16 +174,17 @@ def test_the_bounds_hold():
     assert PRUNE_MIN > 0
 
 
-def test_sqlite_pruning_reads_only_a_part(tmp_path):
-    ix = open_index(str(tmp_path), "sqlite")
+def test_sqlite_pruning_reads_only_a_part(tmp_path: Path) -> None:
+    ix = sqlite_index(str(tmp_path))
     rnd = random.Random(1)
     ix.put_many([{"id": str(i), "title": "kermis " * rnd.randrange(1, 6), "body": "markt " * rnd.randrange(5, 400)}
                  for i in range(20_000)], "vught")
-    fetched = []
+    fetched: list[int] = []
     import geofed.index_sqlite as isq
     real = isq.pruned_rank
 
-    def spy(streams, fetch, *a, **kw):
+    def spy(streams: Mapping[str, Mapping[str, Stream[int]]], fetch: Callable[[list[int]], Iterable[Doc]],
+            *a: Any, **kw: Any) -> list[Ranked]:
         return real(streams, lambda ids: fetched.extend(ids) or fetch(ids), *a, **kw)
     isq.pruned_rank = spy
     try:
@@ -185,7 +204,7 @@ CREATE TABLE terms (term TEXT PRIMARY KEY, df INTEGER NOT NULL, rev TEXT NOT NUL
 """
 
 
-def test_an_sqlite_index_of_an_older_layout_is_taken_over(tmp_path):
+def test_an_sqlite_index_of_an_older_layout_is_taken_over(tmp_path: Path) -> None:
     """Text ids and postings stored three times (before #64, also from before pruning): its
     documents are indexed again into the new layout, once."""
     import json
@@ -197,7 +216,7 @@ def test_an_sqlite_index_of_an_older_layout_is_taken_over(tmp_path):
                    [(d["id"], "vught", json.dumps(d)) for d in docs])
     db.commit()
     db.close()
-    again = open_index(str(tmp_path), "sqlite")
+    again = sqlite_index(str(tmp_path))
     assert (tmp_path / "index.sqlite.v1").exists() and again.count() == 3000
     fresh = open_index(None, "memory")
     fresh.put_many(docs, "vught")
@@ -208,7 +227,7 @@ def test_an_sqlite_index_of_an_older_layout_is_taken_over(tmp_path):
     assert open_index(str(tmp_path), "sqlite").count() == 3001  # taken over once, not again
 
 
-DATED = [
+DATED: list[dict[str, Any]] = [
     dict(kind="event", sort="soonest"),
     dict(kind="event", sort="soonest", k=1),
     dict(kind="event", sort="soonest", k=300),
@@ -229,7 +248,7 @@ DATED = [
 
 
 @pytest.mark.parametrize("q", DATED)
-def test_by_date_finds_what_sorting_everything_finds(ix, q):
+def test_by_date_finds_what_sorting_everything_finds(ix: Index, q: dict[str, Any]) -> None:
     q = {"terms": [], "k": 10, **q}
     empty = q.pop("empty", False)
     a, b = run(ix, q, prune=False), run(ix, q, prune=True)
@@ -237,9 +256,10 @@ def test_by_date_finds_what_sorting_everything_finds(ix, q):
     assert bool(a) != empty
 
 
-def test_by_date_stays_right_as_documents_come_and_go(ix):
+def test_by_date_stays_right_as_documents_come_and_go(ix: Index) -> None:
     rnd = random.Random(5)
     docs = [d for d in corpus(9000, seed=13) if d.get("kind") in ("news", "event")]
+    q: dict[str, Any]
     for step in range(5):
         run(ix, dict(terms=[], kind="event", sort="soonest"), prune=True)  # builds the order (memory)
         for d in rnd.sample(docs, 60 * (step + 1)):
@@ -256,14 +276,17 @@ def test_by_date_stays_right_as_documents_come_and_go(ix):
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
-def test_by_date_reads_only_a_part(backend):
+def test_by_date_reads_only_a_part(backend: str) -> None:
     import geofed.index as index
     ix = open_index(None, backend)
     ix.put_many([{"id": str(i), "title": "agenda", "kind": "event",
                   "date": (TODAY + dt.timedelta(days=i % 400 - 100)).isoformat()} for i in range(20_000)], "vught")
-    seen = []
+    seen: list[Doc] = []
     real = index.rank
-    index.rank = lambda docs, *a, **kw: real(seen.extend(docs) or docs, *a, **kw)
+
+    def counting(docs: Iterable[Doc], *a: Any, **kw: Any) -> list[Ranked]:
+        return real(seen.extend(docs) or docs, *a, **kw)
+    index.rank = counting
     try:
         hits = ix.search([], None, kind="event", sort="soonest", k=10, today=TODAY)
     finally:
@@ -271,10 +294,11 @@ def test_by_date_reads_only_a_part(backend):
     assert [h["date"] for h in hits] == [TODAY.isoformat()] * 10 and len(seen) < 1000
 
 
-def test_sqlite_keys_follow_the_average_length(tmp_path):
-    ix = open_index(str(tmp_path), "sqlite")
+def test_sqlite_keys_follow_the_average_length(tmp_path: Path) -> None:
+    ix = sqlite_index(str(tmp_path))
     ix.put({"id": "kort", "title": "kermis"}, "vught")
     first = ix._ref
+    assert first is not None
     ix.put_many([{"id": f"lang{i}", "title": "kermis", "body": "markt " * 300} for i in range(10)], "vught")
-    assert ix._ref > 10 * first  # computed again: the keys stay tight
-    assert open_index(str(tmp_path), "sqlite")._ref == ix._ref  # and remembered
+    assert ix._ref is not None and ix._ref > 10 * first  # computed again: the keys stay tight
+    assert sqlite_index(str(tmp_path))._ref == ix._ref  # and remembered
