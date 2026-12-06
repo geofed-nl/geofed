@@ -48,7 +48,7 @@ from .latency import Latency
 from .membership import Membership, MembershipError
 from .places import PlaceList, PlacesError
 from .settings import NodeSettings, SettingsError, SettingsIn
-from .sites import SiteEdit, SiteError, SiteIn, SiteManager, crawl_settings
+from .sites import Busy, ProposalIn, SiteEdit, SiteError, SiteIn, SiteManager, crawl_settings
 
 log = logging.getLogger("geofed")
 
@@ -1218,8 +1218,20 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.get("/regions/{rid}/sites")
     async def list_sites(rid: str, request: Request):
         async def local():
+            operator = node.admin.allowed(request.cookies.get(COOKIE), request.headers.get("authorization"))
             return {"region": node.id, "sites": node.sites.list(), "excluded": node.sites.excluded,
-                    "suggestions": node.sites.suggestion_list(), "dismissed": node.sites.dismissed_list()}
+                    "suggestions": node.sites.suggestion_list(operator), "dismissed": node.sites.dismissed_list()}
+        return await at_region(rid, request, local)
+
+    @app.post("/regions/{rid}/sites/proposals")
+    async def propose_site(rid: str, body: ProposalIn, request: Request):
+        """Public: a visitor proposes a website. It joins the suggestions for the operator to add
+        or turn down; nothing is fetched on a visitor's word (see SiteManager.propose)."""
+        async def local():
+            try:
+                return node.sites.propose(body)
+            except Busy:
+                raise HTTPException(429, "Er zijn net veel voorstellen binnengekomen; probeer het later nog eens.")
         return await at_region(rid, request, local)
 
     @app.post("/regions/{rid}/sites/suggestions/dismiss", dependencies=ADMIN)

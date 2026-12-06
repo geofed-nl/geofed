@@ -129,6 +129,11 @@
   .setup { margin:0; padding:10px 28px; background:#2a2414; border-bottom:1px solid #5a4a1c; color:#f2d48a }
   .setup a { color:#ffe2a0; text-decoration:underline }
   .fed-state { margin:6px 0 } .fed-state b { color:var(--ink) }
+  body:not(.locked) .visitor { display:none !important }
+  #voorstellen { display:grid; gap:8px; max-width:640px; margin:0 0 18px; padding:12px 14px; border:1px solid var(--line); border-radius:8px }
+  #voorstellen h3 { font-size:15px; margin:0 } #voorstellen .row { display:flex; gap:6px } #voorstellen .row input { flex:1; min-width:0 }
+  .hp { position:absolute; left:-9999px; width:1px; height:1px; opacity:0 }
+  .srow.site .c-name > div.vnote { font-size:12.5px; color:var(--mute); margin-top:2px; white-space:normal; overflow-wrap:anywhere }
   #sys { margin-top:22px } #sys h4 { font-size:13px; color:var(--mute); font-weight:600; margin:14px 0 4px; text-transform:uppercase; letter-spacing:.04em }
   #sys .ct { font-size:13.5px; grid-template-columns:130px minmax(0, 1fr) } #sys code { font-size:12.5px }
   .req { display:flex; gap:10px; align-items:center; padding:8px 0; border-top:1px solid var(--line) } .req .sbody { flex:1 } body:not(.locked) .lock-note { display:none }
@@ -428,6 +433,16 @@
       <div class="meta" id="s-msg" style="margin-top:12px"></div>
       </div>
       <div class="s-main">
+        <form id="voorstellen" class="visitor" hidden>
+          <h3>Website voorstellen</h3>
+          <div class="hint">Mist er een website over dit gebied? Stel hem voor: de beheerder bekijkt het en voegt hem toe als hij hier hoort. Er wordt niets over jou bewaard.</div>
+          <div class="row"><input type="text" id="p-url" placeholder="website, bijv. repaircafevught.nl" autocomplete="off" required maxlength="300">
+            <input type="text" id="p-name" placeholder="naam (optioneel)" autocomplete="off" maxlength="120"></div>
+          <input type="text" id="p-note" placeholder="wat staat erop? (optioneel)" autocomplete="off" maxlength="500">
+          <input type="text" id="p-website" class="hp" tabindex="-1" autocomplete="off" aria-hidden="true" placeholder="laat leeg">
+          <div class="row" style="flex:none"><button class="btn" id="p-send">Voorstellen</button></div>
+          <div class="meta" id="p-msg"></div>
+        </form>
         <nav class="types stabs" id="s-tabs" hidden><a data-tab="sites" class="on">Crawllijst <span class="n" id="t-sites"></span></a><a data-tab="sugg" class="manage">Voorgestelde websites <span class="n" id="t-sugg"></span></a><a data-tab="dis" class="manage">Genegeerd <span class="n" id="t-dis"></span></a><a data-tab="ex" class="manage">Uitgesloten <span class="n" id="t-ex"></span></a></nav>
         <div class="slist-head" id="s-head" hidden>
           <h3 id="s-count"></h3>
@@ -939,7 +954,8 @@ async function search(ev, frame = !!ev) {
   const list = $("hits");
   if (!r.hits.length) {
     list.innerHTML = `<div class="empty"><p>Geen ${type === "event" ? "komende evenementen" : type === "news" ? "nieuws" : "resultaten"}${q ? ` voor <b>${esc(q)}</b>` : ""}.</p>` +
-      `<p>Probeer andere of minder woorden.</p></div>`;
+      `<p>Probeer andere of minder woorden.</p>` +
+      (q && isCrawlNode(selfId) ? `<p>Mist er een website? <a href="/?view=sites#voorstellen" class="to-propose">Stel hem voor</a>.</p>` : "") + `</div>`;
   } else list.innerHTML = r.hits.map((h, i) => {
     const c = h.url ? crumb(h.url) : null;
     const title = h.url ? `<a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(h.title)}</a>` : `<span class="nolink">${esc(h.title)}</span>`;
@@ -991,6 +1007,23 @@ $("more").onclick = () => { k = Math.min(100, k + PAGE); search(); };
 // clear evidence (its own coordinates, the site's pin or address); otherwise it is about the whole region.
 let region = null, pin = null;
 const msg = (text, cls = "") => { $("s-msg").textContent = text; $("s-msg").className = "meta " + cls; };
+// a visitor proposes a website: it joins the operator's suggestions; nothing is crawled until they add it
+const pmsg = (text, cls = "") => { $("p-msg").textContent = text; $("p-msg").className = "meta " + cls; };
+$("voorstellen").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const body = { url: $("p-url").value.trim(), name: $("p-name").value.trim(), note: $("p-note").value.trim(), website: $("p-website").value };
+  $("p-send").disabled = true;
+  try {
+    const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/proposals`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const r = await res.json();
+    if (!res.ok) { pmsg(errText(r), "err"); return; }
+    if (r.status === "listed") { pmsg(`${r.name} staat al in de crawllijst.`); return; }
+    pmsg("Bedankt! De beheerder bekijkt je voorstel.");
+    $("voorstellen").reset();
+  } catch { pmsg("De node is niet bereikbaar.", "err"); }
+  finally { $("p-send").disabled = false; }
+});
 
 // A node manages and crawls only its own sites: a crawl node its own, an aggregator none.
 function fillRegionSelect(self) {
@@ -1170,6 +1203,9 @@ async function loadSites() {
     busy = r.sites.some(s => s.state === "crawling" || s.state === "queued");
     lastDismissed = r.dismissed || [];
     renderSites(r.sites, r.excluded || [], false, r.suggestions || []);
+    const firstShow = $("voorstellen").hidden;
+    $("voorstellen").hidden = false;  // a crawl node: visitors can propose a website
+    if (firstShow && location.hash === "#voorstellen") { $("voorstellen").scrollIntoView({ block: "start" }); $("p-url").focus(); }
   } catch { $("s-list").innerHTML = `<div class="f err">node niet bereikbaar</div>`; }
   finally {
     if (want === region) sitesTimer = setTimeout(loadSites, busy ? 2000 : 10000);
@@ -1444,7 +1480,7 @@ let lastSites = [], lastExcluded = [], lastSuggestions = [], lastDismissed = [],
 const SIZE_KEY = { sites: "sitePageSize", sugg: "suggPageSize", dis: "disPageSize", ex: "exPageSize" };
 const LISTS = {
   sites: { page: 0, sort: "name", dir: 1 },
-  sugg: { page: 0, sort: "links", dir: -1 },
+  sugg: { page: 0, sort: "from", dir: -1 },  // proposed by visitors first, then by how many sites link
   dis: { page: 0, sort: "host", dir: 1 },
   ex: { page: 0, sort: "at", dir: -1 },
 };
@@ -1453,7 +1489,7 @@ const SORT_KEYS = {
   sites: { name: s => (s.name || s.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), state: s => STATE_NL[s.state] || s.state,
            pages: s => s.doc_count || 0, crawled: s => s.last_crawl || 0,
            settings: s => `${s.local === false ? 1 : 0} ${(s.types || []).join(",")}` },
-  sugg: { host: x => x.host, from: x => x.from.length, links: x => x.links },
+  sugg: { host: x => x.host, from: x => (x.visitor ? 1e6 + 1e3 * x.visitor.times : 0) + x.from.length * 1e2 + Math.min(x.links, 99), links: x => x.links },
   dis: { host: x => x.host, from: x => x.from.length, links: x => x.links },
   ex: { name: e => (e.name || e.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), url: e => e.url, at: e => e.at || 0 },
 };
@@ -1492,12 +1528,15 @@ function pager(name, page, pages, from, to, total) {
   </div>`;
 }
 function suggRow(x) {
-  const from = x.from.join(", ");
+  const v = x.visitor;
+  const from = [v ? `een bezoeker${v.times > 1 ? ` (${v.times}×)` : ""}` : "", ...x.from].filter(Boolean).join(", ");
+  const notes = v?.notes?.length ? v.notes.map(n => `<div class="vnote">“${esc(n)}”</div>`).join("") : "";
   return `<div class="srow site">
-    <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.host)}</a></div></div>
+    <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(v?.name || x.host)}</a></div>
+      ${v?.name ? `<div class="vnote">${esc(x.host)}</div>` : ""}${notes}</div>
     <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
     <div class="c-num">${x.links}</div>
-    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}">Toevoegen…</button>
+    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}" data-name="${esc(v?.name || "")}">Toevoegen…</button>
       <button class="sec" data-dismiss="${esc(x.host)}">Negeren</button></div>
   </div>`;
 }
@@ -1554,8 +1593,8 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     const head = `<div class="stable-head">${th("sites", "name", "Website")}${th("sites", "state", "Status")}${th("sites", "pages", "Pagina’s")}${th("sites", "crawled", "Geïndexeerd")}${th("sites", "settings", "Instellingen")}<div></div></div>`;
     html = empty || `<div class="stable">${head}${slice.map(siteRow).join("")}</div>` + pg;
   } else if (siteTab === "sugg") {
-    const head = `<div class="stable-head">${th("sugg", "host", "Website")}${th("sugg", "from", "Gelinkt vanaf")}${th("sugg", "links", "Links")}<div></div></div>`;
-    html = `<div class="hint">Websites waar de lokale websites naar linken. Ze worden niet gecrawld: voeg ze toe als ze bij dit gebied horen, of negeer ze.</div>` +
+    const head = `<div class="stable-head">${th("sugg", "host", "Website")}${th("sugg", "from", "Voorgesteld door")}${th("sugg", "links", "Links")}<div></div></div>`;
+    html = `<div class="hint">Websites die bezoekers voorstellen (bovenaan), en websites waar de lokale websites naar linken. Ze worden niet gecrawld: voeg ze toe als ze bij dit gebied horen, of negeer ze.</div>` +
       (empty || `<div class="stable t-sugg">${head}${slice.map(suggRow).join("")}</div>` + pg);
   } else if (siteTab === "dis") {
     const head = `<div class="stable-head">${th("dis", "host", "Website")}${th("dis", "from", "Gelinkt vanaf")}${th("dis", "links", "Links")}<div></div></div>`;
@@ -1573,7 +1612,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     L.page = 0; editing = null; renderSites(lastSites, lastExcluded, true);
   });
   list.querySelectorAll("[data-suggest]").forEach(b => b.onclick = () => {
-    $("s-url").value = b.dataset.suggest; $("s-name").value = "";
+    $("s-url").value = b.dataset.suggest; $("s-name").value = b.dataset.name || "";
     $("s-form").scrollIntoView({ behavior: "smooth", block: "start" }); $("s-name").focus();
     msg("Kies de bron en het soort website, en klik Toevoegen & indexeren.", "");
   });

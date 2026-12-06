@@ -32,6 +32,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections import Counter
@@ -92,6 +93,23 @@ class SiteEdit(BaseModel):
     scope: str | None = None
     lat: float | None = Field(None, ge=-90, le=90)
     lon: float | None = Field(None, ge=-180, le=180)
+
+
+class ProposalIn(BaseModel):
+    """A website a visitor proposes (public): only listed for the operator, never fetched."""
+    url: str = Field(max_length=300)
+    name: str = Field("", max_length=120)
+    note: str = Field("", max_length=500)
+    website: str = Field("", max_length=300)  # a hidden field: people leave it empty, form-filling bots do not
+
+
+PROPOSALS_PER_HOUR = 30   # new proposals accepted per hour, from everyone together
+PROPOSALS_WAITING = 200   # proposals at most waiting for the operator
+PROPOSAL_NOTES = 5        # the last notes kept per website
+
+
+class Busy(Exception):
+    """Too many proposals just now: try again later."""
 
 
 class SiteError(ValueError):
@@ -721,14 +739,62 @@ class SiteManager:
         finally:
             await client.aclose()
 
-    def _suggestion(self, host: str, e: dict) -> dict:
+    def _suggestion(self, host: str, e: dict, operator: bool = False) -> dict:
         names = [self.sites[i].get("name") or self.sites[i]["host"] for i in e.get("from", []) if i in self.sites]
-        return {"host": host, "url": e.get("url") or f"https://{host}", "links": e.get("n", 0), "from": names}
+        out = {"host": host, "url": e.get("url") or f"https://{host}", "links": e.get("n", 0), "from": names}
+        v = e.get("visitor")
+        if v:  # proposed by visitors: how often, the name they gave; their notes only for the operator
+            out["visitor"] = {"times": v.get("times", 1), "at": v.get("at"), "name": v.get("name", ""),
+                              **({"notes": v.get("notes", [])} if operator else {})}
+        return out
 
-    def suggestion_list(self) -> list[dict]:
-        """Every suggestion (the page shows them in pages, so its count is the real one)."""
-        out = [self._suggestion(h, e) for h, e in self.suggestions.items() if not self._known_host(h)]
-        return sorted(out, key=lambda x: (-len(x["from"]), -x["links"], x["host"]))
+    def suggestion_list(self, operator: bool = False) -> list[dict]:
+        """Every suggestion (the page shows them in pages, so its count is the real one); the
+        ones visitors proposed first."""
+        out = [self._suggestion(h, e, operator) for h, e in self.suggestions.items() if not self._known_host(h)]
+        return sorted(out, key=lambda x: (-("visitor" in x), -len(x["from"]), -x["links"], x["host"]))
+
+    def propose(self, body: ProposalIn) -> dict:
+        """A visitor proposes a website: it joins the suggestions, marked as proposed, for the
+        operator to add or turn down. Nothing is fetched on a visitor's word. "status":
+        "received", or "listed" when it is in the crawl list already. A website that was
+        removed or turned down gets the same thanks, and stays as it is."""
+        self._crawl_node_only()
+        raw = body.url.strip()
+        url = normalize_url(raw if "://" in raw else "https://" + raw)
+        host = host_of(url) if url else ""
+        name = (urlsplit(url).hostname or "") if url else ""
+        if not url or "." not in name or name.endswith(".") or name == "localhost" \
+                or re.fullmatch(r"[\d.]+|\[?[0-9a-f:]+\]?", name):
+            raise SiteError("Dat lijkt geen webadres; bijvoorbeeld www.vught.nl")
+        if body.website:  # the hidden field was filled in: a bot, thanked like anyone
+            return {"status": "received", "host": host}
+        listed = next((x for x in self.sites.values()
+                       if x["host"] == host or host in x.get("redirected_from", []) or host in x.get("aliases", [])), None)
+        if listed:
+            return {"status": "listed", "host": host, "name": listed.get("name") or listed["host"]}
+        if host in self.dismissed or any(e["host"] == host for e in self.excluded):
+            return {"status": "received", "host": host}
+        e = self.suggestions.get(host)
+        if not (e and e.get("visitor")):  # a new proposal: within the limits
+            now = time.time()
+            self._proposed = [t for t in getattr(self, "_proposed", []) if now - t < 3600]
+            waiting = sum(1 for h, x in self.suggestions.items() if x.get("visitor") and not self._known_host(h))
+            if len(self._proposed) >= PROPOSALS_PER_HOUR or waiting >= PROPOSALS_WAITING:
+                raise Busy()
+            self._proposed.append(now)
+        if e is None:
+            # never asked by the server: the address is only shown to the operator
+            e = self.suggestions[host] = {"url": url, "n": 0, "from": [], "at": time.time(), "probed": time.time()}
+        v = e.setdefault("visitor", {"times": 0, "notes": []})
+        v["times"] += 1
+        v["at"] = time.time()
+        if body.name.strip() and not v.get("name"):
+            v["name"] = body.name.strip()
+        if body.note.strip():
+            v["notes"] = (v.get("notes", []) + [body.note.strip()])[-PROPOSAL_NOTES:]
+        self._save()
+        return {"status": "received", "host": host}
 
     def dismissed_list(self) -> list[dict]:
         """The suggestions the operator turned down, so they can be put back."""
