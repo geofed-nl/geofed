@@ -31,3 +31,22 @@ def test_the_page_asks_for_its_assets_by_content_hash() -> None:
             assert (await c.get("/static/..%2Fnode.py")).status_code == 404
 
     asyncio.run(go())
+
+
+def test_answers_are_compressed_for_whoever_accepts_it() -> None:
+    app = create_app(Config())
+
+    async def go() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as c:
+            js = await c.get("/static/app.js")  # httpx asks for gzip, as browsers and other nodes do
+            assert js.headers["content-encoding"] == "gzip" and "accept-encoding" in js.headers["vary"].lower()
+            assert "loadPeers" in js.text  # decompressed on arrival
+            assert int(js.headers["content-length"]) < len(js.content) / 2
+
+            plain = await c.get("/static/app.js", headers={"Accept-Encoding": "identity"})
+            assert "content-encoding" not in plain.headers and plain.content == js.content
+
+            small = await c.get("/health")  # under GZIP_MIN: not worth it
+            assert "content-encoding" not in small.headers
+
+    asyncio.run(go())
