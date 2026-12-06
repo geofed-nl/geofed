@@ -29,6 +29,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable
 from typing import Any, Literal, cast
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -132,6 +133,7 @@ class Changed(BaseModel):
 
 
 # ---------------------------------------------------------------- config
+GZIP_MIN = 1000  # bytes; smaller answers are sent as they are
 STATIC = Path(__file__).parent / "static"
 ASSETS = {"app.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8"}
 
@@ -989,6 +991,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     app = FastAPI(title=f"geofed node {cfg.node_id}", lifespan=lifespan)
     app.state.node = node
+    # compressed for whoever accepts it: browsers, and the other nodes (httpx asks for gzip by
+    # itself). Level 5: search answers stay fast; above that the gain is small and the cost not.
+    app.add_middleware(GZipMiddleware, minimum_size=GZIP_MIN, compresslevel=5)
 
     # -- who may change this node (admin.py): searching and reading stay public
     login_lock = asyncio.Lock()
