@@ -37,6 +37,9 @@ a { color:var(--link); text-decoration:none } a:hover { text-decoration:underlin
 /* the theme switch: system, light, dark (app.js) */
 #theme { border:0; background:none; color:var(--mute); cursor:pointer; padding:6px 8px; border-radius:6px; display:flex; align-items:center }
 #theme:hover { color:var(--ink); background:var(--panel) } #theme svg { width:18px; height:18px }
+/* the node's languages (i18n.py), only when it has more than one */
+.langs { display:flex; align-items:center; gap:2px } .langs a { color:var(--mute); padding:6px 7px; border-radius:6px; font-size:12px; font-weight:600 }
+.langs a:hover { color:var(--ink); background:var(--panel); text-decoration:none } .langs a[aria-current] { color:var(--ink) }
 
 /* home: big centred search box, nothing else */
 body.home .top { flex-direction:column; justify-content:center; gap:26px; border:0; min-height:62vh; padding-top:0 }

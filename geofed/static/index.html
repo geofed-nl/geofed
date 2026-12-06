@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="nl">
+<html lang="{{lang}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -13,195 +13,194 @@
 <header class="top">
   <div class="brand"><a class="logo" id="logo" href="/">geo<span>fed</span></a><a class="here" id="here" href="/" hidden></a></div>
   <form id="f" role="search">
-    <input type="search" id="q" placeholder="Zoeken" autocomplete="off" aria-label="Zoeken" autofocus>
-    <button title="Zoeken" aria-label="Zoeken"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
+    <input type="search" id="q" placeholder="{{top.search}}" autocomplete="off" aria-label="{{top.search}}" autofocus>
+    <button title="{{top.search}}" aria-label="{{top.search}}"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
   </form>
-  <div class="tagline" id="tagline">gefedereerd zoeken over regio’s heen</div>
-  <div class="quick"><a href="/?type=news" data-type="news">Laatste nieuws</a> · <a href="/?type=event" data-type="event">Komende evenementen</a></div>
-  <nav class="nav"><a href="/" id="nav-search" class="on">Home</a><a href="/?view=status" id="nav-status" hidden>Status</a><a href="/?view=sites" id="nav-sites">Index</a><a href="/?view=settings" id="nav-settings">Instellingen</a><a href="/contact" id="nav-contact">Contact</a><a href="#" id="nav-login" hidden>Inloggen</a><button type="button" id="theme"></button></nav>
+  <div class="tagline" id="tagline">{{top.tagline}}</div>
+  <div class="quick">{{top.quick}}</div>
+  <nav class="nav"><a href="/" id="nav-search" class="on">{{nav.home}}</a><a href="/?view=status" id="nav-status" hidden>{{nav.status}}</a><a href="/?view=sites" id="nav-sites">{{nav.index}}</a><a href="/?view=settings" id="nav-settings">{{nav.settings}}</a><a href="/contact" id="nav-contact">{{nav.contact}}</a><a href="#" id="nav-login" hidden>{{nav.login}}</a><button type="button" id="theme"></button>{{languages}}</nav>
 </header>
-<p class="setup" id="setup" hidden>Deze node is nog niet ingesteld. Kies bij <a href="/?view=settings" id="setup-go">Instellingen</a> zijn gebied; daarna kan hij meedoen in de federatie.</p>
+<p class="setup" id="setup" hidden>{{setup.text}}</p>
 
 <main>
   <div>
     <section id="v-search">
-      <nav class="types" id="types"><a data-type="">Alles</a><a data-type="news">Nieuws</a><a data-type="event">Evenementen</a></nav>
+      <nav class="types" id="types"><a data-type="">{{search.type.all}}</a><a data-type="news">{{search.type.news}}</a><a data-type="event">{{search.type.event}}</a></nav>
       <div class="meta" id="meta"></div>
       <div id="hits"></div>
-      <button class="more" id="more" hidden>Meer resultaten</button>
+      <button class="more" id="more" hidden>{{search.more}}</button>
     </section>
 
     <section id="v-status" class="sites" hidden>
-      <h2 id="st-title">Status</h2>
-      <p class="lead">Alle regio’s onder deze node, nu live gecontroleerd. Elke zoekopdracht hier vraagt de nodes die online zijn.</p>
+      <h2 id="st-title">{{status.title}}</h2>
+      <p class="lead">{{status.lead}}</p>
       <div class="st-sum" id="st-sum"></div>
       <div id="st-tree"></div>
       <div id="st-missed" class="admin" hidden>
-        <h3>Gemist</h3>
-        <div class="hint">Zoekopdrachten op deze node van de afgelopen 30 dagen die niets of weinig vonden, met wat er binnen een minuut daarna werd gezocht. Alleen per dag geteld: geen IP-adressen, niets over wie zocht. Ontbreekt er een website, of een naam onder Plaatsen? Werd een spelfout niet verbeterd, zet hem dan in <code>tests/spelling_cases.txt</code>.</div>
+        <h3>{{status.missed.title}}</h3>
+        <div class="hint">{{status.missed.hint}}</div>
         <div id="st-missed-list"></div>
       </div>
       <div id="st-req" hidden>
-        <h3>Aanmeldingen</h3>
-        <div class="hint">Nodes die deze node als bovenliggende node hebben gekozen. Na <b>Toevoegen</b> worden ze bij elke zoekopdracht gevraagd.</div>
+        <h3>{{status.requests.title}}</h3>
+        <div class="hint">{{status.requests.hint}}</div>
         <div id="st-req-list"></div>
       </div>
       <form id="c-form" class="admin">
-        <h3 id="c-title">Regio toevoegen</h3>
-        <div class="hint">Een node met een eigen index, of een lager gelegen regio. De node zelf start je apart: zodra hij via gossip meedoet, of op het opgegeven adres antwoordt, wordt hij bij elke zoekopdracht gevraagd.</div>
+        <h3 id="c-title">{{status.child.title}}</h3>
+        <div class="hint">{{status.child.hint}}</div>
         <div class="row">
-          <input type="text" id="c-id" placeholder="id, bijv. tilburg" autocomplete="off" required>
-          <input type="text" id="c-name" placeholder="naam, bijv. Gemeente Tilburg (optioneel)" autocomplete="off">
+          <input type="text" id="c-id" placeholder="{{status.child.id.placeholder}}" autocomplete="off" required>
+          <input type="text" id="c-name" placeholder="{{status.child.name.placeholder}}" autocomplete="off">
         </div>
-        <input type="text" id="c-url" placeholder="adres van de node, bijv. http://10.0.0.7:8000 (optioneel)" autocomplete="off">
+        <input type="text" id="c-url" placeholder="{{status.child.url.placeholder}}" autocomplete="off">
         <div class="hint" id="c-derived" hidden></div>
-        <div class="row" style="flex:none"><button class="btn" id="c-save">Toevoegen</button>
-          <button type="button" class="sec" id="c-cancel" hidden>Annuleren</button></div>
+        <div class="row" style="flex:none"><button class="btn" id="c-save">{{status.child.add}}</button>
+          <button type="button" class="sec" id="c-cancel" hidden>{{status.child.cancel}}</button></div>
       </form>
       <div class="meta" id="c-msg" style="margin-top:12px"></div>
     </section>
 
     <section id="v-contact" class="sites" hidden>
-      <h2 id="ct-title">Contact</h2>
-      <p class="lead">Deze node van geofed, een gefedereerde lokale zoekmachine, wordt beheerd door:</p>
+      <h2 id="ct-title">{{contact.title}}</h2>
+      <p class="lead">{{contact.lead}}</p>
       <dl class="ct" id="ct-who"></dl>
       <div id="ct-crawler"></div>
-      <div id="ct-log"><h3>Zoekopdrachten</h3>
-        <p>Zoekopdrachten die niets of weinig vinden, telt deze node per dag, samen met de zoekopdracht die er binnen een minuut op volgde. Zo ziet de beheerder wat er ontbreekt. Over wie er zocht wordt niets bewaard: geen IP-adres, geen account. Na 30 dagen worden de tellingen verwijderd.</p></div>
+      <div id="ct-log"><h3>{{contact.log.title}}</h3>
+        <p>{{contact.log.text}}</p></div>
     </section>
 
     <section id="v-settings" class="sites" hidden>
-      <h2 id="set-title">Instellingen</h2>
+      <h2 id="set-title">{{settings.title}}</h2>
       <div id="rg">
-        <h3>Gebied</h3>
-        <div class="hint">De contour van deze node op de kaart. Een node met een eigen index neemt alleen documenten aan die erbinnen liggen; andere nodes krijgen de nieuwe contour via gossip. Documenten die al in de index staan blijven staan.</div>
+        <h3>{{settings.region.title}}</h3>
+        <div class="hint">{{settings.region.hint}}</div>
         <div class="f" id="rg-info"></div>
         <div class="acts admin" id="rg-acts">
-          <button type="button" class="sec" id="rg-edit">Contour bewerken op de kaart</button>
-          <button type="button" class="sec" id="rg-upload">GeoJSON uploaden…</button>
-          <button type="button" class="sec danger" id="rg-reset" hidden>Oorspronkelijk gebied herstellen</button>
+          <button type="button" class="sec" id="rg-edit">{{settings.region.edit}}</button>
+          <button type="button" class="sec" id="rg-upload">{{settings.region.upload}}</button>
+          <button type="button" class="sec danger" id="rg-reset" hidden>{{settings.region.reset}}</button>
           <input type="file" id="rg-file" accept=".geojson,.json,application/geo+json,application/json" hidden>
         </div>
         <div id="rg-choose" hidden>
           <div class="hint" id="rg-choose-why"></div>
-          <div class="addr"><select id="rg-feature"></select><button type="button" class="btn" id="rg-use">Dit gebied gebruiken</button>
-            <button type="button" class="sec" id="rg-choose-cancel">Annuleren</button></div>
+          <div class="addr"><select id="rg-feature"></select><button type="button" class="btn" id="rg-use">{{settings.region.use}}</button>
+            <button type="button" class="sec" id="rg-choose-cancel">{{settings.cancel}}</button></div>
         </div>
         <div id="rg-editing" hidden>
-          <div class="hint"><b id="rg-what">Contour bewerken</b> · <span id="rg-count"></span><br>
-            Sleep een hoekpunt om het te verplaatsen · klik op een tussenpunt om een hoekpunt toe te voegen · rechtsklik op een hoekpunt om het te verwijderen.</div>
-          <div class="acts"><button type="button" class="btn" id="rg-save">Contour opslaan</button>
-            <button type="button" class="sec" id="rg-cancel">Annuleren</button></div>
+          <div class="hint">{{settings.region.editing_hint}}</div>
+          <div class="acts"><button type="button" class="btn" id="rg-save">{{settings.region.save}}</button>
+            <button type="button" class="sec" id="rg-cancel">{{settings.cancel}}</button></div>
         </div>
         <div class="meta" id="rg-msg"></div>
       </div>
       <form id="set-form">
-        <h3>Naam</h3>
-        <input type="text" id="set-nodename" placeholder="naam van de node, bijv. Gemeente Vught" autocomplete="off" maxlength="120" required>
-        <div class="hint">Zo heet deze node in de kop, op de kaart en op de statuspagina van de regio’s erboven. <a id="set-nodename-reset" hidden>Terug naar de oorspronkelijke naam</a></div>
-        <h3>Beheerder van deze node</h3>
-        <div class="hint">Te zien op de <a id="set-contact-link" href="/contact" target="_blank" rel="noopener">contactpagina</a> van deze node en op de statuspagina van de regio’s erboven, zodat anderen weten wie ze kunnen aanspreken.</div>
+        <h3>{{settings.name.title}}</h3>
+        <input type="text" id="set-nodename" placeholder="{{settings.name.placeholder}}" autocomplete="off" maxlength="120" required>
+        <div class="hint">{{settings.name.hint}}</div>
+        <h3>{{settings.owner.title}}</h3>
+        <div class="hint">{{settings.owner.hint}}</div>
         <div class="row">
-          <input type="text" id="set-name" placeholder="contactpersoon" autocomplete="off">
-          <input type="text" id="set-organisation" placeholder="organisatie, bijv. Gemeente Vught" autocomplete="off">
+          <input type="text" id="set-name" placeholder="{{settings.owner.name.placeholder}}" autocomplete="off">
+          <input type="text" id="set-organisation" placeholder="{{settings.owner.organisation.placeholder}}" autocomplete="off">
         </div>
         <div class="row">
-          <input type="email" id="set-email" placeholder="e-mail" autocomplete="off">
-          <input type="tel" id="set-phone" placeholder="telefoon (optioneel)" autocomplete="off">
+          <input type="email" id="set-email" placeholder="{{settings.owner.email.placeholder}}" autocomplete="off">
+          <input type="tel" id="set-phone" placeholder="{{settings.owner.phone.placeholder}}" autocomplete="off">
         </div>
-        <input type="url" id="set-website" placeholder="website, bijv. https://www.vught.nl/zoeken (optioneel)" autocomplete="off">
+        <input type="url" id="set-website" placeholder="{{settings.owner.website.placeholder}}" autocomplete="off">
         <div id="set-crawler">
-          <h3>Crawler</h3>
-          <div class="hint">Zo stelt de crawler van deze node zich voor aan websites, ook bij crawls vanaf de commandoregel. Leeg laten: hij wordt gemaakt uit de website of het e-mailadres hierboven.</div>
+          <h3>{{settings.crawler.title}}</h3>
+          <div class="hint">{{settings.crawler.hint}}</div>
           <input type="text" id="set-ua" autocomplete="off" spellcheck="false">
-          <div class="f">Wordt nu verstuurd als: <code id="set-ua-now"></code> <span id="set-ua-why"></span></div>
+          <div class="f">{{settings.crawler.now}}</div>
         </div>
-        <div class="admin"><button class="btn" id="set-save">Opslaan</button></div>
+        <div class="admin"><button class="btn" id="set-save">{{settings.save}}</button></div>
       </form>
       <div class="meta" id="set-msg" style="margin-top:12px"></div>
       <div id="pl" hidden>
-        <h3>Plaatsen</h3>
-        <div class="hint">Met deze namen kiest de node uit algemene websites (nos.nl, bd.nl) alleen de artikelen over dit gebied. <b>Sterk</b>: telt in de kop of de opening van een artikel. <b>Zwak</b>: wijken, buurten en namen die ook elders bestaan; die tellen alleen naast een sterke naam. Alles blijft op het niveau van het hele gebied.</div>
-        <div class="addr admin"><input type="text" id="pl-code" placeholder="gemeentecode, bijv. GM0865 (leeg: op naam zoeken)" autocomplete="off">
-          <button type="button" class="sec" id="pl-fetch">Ophalen bij CBS en BAG</button></div>
+        <h3>{{settings.places.title}}</h3>
+        <div class="hint">{{settings.places.hint}}</div>
+        <div class="addr admin"><input type="text" id="pl-code" placeholder="{{settings.places.code.placeholder}}" autocomplete="off">
+          <button type="button" class="sec" id="pl-fetch">{{settings.places.fetch}}</button></div>
         <div class="f" id="pl-info"></div>
         <div id="pl-list"></div>
-        <div class="addr admin"><input type="text" id="pl-new" placeholder="eigen naam toevoegen, bijv. Kasteel Maurick" autocomplete="off">
-          <button type="button" class="sec" id="pl-add">Toevoegen</button></div>
-        <label class="fld">Postcodes van het gebied (4 cijfers)<input type="text" id="pl-pc" placeholder="bijv. 5261, 5262, 5268" autocomplete="off"></label>
-        <div class="admin" style="margin-top:8px"><button type="button" class="btn" id="pl-save">Plaatsen opslaan</button></div>
+        <div class="addr admin"><input type="text" id="pl-new" placeholder="{{settings.places.new.placeholder}}" autocomplete="off">
+          <button type="button" class="sec" id="pl-add">{{settings.places.add}}</button></div>
+        <label class="fld">{{settings.places.postcodes}}<input type="text" id="pl-pc" placeholder="{{settings.places.postcodes.placeholder}}" autocomplete="off"></label>
+        <div class="admin" style="margin-top:8px"><button type="button" class="btn" id="pl-save">{{settings.places.save}}</button></div>
         <div class="meta" id="pl-msg"></div>
       </div>
       <div id="fed">
-        <h3>Federatie</h3>
+        <h3>{{settings.federation.title}}</h3>
         <div class="hint" id="fed-role"></div>
         <div class="fed-state" id="fed-state"></div>
         <form id="fed-form" class="admin">
-          <div class="addr"><input type="url" id="fed-url" placeholder="adres van de bovenliggende node, bijv. https://noord-brabant.example.nl" autocomplete="off">
-            <button class="btn" id="fed-go">Aanmelden</button>
-            <button type="button" class="sec danger" id="fed-leave" hidden>Loskoppelen</button></div>
-          <div class="hint">De bovenliggende node moet een aggregatie-node zijn. Zijn beheerder ziet de aanmelding op zijn statuspagina en voegt deze node toe.</div>
+          <div class="addr"><input type="url" id="fed-url" placeholder="{{settings.federation.url.placeholder}}" autocomplete="off">
+            <button class="btn" id="fed-go">{{settings.federation.join}}</button>
+            <button type="button" class="sec danger" id="fed-leave" hidden>{{settings.federation.leave}}</button></div>
+          <div class="hint">{{settings.federation.hint}}</div>
         </form>
         <div class="meta" id="fed-msg"></div>
       </div>
       <div id="sys" class="admin" hidden>
-        <h3>Systeem</h3>
-        <div class="hint">Alleen voor de beheerder: versies, opslag en hoe de node het doet sinds hij gestart is.</div>
+        <h3>{{settings.system.title}}</h3>
+        <div class="hint">{{settings.system.hint}}</div>
         <div id="sys-body"></div>
       </div>
     </section>
 
     <section id="v-sites" class="sites" hidden>
-      <h2 id="s-title">Crawllijst</h2>
-      <p class="lead" id="s-lead">De websites die deze node indexeert. Hij crawlt ze zelf.</p>
+      <h2 id="s-title">{{sites.title}}</h2>
+      <p class="lead" id="s-lead">{{sites.lead}}</p>
       <div id="s-elsewhere" class="f" hidden></div>
-      <p class="f lock-note">Alleen-lezen. <a href="#" data-login>Log in</a> als beheerder om websites toe te voegen, te wijzigen of te indexeren.</p>
+      <p class="f lock-note">{{sites.lock_note}}</p>
       <div class="s-layout">
       <div class="s-side admin">
       <form id="s-form">
-        <h3>Website toevoegen</h3>
-        <input type="text" id="s-url" placeholder="website, bijv. vught.nu" autocomplete="off" required>
-        <input type="text" id="s-name" placeholder="naam (optioneel)" autocomplete="off">
-        <div class="lbl">Soort website</div>
+        <h3>{{sites.add.title}}</h3>
+        <input type="text" id="s-url" placeholder="{{sites.url.placeholder}}" autocomplete="off" required>
+        <input type="text" id="s-name" placeholder="{{sites.name.placeholder}}" autocomplete="off">
+        <div class="lbl">{{sites.types.title}}</div>
         <div class="tpick" id="s-types"></div>
-        <div class="hint">Bepaalt hoeveel pagina’s er worden gelezen, welke links eerst (nieuws, agenda) en hoe vaak de website vanzelf opnieuw wordt geïndexeerd. Meerdere kan.</div>
-        <div class="lbl">Bron</div>
+        <div class="hint">{{sites.types.hint}}</div>
+        <div class="lbl">{{sites.kind.title}}</div>
         <div class="tpick" id="s-kind">
-          <label class="tchip"><input type="radio" name="s-kind" value="local" checked>Lokale website</label>
-          <label class="tchip"><input type="radio" name="s-kind" value="general">Algemene website</label>
+          <label class="tchip"><input type="radio" name="s-kind" value="local" checked>{{sites.kind.local}}</label>
+          <label class="tchip"><input type="radio" name="s-kind" value="general">{{sites.kind.general}}</label>
         </div>
         <div class="hint" id="s-kind-hint"></div>
         <div id="s-loc">
-          <div class="lbl">Locatie</div>
-          <div class="pin"><b id="s-pin">het hele gebied</b> <button type="button" class="sec" id="s-pick">Locatie kiezen…</button>
-            <button type="button" class="sec" id="s-pin-clear" hidden>Geen vaste plek</button></div>
-          <div class="hint">Zonder vaste plek hoort de website bij het hele gebied, tenzij hij zelf zijn adres noemt.</div>
+          <div class="lbl">{{sites.pin.title}}</div>
+          <div class="pin"><b id="s-pin">{{sites.pin.none}}</b> <button type="button" class="sec" id="s-pick">{{sites.pin.choose}}</button>
+            <button type="button" class="sec" id="s-pin-clear" hidden>{{sites.pin.clear}}</button></div>
+          <div class="hint">{{sites.pin.hint}}</div>
         </div>
         <div class="row">
-          <input type="number" id="s-max" min="1" max="5000" placeholder="max. pagina’s (50)">
-          <input type="text" id="s-scope" placeholder="padvoorvoegsel, bijv. /nieuws" autocomplete="off">
+          <input type="number" id="s-max" min="1" max="5000" placeholder="{{sites.max_pages.placeholder}}">
+          <input type="text" id="s-scope" placeholder="{{sites.scope.placeholder}}" autocomplete="off">
         </div>
-        <div><button class="btn" id="s-add">Toevoegen &amp; indexeren</button></div>
+        <div><button class="btn" id="s-add">{{sites.add}}</button></div>
       </form>
       <div class="meta" id="s-msg" style="margin-top:12px"></div>
       </div>
       <div class="s-main">
         <form id="voorstellen" class="visitor" hidden>
-          <h3>Website voorstellen</h3>
-          <div class="hint">Mist er een website over dit gebied? Stel hem voor: de beheerder bekijkt het en voegt hem toe als hij hier hoort. Er wordt niets over jou bewaard.</div>
-          <div class="row"><input type="text" id="p-url" placeholder="website, bijv. repaircafevught.nl" autocomplete="off" required maxlength="300">
-            <input type="text" id="p-name" placeholder="naam (optioneel)" autocomplete="off" maxlength="120"></div>
-          <input type="text" id="p-note" placeholder="wat staat erop? (optioneel)" autocomplete="off" maxlength="500">
-          <input type="text" id="p-website" class="hp" tabindex="-1" autocomplete="off" aria-hidden="true" placeholder="laat leeg">
-          <div class="row" style="flex:none"><button class="btn" id="p-send">Voorstellen</button></div>
+          <h3>{{sites.propose.title}}</h3>
+          <div class="hint">{{sites.propose.hint}}</div>
+          <div class="row"><input type="text" id="p-url" placeholder="{{sites.propose.url.placeholder}}" autocomplete="off" required maxlength="300">
+            <input type="text" id="p-name" placeholder="{{sites.name.placeholder}}" autocomplete="off" maxlength="120"></div>
+          <input type="text" id="p-note" placeholder="{{sites.propose.note.placeholder}}" autocomplete="off" maxlength="500">
+          <input type="text" id="p-website" class="hp" tabindex="-1" autocomplete="off" aria-hidden="true" placeholder="{{sites.honeypot}}">
+          <div class="row" style="flex:none"><button class="btn" id="p-send">{{sites.propose.submit}}</button></div>
           <div class="meta" id="p-msg"></div>
         </form>
-        <nav class="types stabs" id="s-tabs" hidden><a data-tab="sites" class="on">Crawllijst <span class="n" id="t-sites"></span></a><a data-tab="sugg" class="manage">Voorgestelde websites <span class="n" id="t-sugg"></span></a><a data-tab="dis" class="manage">Genegeerd <span class="n" id="t-dis"></span></a><a data-tab="ex" class="manage">Uitgesloten <span class="n" id="t-ex"></span></a></nav>
+        <nav class="types stabs" id="s-tabs" hidden><a data-tab="sites" class="on">{{sites.title}} <span class="n" id="t-sites"></span></a><a data-tab="sugg" class="manage">{{sites.tab.suggested}} <span class="n" id="t-sugg"></span></a><a data-tab="dis" class="manage">{{sites.tab.dismissed}} <span class="n" id="t-dis"></span></a><a data-tab="ex" class="manage">{{sites.tab.excluded}} <span class="n" id="t-ex"></span></a></nav>
         <div class="slist-head" id="s-head" hidden>
           <h3 id="s-count"></h3>
-          <button class="sec admin" id="s-all">Alles indexeren</button>
+          <button class="sec admin" id="s-all">{{sites.crawl_all}}</button>
           <span class="f" id="s-busy"></span>
-          <input type="search" id="s-filter" placeholder="filter op naam, adres of soort" autocomplete="off">
+          <input type="search" id="s-filter" placeholder="{{sites.filter.placeholder}}" autocomplete="off">
         </div>
         <div id="s-list"></div>
       </div>
@@ -212,37 +211,38 @@
   <aside class="side">
     <div class="card">
       <div id="map"></div>
-      <div class="who" id="who">verbinden…</div>
+      <div class="who" id="who">{{map.connecting}}</div>
     </div>
   </aside>
 </main>
 
 <dialog id="login-modal">
   <form id="login-form" method="dialog">
-    <h3>Inloggen als beheerder</h3>
-    <div class="hint" id="login-why">Wijzigen kan alleen de beheerder van deze node.</div>
-    <input type="password" id="login-pw" placeholder="wachtwoord" autocomplete="current-password" required>
+    <h3>{{login.title}}</h3>
+    <div class="hint" id="login-why">{{login.why}}</div>
+    <input type="password" id="login-pw" placeholder="{{login.password.placeholder}}" autocomplete="current-password" required>
     <div class="meta err" id="login-msg"></div>
-    <div class="acts"><button class="btn" id="login-go">Inloggen</button>
-      <button type="button" class="sec" id="login-cancel">Annuleren</button></div>
+    <div class="acts"><button class="btn" id="login-go">{{login.submit}}</button>
+      <button type="button" class="sec" id="login-cancel">{{login.cancel}}</button></div>
   </form>
 </dialog>
 <dialog id="loc-modal">
   <form method="dialog" class="lm">
-    <div class="lm-head"><h3>Locatie kiezen</h3><span class="f" id="lm-for"></span></div>
-    <div class="addr"><input type="text" id="lm-addr" placeholder="adres zoeken, bijv. Taalstraat 1" autocomplete="off">
-      <button type="button" class="sec" id="lm-addr-go">Zoeken</button></div>
+    <div class="lm-head"><h3>{{location.title}}</h3><span class="f" id="lm-for"></span></div>
+    <div class="addr"><input type="text" id="lm-addr" placeholder="{{location.address.placeholder}}" autocomplete="off">
+      <button type="button" class="sec" id="lm-addr-go">{{location.address.search}}</button></div>
     <div class="addr-res" id="lm-addr-res"></div>
-    <div class="hint">Zoek een adres, of klik op de kaart om de plek van de website aan te wijzen; sleep de speld om hem te verplaatsen. Kies <b>Geen vaste plek</b> als de website niet op één plek zit.</div>
+    <div class="hint">{{location.hint}}</div>
     <div id="lm-map"></div>
-    <div class="pin">Gekozen: <b id="lm-out">nog niets</b></div>
+    <div class="pin">{{location.chosen}} <b id="lm-out">{{location.nothing_yet}}</b></div>
     <div class="acts">
-      <button type="button" class="btn" id="lm-ok" disabled>Deze plek gebruiken</button>
-      <button type="button" class="sec" id="lm-none">Geen vaste plek</button>
-      <button type="button" class="sec" id="lm-cancel">Annuleren</button>
+      <button type="button" class="btn" id="lm-ok" disabled>{{location.use}}</button>
+      <button type="button" class="sec" id="lm-none">{{location.none}}</button>
+      <button type="button" class="sec" id="lm-cancel">{{location.cancel}}</button>
     </div>
   </form>
 </dialog>
+<script type="application/json" id="i18n">{{i18n}}</script>
 <script src="/static/app.js"></script>
 </body>
 </html>

@@ -14,6 +14,7 @@
 #   GEOFED_SEEDS             websites Vught starts its crawl list with (comma separated)
 #   GEOFED_TIMEOUT, GEOFED_GOSSIP_INTERVAL, GEOFED_FAIL_AFTER, GEOFED_RESULT_CACHE,
 #   GEOFED_LOG               every node: search timeout, gossip, result cache, log level
+#   GEOFED_LANG, GEOFED_LANGS  every node: the page's language (nl) and the ones it is served in
 #
 # These only fill in the ${...} below: a container gets just what its service lists under
 # environment, so a new setting needs a line there too.
@@ -48,6 +49,8 @@ x-env: &env
   GEOFED_FAIL_AFTER: ${GEOFED_FAIL_AFTER:-5.0}
   GEOFED_RESULT_CACHE: ${GEOFED_RESULT_CACHE:-256}
   GEOFED_LOG: ${GEOFED_LOG:-INFO}
+  GEOFED_LANG: ${GEOFED_LANG:-nl}
+  GEOFED_LANGS: ${GEOFED_LANGS:-nl}
 
 services:
   nederland:

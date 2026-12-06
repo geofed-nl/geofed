@@ -265,7 +265,17 @@ Each node type has a ready-made repository with Docker Compose and automatic HTT
 | `GEOFED_NODE_PASSWORD` | – | for the command-line crawler: the password of the node it sends pages to |
 | `GEOFED_GOSSIP_INTERVAL` / `GEOFED_FAIL_AFTER` / `GEOFED_TIMEOUT` | 1 / 5 / 2 s | |
 | `GEOFED_RESULT_CACHE` | `256` | search answers kept in memory (see Result cache); `0` turns the cache off |
+| `GEOFED_LANG` | `nl` | the page's language (see Languages) |
+| `GEOFED_LANGS` | `GEOFED_LANG` | comma-separated languages the page is served in, e.g. `nl,en`; each needs `geofed/locales/<lang>/` |
 | `GEOFED_COMMIT` | (set when the image is built) | the commit shown under Systeem; without it, asked of git in a checkout |
+
+## Languages
+
+The page (not what the server writes, such as crawl messages) is compiled per language. `geofed/static/index.html` is the template, with `{{key}}` for each text. `geofed/locales/<lang>/page.json` holds those texts, and `app.json` holds the script's own texts, which go into the page as a small JSON block that `app.js` reads with `t("key")` and `tn("key", n)` (`key.one` / `key.other`). A text missing in a language falls back to Dutch.
+
+A node compiles its pages at startup, and again when a file changes. Each visitor gets the language they ask for with `?lang=en` (kept in a cookie), else the best match for the browser's `Accept-Language`, else `GEOFED_LANG`. With more than one language, the page shows links to the others (`NL · EN`); they need no script. `python -m geofed.i18n build --out DIR` writes the compiled `index.<lang>.html` files.
+
+To add a language, copy `geofed/locales/nl/` to `geofed/locales/<code>/`, set `language.name`, and translate the values. Some values hold HTML (`<b>`, `<a id="…">`); keep the tags and ids, which the script uses, and only change the words. `tests/test_i18n.py` checks that every key exists in Dutch and that other languages have no keys Dutch lacks.
 
 ## Known limits and next steps
 
