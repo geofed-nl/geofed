@@ -71,3 +71,14 @@ def test_the_search_fills_the_log_and_the_operator_reads_it(monkeypatch, tmp_pat
 
     got = asyncio.run(go())
     assert got["queries"] == [{"query": "speeltuin", "searches": 3, "zero": 3, "next": [{"query": "zwembad", "times": 1}]}]
+
+
+def test_an_aggregator_keeps_its_log_through_a_restart(monkeypatch, tmp_path):
+    for k, v in {"GEOFED_NODE_ID": "noord-brabant", "GEOFED_CHILDREN": "vught",
+                 "GEOFED_DATA_DIR": str(tmp_path)}.items():
+        monkeypatch.setenv(k, v)
+    node = create_app(Config()).state.node
+    assert node.cfg.role == "aggregator" and node.missed.db.path == str(tmp_path / "node.sqlite")
+    node.missed.record("speeltuin", 0, today=DAY)
+    again = create_app(Config()).state.node  # restarted
+    assert again.missed.top(today=DAY)["queries"][0]["query"] == "speeltuin"
