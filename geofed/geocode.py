@@ -20,10 +20,15 @@ import json
 import logging
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from .nodedb import NodeDB, dumps, imported
+
+if TYPE_CHECKING:
+    from .geo import Region
+    from .node import Node
 
 log = logging.getLogger("geofed.geocode")
 NOMINATIM = "https://nominatim.openstreetmap.org/reverse"
@@ -42,7 +47,7 @@ def in_nl(lat: float, lon: float) -> bool:
     return NL[0] <= lon <= NL[2] and NL[1] <= lat <= NL[3]
 
 
-def pdok_address(d: dict) -> str | None:
+def pdok_address(d: dict[str, Any]) -> str | None:
     """A Locatieserver result as "Taalstraat 1, 5261 BD Vught" (the way Nominatim's read)."""
     street = " ".join(x for x in (d.get("straatnaam"), d.get("huis_nlt")) if x)
     pc = (d.get("postcode") or "").replace(" ", "")
@@ -51,7 +56,7 @@ def pdok_address(d: dict) -> str | None:
     return ", ".join(x for x in (street, place) if x) or d.get("weergavenaam")
 
 
-def pdok_point(d: dict) -> tuple[float, float] | None:
+def pdok_point(d: dict[str, Any]) -> tuple[float, float] | None:
     """centroide_ll "POINT(5.2934 51.6553)" → (lat, lon)."""
     try:
         lon, lat = d["centroide_ll"].removeprefix("POINT(").rstrip(")").split()
@@ -60,7 +65,7 @@ def pdok_point(d: dict) -> tuple[float, float] | None:
         return None
 
 
-def format_address(a: dict) -> str | None:
+def format_address(a: dict[str, Any]) -> str | None:
     street = " ".join(x for x in (a.get("road") or a.get("pedestrian") or a.get("footway"), a.get("house_number")) if x)
     town = a.get("city") or a.get("town") or a.get("village") or a.get("hamlet") or a.get("municipality")
     place = " ".join(x for x in (a.get("postcode"), town) if x)
@@ -69,7 +74,7 @@ def format_address(a: dict) -> str | None:
 
 
 class ReverseGeocoder:
-    def __init__(self, node, path: str | None, url: str = NOMINATIM, service: str = "pdok",
+    def __init__(self, node: Node, path: str | None, url: str = NOMINATIM, service: str = "pdok",
                  pdok: str = PDOK, db: NodeDB | None = None):
         if service not in GEOCODERS:
             raise ValueError(f"GEOFED_GEOCODER must be one of {', '.join(GEOCODERS)}, not {service!r}")
@@ -80,10 +85,11 @@ class ReverseGeocoder:
         self._pdok_slots = asyncio.Semaphore(PDOK_AT_ONCE)
         self.path = Path(path) if path else None  # a geocache.json: taken over once
         self.db = db or (NodeDB.beside(self.path) if self.path else None)
-        self.cache: dict[str, str | list | None] = {}
+        self.cache: dict[str, Any] = {}  # an address (str), search results (list of dicts) or None
         if self.db:
             now = time.time()
             if self.path and self.path.exists():
+                old: dict[str, Any]
                 try:
                     old = json.loads(self.path.read_text(encoding="utf-8"))
                 except ValueError:
@@ -92,10 +98,11 @@ class ReverseGeocoder:
                     "INSERT OR IGNORE INTO geocache VALUES (?, ?, ?)",
                     [(k, dumps(v), now) for k, v in old.items()]))
                 imported(self.path)
-            rows = self.db.run(lambda db: db.execute("SELECT key, value, fetched FROM geocache").fetchall())
-            stale = []
-            for k, v, fetched in rows:
-                v = json.loads(v) if v is not None else None
+            rows: list[tuple[str, str | None, float | None]] = self.db.run(
+                lambda db: db.execute("SELECT key, value, fetched FROM geocache").fetchall())
+            stale: list[tuple[str]] = []
+            for k, raw, fetched in rows:
+                v = json.loads(raw) if raw is not None else None
                 if now - (fetched or 0) > (FOUND_TTL_S if v else EMPTY_TTL_S):
                     stale.append((k,))
                 else:
@@ -115,7 +122,7 @@ class ReverseGeocoder:
             row = (k, dumps(self.cache[k]), time.time())
             self.db.write(lambda db: db.execute("INSERT OR REPLACE INTO geocache VALUES (?, ?, ?)", row))
 
-    async def _ask(self, url: str, params: dict):
+    async def _ask(self, url: str, params: dict[str, Any]) -> Any:
         """One Nominatim request: one at a time, a second apart, as its usage policy asks."""
         async with self._lock:
             wait = 1.0 - (time.monotonic() - self._last)
@@ -129,14 +136,16 @@ class ReverseGeocoder:
             r.raise_for_status()
             return r.json()
 
-    async def _ask_pdok(self, path: str, params: dict) -> list[dict]:
+    async def _ask_pdok(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         """One Locatieserver request (a few at a time): its result documents."""
         async with self._pdok_slots:
             client = self.node.http or httpx.AsyncClient()
             r = await client.get(f"{self.pdok}/{path}", timeout=10, params={**params, "fl": PDOK_FIELDS},
                                  headers={"User-Agent": self.node.settings.user_agent()})
             r.raise_for_status()
-            return (r.json().get("response") or {}).get("docs") or []
+            resp: dict[str, Any] = r.json().get("response") or {}
+            docs: list[dict[str, Any]] = resp.get("docs") or []
+            return docs
 
     def _use_pdok(self, lat: float, lon: float) -> bool:
         return self.service == "pdok" and in_nl(lat, lon)
@@ -151,7 +160,7 @@ class ReverseGeocoder:
         near = [d for d in docs if float(d.get("afstand") or 0) <= PDOK_REVERSE_M]
         return pdok_address(near[0]) if near else None
 
-    async def _pdok_search(self, q: str, region) -> list[dict] | None:
+    async def _pdok_search(self, q: str, region: Region) -> list[dict[str, Any]] | None:
         """Matches in the Netherlands, nearest to the region first; None if PDOK failed."""
         lat, lon = region.centroid()
         try:
@@ -160,7 +169,7 @@ class ReverseGeocoder:
         except (httpx.HTTPError, ValueError, AttributeError) as exc:
             log.warning("PDOK address search for %r failed (%s); asking Nominatim", q, exc)
             return None
-        out = []
+        out: list[dict[str, Any]] = []
         for d in docs:
             pt = pdok_point(d)
             if pt:
@@ -170,7 +179,8 @@ class ReverseGeocoder:
     async def address(self, lat: float, lon: float) -> str | None:
         k = self.key(lat, lon)
         if k in self.cache:
-            return self.cache[k]
+            cached: str | None = self.cache[k]
+            return cached
         if self._use_pdok(lat, lon):
             found = await self._pdok_reverse(lat, lon)
             if found:
@@ -187,7 +197,7 @@ class ReverseGeocoder:
         self._save(k)
         return found
 
-    async def locate(self, address: str, region) -> tuple[float, float] | None:
+    async def locate(self, address: str, region: Region) -> tuple[float, float] | None:
         """A postal address found while crawling → its spot, if it lies in this region."""
         try:
             hits = await self.search(address, region)
@@ -196,20 +206,20 @@ class ReverseGeocoder:
         inside = [h for h in hits if h["inside"]]
         return (inside[0]["lat"], inside[0]["lon"]) if inside else None
 
-    async def search(self, query: str, region) -> list[dict]:
+    async def search(self, query: str, region: Region) -> list[dict[str, Any]]:
         """An address typed by hand → the matching spots in this region (best first)."""
         q = " ".join(query.split())
         k = "?" + q.lower()
         if k not in self.cache:
             if self._use_pdok(*region.centroid()):
-                found = await self._pdok_search(q, region)
-                if found:
-                    self.cache[k] = found
+                near = await self._pdok_search(q, region)
+                if near:
+                    self.cache[k] = near
                     self._save(k)
         if k not in self.cache:  # outside the Netherlands, not found by PDOK, or GEOFED_GEOCODER=nominatim
             b = region.bbox
             try:
-                found = await self._ask(self.url.replace("/reverse", "/search"), {
+                found: list[dict[str, Any]] = await self._ask(self.url.replace("/reverse", "/search"), {
                     "q": q, "limit": SEARCH_LIMIT, "bounded": 1,
                     "viewbox": f"{b.min_lon},{b.max_lat},{b.max_lon},{b.min_lat}"})
             except (httpx.HTTPError, ValueError) as exc:
@@ -219,8 +229,10 @@ class ReverseGeocoder:
                               "lat": round(float(f["lat"]), 6), "lon": round(float(f["lon"]), 6)}
                              for f in found if "lat" in f and "lon" in f]
             self._save(k)
-        seen, out = set(), []
-        for r in self.cache[k]:  # a long street comes back once per piece of road: one per address
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        results: list[dict[str, Any]] = self.cache[k]
+        for r in results:  # a long street comes back once per piece of road: one per address
             if r["address"] not in seen:
                 seen.add(r["address"])
                 out.append({**r, "inside": region.contains(r["lat"], r["lon"])})

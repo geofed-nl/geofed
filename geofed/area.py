@@ -10,9 +10,14 @@ from __future__ import annotations
 import copy
 import json
 import math
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 from .geo import Region
+
+if TYPE_CHECKING:
+    from .node import Node
 
 MAX_VERTICES = 100_000
 MAX_NAME = 120
@@ -22,17 +27,18 @@ class AreaError(ValueError):
     pass
 
 
-def _polygons(g: dict) -> list[list[list]]:
+def _polygons(g: Any) -> list[Any]:
     """Every polygon (a list of rings) in a Polygon, MultiPolygon, Feature or FeatureCollection."""
     if not isinstance(g, dict):
         raise AreaError("geen GeoJSON-object")
+    g = cast(dict[str, Any], g)
     t = g.get("type")
     if t == "FeatureCollection":
-        return [p for f in g.get("features") or [] for p in _polygons(f)]
+        return [p for f in g.get("features") or () for p in _polygons(f)]
     if t == "Feature":
         return _polygons(g.get("geometry") or {})
     if t == "GeometryCollection":
-        return [p for x in g.get("geometries") or [] for p in _polygons(x)]
+        return [p for x in g.get("geometries") or () for p in _polygons(x)]
     if t == "Polygon":
         return [g.get("coordinates")]
     if t == "MultiPolygon":
@@ -42,15 +48,15 @@ def _polygons(g: dict) -> list[list[list]]:
     raise AreaError(f"onbekend GeoJSON-type {t!r}")
 
 
-def _ring(ring) -> list[list[float]]:
+def _ring(ring: Any) -> list[list[float]]:
     if not isinstance(ring, list):
         raise AreaError("een ring moet een lijst met coördinaten zijn")
-    out = []
-    for pt in ring:
-        if not (isinstance(pt, (list, tuple)) and len(pt) >= 2
-                and all(isinstance(v, (int, float)) and math.isfinite(v) for v in pt[:2])):
+    out: list[list[float]] = []
+    for pt in cast(list[Any], ring):
+        xy = cast(Sequence[Any], pt)[:2] if isinstance(pt, (list, tuple)) else ()
+        if not (len(xy) == 2 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in xy)):
             raise AreaError(f"ongeldige coördinaat {pt!r}")
-        lon, lat = float(pt[0]), float(pt[1])
+        lon, lat = float(xy[0]), float(xy[1])
         if not (-180 <= lon <= 180 and -90 <= lat <= 90):
             raise AreaError(f"coördinaat buiten de wereld: {lon}, {lat} (verwacht lengtegraad, breedtegraad)")
         p = [round(lon, 7), round(lat, 7)]
@@ -63,7 +69,7 @@ def _ring(ring) -> list[list[float]]:
     return out
 
 
-def geometry_of(g: dict) -> dict:
+def geometry_of(g: dict[str, Any]) -> dict[str, Any]:
     """A clean Polygon or MultiPolygon from whatever GeoJSON was given."""
     polys = [[_ring(r) for r in poly] for poly in _polygons(g) if poly]
     if not polys:
@@ -79,21 +85,21 @@ def vertices(region: Region) -> int:
     return sum(len(r) - 1 for p in region.polygons for r in p)
 
 
-def name_of(geojson: dict) -> str:
-    feats = (geojson.get("features") if geojson.get("type") == "FeatureCollection"
-             else [geojson] if geojson.get("type") == "Feature" else [])
-    return next(((f.get("properties") or {}).get("name") for f in feats
-                 if (f.get("properties") or {}).get("name")), "")
+def name_of(geojson: dict[str, Any]) -> str:
+    feats: list[dict[str, Any]] = (geojson["features"] if geojson.get("type") == "FeatureCollection"
+                                   else [geojson] if geojson.get("type") == "Feature" else [])
+    return next((props["name"] for f in feats if (props := f.get("properties")) and props.get("name")), "")
 
 
-def properties_of(geojson: dict) -> dict:
-    feats = (geojson.get("features") if geojson.get("type") == "FeatureCollection"
-             else [geojson] if geojson.get("type") == "Feature" else [])
-    return copy.deepcopy(next((f.get("properties") for f in feats if f.get("properties")), {}) or {})
+def properties_of(geojson: dict[str, Any]) -> dict[str, Any]:
+    feats: list[dict[str, Any]] = (geojson["features"] if geojson.get("type") == "FeatureCollection"
+                                   else [geojson] if geojson.get("type") == "Feature" else [])
+    props: dict[str, Any] = next((p for f in feats if (p := f.get("properties"))), None) or {}
+    return copy.deepcopy(props)
 
 
 class AreaStore:
-    def __init__(self, node, path: str | None):
+    def __init__(self, node: Node, path: str | None):
         self.node = node
         self.path = Path(path) if path else None
         self.original = node.cfg.region
@@ -116,14 +122,14 @@ class AreaStore:
         self.node.cfg.region = region
         self.node.registry.me.set_region(region)  # a new version: gossip tells, the others fetch it
 
-    def info(self) -> dict:
+    def info(self) -> dict[str, Any]:
         r = self.node.cfg.region
         return {"name": name_of(r.geojson) or self.node.id, "original_name": name_of(self.original.geojson),
                 "configured": self.configured,
                 "custom": self.custom, "vertices": vertices(r), "polygons": len(r.polygons),
                 "geojson": r.geojson}
 
-    def update(self, geojson: dict | None = None, name: str | None = None) -> dict:
+    def update(self, geojson: dict[str, Any] | None = None, name: str | None = None) -> dict[str, Any]:
         current = self.node.cfg.region.geojson
         props = properties_of(current)
         if name is not None:
@@ -148,7 +154,7 @@ class AreaStore:
             tmp.replace(self.path)
         return self.info()
 
-    def reset(self) -> dict:
+    def reset(self) -> dict[str, Any]:
         """Back to GEOFED_REGION: outline and name."""
         self._apply(self.original)
         self.custom = False

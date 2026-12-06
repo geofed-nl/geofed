@@ -2,6 +2,9 @@
 between them without losing its documents."""
 import datetime as dt
 import random
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -14,11 +17,11 @@ TODAY = dt.date(2026, 12, 5)
 WORDS = ["kermis", "markt", "kerstmarkt", "adventszondag", "zondag", "koor", "fiets", "molen", "vught", "concert"]
 
 
-def corpus(n=1500, seed=4):
+def corpus(n: int = 1500, seed: int = 4) -> list[tuple[dict[str, Any], str]]:
     rnd = random.Random(seed)
-    out = []
+    out: list[tuple[dict[str, Any], str]] = []
     for i in range(n):
-        doc = {"id": f"d{i}", "title": " ".join(rnd.choices(WORDS, k=rnd.randrange(1, 4))),
+        doc: dict[str, Any] = {"id": f"d{i}", "title": " ".join(rnd.choices(WORDS, k=rnd.randrange(1, 4))),
                "body": " ".join(rnd.choices(WORDS, k=rnd.randrange(0, 30))),
                "url": f"https://v.example/{i}", "tags": rnd.choice([[], ["geo:pin"]])}
         r = rnd.random()
@@ -37,10 +40,10 @@ def corpus(n=1500, seed=4):
 
 
 @pytest.fixture(scope="module")
-def both():
+def both() -> tuple[LocalIndex, SqliteIndex]:
     mem, sql = LocalIndex(), SqliteIndex()
-    rnd = random.Random(9)
-    for ix in (mem, sql):
+    ixs: tuple[LocalIndex | SqliteIndex, ...] = (mem, sql)
+    for ix in ixs:
         for doc, owner in corpus():
             ix.put(doc, owner)
         for i in random.Random(1).sample(range(1500), 200):  # some go
@@ -49,14 +52,15 @@ def both():
     return mem, sql
 
 
-def same(a: list[dict], b: list[dict]):
-    key = lambda h: (-h["score"], h["id"])
+def same(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> None:
+    key: Callable[[dict[str, Any]], tuple[float, str]] = lambda h: (-h["score"], h["id"])
     assert sorted(a, key=key) == sorted(b, key=key)
 
 
-def test_statistics_counts_extent_and_variants_are_the_same(both):
+def test_statistics_counts_extent_and_variants_are_the_same(both: tuple[LocalIndex, SqliteIndex]) -> None:
     mem, sql = both
-    for owners in (None, {"vught"}, {"boxtel"}, {"vught", "boxtel"}):
+    owner_sets: list[set[str] | None] = [None, {"vught"}, {"boxtel"}, {"vught", "boxtel"}]
+    for owners in owner_sets:
         assert mem.stats(WORDS + ["nergens"], owners) == sql.stats(WORDS + ["nergens"], owners)
         assert mem.count(owners) == sql.count(owners)
         assert mem.variants(["adventzondag", "zondag", "markt", "kermsi", "concrt"], owners) == \
@@ -82,11 +86,12 @@ def test_statistics_counts_extent_and_variants_are_the_same(both):
     dict(terms=["molen"], kind="page"),
     dict(terms=[]),
 ])
-def test_searches_give_the_same_hits_and_scores(both, q):
+def test_searches_give_the_same_hits_and_scores(both: tuple[LocalIndex, SqliteIndex], q: dict[str, Any]) -> None:
     mem, sql = both
     q = dict(q)
     expand, explain = q.pop("expand", False), q.pop("explain", False)
-    for ix in (mem, sql):
+    ixs: tuple[LocalIndex | SqliteIndex, ...] = (mem, sql)
+    for ix in ixs:
         stats, groups = None, None
         if expand:
             variants = ix.variants(q["terms"], None)
@@ -101,17 +106,19 @@ def test_searches_give_the_same_hits_and_scores(both, q):
         assert all("_m" in h for h in b)
 
 
-def test_switching_backends_keeps_the_documents(tmp_path):
+def test_switching_backends_keeps_the_documents(tmp_path: Path) -> None:
     mem = open_index(str(tmp_path), "memory")
     for doc, owner in corpus(200):
         mem.put(doc, owner)
     mem.delete("d7")
+    assert isinstance(mem, LocalIndex) and mem._log is not None
     mem._log.close()
     sql = open_index(str(tmp_path), "sqlite")                  # takes the log over once
     assert (tmp_path / "docs.jsonl.imported").exists() and not (tmp_path / "docs.jsonl").exists()
     assert set(sql.docs) == set(mem.docs) and sql.stats(WORDS, None) == mem.stats(WORDS, None)
     sql.put({"id": "new", "title": "nieuw concert"}, "vught")
     assert set(open_index(str(tmp_path), "sqlite").docs) == set(mem.docs) | {"new"}  # it stays
+    assert isinstance(sql, SqliteIndex)
     sql._db().close()
     back = open_index(str(tmp_path), "memory")                 # and back
     assert set(back.docs) == set(mem.docs) | {"new"} and (tmp_path / "index.sqlite.imported").exists()
@@ -119,7 +126,7 @@ def test_switching_backends_keeps_the_documents(tmp_path):
         open_index(None, "elastic")
 
 
-def test_an_sqlite_index_from_before_sound_keys_is_filed_under_them(tmp_path):
+def test_an_sqlite_index_from_before_sound_keys_is_filed_under_them(tmp_path: Path) -> None:
     from geofed.index_sqlite import SqliteIndex
     ix = SqliteIndex(str(tmp_path))
     ix.put_many([{"id": f"w{i}", "title": "Kachel", "body": "kachel"} for i in range(3)], "vught")
@@ -131,7 +138,7 @@ def test_an_sqlite_index_from_before_sound_keys_is_filed_under_them(tmp_path):
     assert SqliteIndex(str(tmp_path)).variants(["kagel"], None) == {"kagel": {"kachel": "fuzzy"}}
 
 
-def test_an_sqlite_index_from_before_word_forms_is_indexed_again(tmp_path):
+def test_an_sqlite_index_from_before_word_forms_is_indexed_again(tmp_path: Path) -> None:
     from geofed.index_sqlite import SqliteIndex
     ix = SqliteIndex(str(tmp_path))
     ix.put_many([{"id": "m", "title": "Markten", "body": "markten"}], "vught")

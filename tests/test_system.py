@@ -3,18 +3,19 @@ import asyncio
 from pathlib import Path
 
 import httpx
+import pytest
 
-from geofed.node import Config, create_app
+from geofed.node import Config, Node, create_app
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_versions_storage_and_searches_for_the_operator_only(monkeypatch, tmp_path):
+def test_versions_storage_and_searches_for_the_operator_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_URL": "http://vught", "GEOFED_COMMIT": "abc1234def5678",
                  "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"), "GEOFED_DATA_DIR": str(tmp_path)}.items():
         monkeypatch.setenv(k, v)
     app = create_app(Config())
-    node = app.state.node
+    node: Node = app.state.node
 
     async def go():
         node.http = httpx.AsyncClient()

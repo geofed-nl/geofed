@@ -8,11 +8,13 @@ correction worse (raise them when it gets better)."""
 import asyncio
 import random
 from pathlib import Path
+from typing import Any
 
 import httpx
+import pytest
 
 from geofed.index import tokenize
-from geofed.node import Config, create_app
+from geofed.node import Config, Node, create_app
 
 CASES = Path(__file__).with_name("spelling_cases.txt")
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,7 +24,7 @@ NEIGHBOURS = {"band": 40, "kerst": 30, "parken": 3, "molens": 4, "koren": 2, "ba
 
 
 def cases() -> list[tuple[str, str]]:
-    out = []
+    out: list[tuple[str, str]] = []
     for line in CASES.read_text(encoding="utf-8").splitlines():
         line = line.split("#")[0].strip()
         if not line:
@@ -33,14 +35,15 @@ def cases() -> list[tuple[str, str]]:
     return out
 
 
-def corpus(pairs) -> list[dict]:
+def corpus(pairs: list[tuple[str, str]]) -> list[dict[str, Any]]:
     """The intended words on 20 to 49 pages each, a third of the misspellings on one page too
     (pages have typos), and a few more common neighbours of the correct words."""
     rnd = random.Random(4)
     df = {w: 20 + (i * 7) % 30 for i, w in enumerate(dict.fromkeys(i for _, i in pairs))}
     df.update(NEIGHBOURS)
     df.update({t: 1 for n, (t, i) in enumerate(pairs) if t != i and n % 3 == 0})
-    words, docs = [w for w, n in df.items() if n > 1], []  # other words on the page: no typos
+    words = [w for w, n in df.items() if n > 1]  # other words on the page: no typos
+    docs: list[dict[str, Any]] = []
     for w, n in df.items():
         for j in range(n):
             docs.append({"id": f"{w}-{j}", "title": w.capitalize(), "body": " ".join([w] + rnd.sample(words, 3)),
@@ -48,17 +51,17 @@ def corpus(pairs) -> list[dict]:
     return docs
 
 
-def test_spelling_precision_and_recall(monkeypatch, tmp_path):
+def test_spelling_precision_and_recall(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_URL": "http://vught", "GEOFED_RESULT_CACHE": "0",
                  "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"), "GEOFED_DATA_DIR": str(tmp_path)}.items():
         monkeypatch.setenv(k, v)
-    node = create_app(Config()).state.node
+    node: Node = create_app(Config()).state.node
     pairs = cases()
 
-    async def go():
+    async def go() -> list[tuple[str, str, str | None]]:
         node.http = httpx.AsyncClient()
         await node.ingest(corpus(pairs))
-        out = []
+        out: list[tuple[str, str, str | None]] = []
         for typo, intended in pairs:
             r = await node.search(typo, None, None, None, 500.0, 10, 5.0)
             out.append((typo, intended, (r["spelling"].get(tokenize(typo)[0]) or [None])[0]))

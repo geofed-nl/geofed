@@ -4,27 +4,30 @@ import json
 from pathlib import Path
 
 import httpx
+import pytest
+from fastapi import FastAPI
 
-from geofed.node import Config, create_app
+from geofed.node import Config, Node, create_app
 
 ROOT = Path(__file__).resolve().parent.parent
 VUGHT = json.loads((ROOT / "regions" / "vught.geojson").read_text())
 
 
 class Router(httpx.AsyncBaseTransport):
-    def __init__(self):
-        self.t = {}
+    def __init__(self) -> None:
+        self.t: dict[str, httpx.ASGITransport] = {}
 
-    def add(self, host, app):
+    def add(self, host: str, app: FastAPI) -> None:
         self.t[host] = httpx.ASGITransport(app=app)
 
-    async def handle_async_request(self, request):
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if request.url.host not in self.t:
             raise httpx.ConnectError("no such host", request=request)
         return await self.t[request.url.host].handle_async_request(request)
 
 
-def start(monkeypatch, tmp_path, router, nid, host, role, region=None, domain=None):
+def start(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, router: Router, nid: str | None, host: str, role: str,
+          region: str | None = None, domain: str | None = None) -> tuple[Node, httpx.AsyncClient]:
     env = {"GEOFED_URL": f"http://{host}", "GEOFED_ROLE": role, "GEOFED_DATA_DIR": str(tmp_path / host),
            "GEOFED_NODE_ID": nid or "", "GEOFED_REGION": region or "", "GEOFED_DOMAIN": domain or ""}
     for k, v in env.items():
@@ -33,12 +36,12 @@ def start(monkeypatch, tmp_path, router, nid, host, role, region=None, domain=No
         monkeypatch.delenv(k, raising=False)
     app = create_app(Config())
     router.add(host, app)
-    node = app.state.node
+    node: Node = app.state.node
     node.http = httpx.AsyncClient(transport=router)
     return node, httpx.AsyncClient(transport=router, base_url=f"http://{host}")
 
 
-async def gossip_round(*nodes):
+async def gossip_round(*nodes: Node) -> None:
     """What the gossip loop does each second, without the waiting."""
     for n in nodes:
         n.registry.tick()
@@ -52,7 +55,7 @@ async def gossip_round(*nodes):
                 n.children.admit_by_name()
 
 
-def test_a_new_node_waits_for_its_region(tmp_path, monkeypatch):
+def test_a_new_node_waits_for_its_region(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     router = Router()
     node, c = start(monkeypatch, tmp_path, router, "vught", "vught.test", "crawl")
 
@@ -80,7 +83,7 @@ def test_a_new_node_waits_for_its_region(tmp_path, monkeypatch):
     asyncio.run(go())
 
 
-def test_joining_an_aggregator(tmp_path, monkeypatch):
+def test_joining_an_aggregator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     router = Router()
     region = str(ROOT / "regions" / "vught.geojson")
     nb, nbc = start(monkeypatch, tmp_path, router, "noord-brabant", "nb.test", "aggregator",
@@ -89,7 +92,7 @@ def test_joining_an_aggregator(tmp_path, monkeypatch):
                     str(ROOT / "regions" / "nederland.geojson"))
     vu, vuc = start(monkeypatch, tmp_path, router, "vught", "vught.test", "crawl", region)
     # boxtel still says "gemeente", the crawl node's role before: read as "crawl"
-    other, oc = start(monkeypatch, tmp_path, router, "boxtel", "boxtel.test", "gemeente", region)
+    _, oc = start(monkeypatch, tmp_path, router, "boxtel", "boxtel.test", "gemeente", region)
 
     async def go():
         # nothing can hang under a crawl node
@@ -133,10 +136,10 @@ def test_joining_an_aggregator(tmp_path, monkeypatch):
     asyncio.run(go())
 
 
-def test_under_a_domain_the_name_is_the_permission(tmp_path, monkeypatch):
+def test_under_a_domain_the_name_is_the_permission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     router = Router()
     d = "geofed.test"
-    nb, nbc = start(monkeypatch, tmp_path, router, None, f"noord-brabant.{d}", "aggregator",
+    nb, _ = start(monkeypatch, tmp_path, router, None, f"noord-brabant.{d}", "aggregator",
                     str(ROOT / "regions" / "noord-brabant.geojson"), domain=d)
     vu, vuc = start(monkeypatch, tmp_path, router, None, f"vught.noord-brabant.{d}", "crawl",
                     str(ROOT / "regions" / "vught.geojson"), domain=d)
@@ -153,7 +156,7 @@ def test_under_a_domain_the_name_is_the_permission(tmp_path, monkeypatch):
     asyncio.run(go())
 
 
-def test_a_restarted_node_is_believed_again(tmp_path, monkeypatch):
+def test_a_restarted_node_is_believed_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """After a restart a node's heartbeat must beat the one its peers remember."""
     router = Router()
     nb, _ = start(monkeypatch, tmp_path, router, "noord-brabant", "nb.test", "aggregator",

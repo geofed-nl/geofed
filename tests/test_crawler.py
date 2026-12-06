@@ -3,11 +3,15 @@ import asyncio
 import datetime as dt
 import json
 import time
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 import httpx
 
-from geofed.crawler.crawl import Crawler
+from geofed.crawler.crawl import Crawler, CrawlStats
 from geofed.crawler.discover import SiteSeed, merge_seeds
 from geofed.crawler.extract import extract, normalize_url
 from geofed.crawler.geoparse import Gazetteer
@@ -15,12 +19,12 @@ from geofed.federation import Peer, Registry
 from geofed.geo import Region
 
 ROOT = Path(__file__).resolve().parent.parent
-CFG = json.loads((ROOT / "crawl" / "vught.json").read_text())
+CFG: dict[str, Any] = json.loads((ROOT / "crawl" / "vught.json").read_text())
 VUGHT = Region(json.loads((ROOT / "regions" / "vught.geojson").read_text()))
 BOSCH = Region(json.loads((ROOT / "regions" / "s-hertogenbosch.geojson").read_text()))
 
 
-def html(title, body, links=(), extra_head=""):
+def html(title: str, body: str, links: Iterable[str] = (), extra_head: str = "") -> str:
     a = "".join(f'<a href="{l}">{l}</a>' for l in links)
     return f"<html lang='nl'><head><title>{title}</title>{extra_head}</head><body><p>{body}</p>{a}</body></html>"
 
@@ -74,15 +78,15 @@ def handler(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, text=body, headers={"content-type": ctype})
 
 
-def run_crawl():
-    cfg = json.loads(json.dumps(CFG))
+def run_crawl() -> tuple[dict[str, dict[str, Any]], Crawler, CrawlStats]:
+    cfg: dict[str, Any] = json.loads(json.dumps(CFG))
     cfg["crawl"].update(per_host_delay_s=0, concurrency=4)
-    docs = []
+    docs: list[dict[str, Any]] = []
 
-    async def sink(batch):
+    async def sink(batch: list[dict[str, Any]]) -> None:
         docs.extend(batch)
 
-    async def go():
+    async def go() -> tuple[Crawler, CrawlStats]:
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
         crawler = Crawler(cfg, Gazetteer(cfg["gazetteer"], VUGHT), sink, client)
         seeds = [
@@ -98,7 +102,7 @@ def run_crawl():
     return {d["url"]: d for d in docs}, crawler, stats
 
 
-def test_focused_crawl():
+def test_focused_crawl() -> None:
     docs, crawler, stats = run_crawl()
     urls = set(docs)
     # local site: all pages, robots respected, social media skipped
@@ -117,7 +121,7 @@ def test_focused_crawl():
     assert not any("winkel-denbosch" in u for u in urls)
 
 
-def test_placement():
+def test_placement() -> None:
     docs, _, _ = run_crawl()
     bakker = docs["https://bakker.example/"]
     assert "geo:jsonld" in bakker["tags"] and "Helvoirt" in bakker["tags"]
@@ -127,7 +131,7 @@ def test_placement():
         assert VUGHT.contains(d["location"]["lat"], d["location"]["lon"]), d["url"]
 
 
-def test_extract_and_normalize():
+def test_extract_and_normalize() -> None:
     p = extract(html("T", "Adres: 5268AB Helvoirt", ["/a#x", "/b?utm_source=x&id=1", "/c.pdf"],
                      '<meta name="geo.position" content="51.65;5.29">'), "https://x.example/")
     assert p.links == ["https://x.example/a", "https://x.example/b?id=1"]
@@ -135,26 +139,28 @@ def test_extract_and_normalize():
     assert normalize_url("HTTPS://WWW.X.EXAMPLE:443/") == "https://www.x.example/"
 
 
-def test_merge_seeds_prefers_coordinates():
+def test_merge_seeds_prefers_coordinates() -> None:
     m = merge_seeds([SiteSeed("https://a.example", source="wikidata"),
                      SiteSeed("a.example/", lat=51.65, lon=5.29, source="osm", categories=["shop=bakery"])])
     assert len(m) == 1 and m[0].point == (51.65, 5.29) and m[0].categories == ["shop=bakery"]
 
 
-def test_writes_go_to_crawl_nodes_only():
+def test_writes_go_to_crawl_nodes_only() -> None:
     nb = Peer("noord-brabant", "http://nb", Region(json.loads((ROOT / "regions" / "noord-brabant.geojson").read_text())),
               children=["vught", "s-hertogenbosch"])
     reg = Registry(nb, fail_after=0.3)
     reg.merge([Peer("vught", "http://v", VUGHT, heartbeat=1).to_dict(),
                Peer("s-hertogenbosch", "http://b", BOSCH, heartbeat=1).to_dict()])
-    assert reg.owner_for_point(51.65, 5.29).id == "vught"
-    assert reg.owner_for_point(51.70, 5.31).id == "s-hertogenbosch"
+    vught, bosch = reg.owner_for_point(51.65, 5.29), reg.owner_for_point(51.70, 5.31)
+    assert vught is not None and vught.id == "vught"
+    assert bosch is not None and bosch.id == "s-hertogenbosch"
     assert reg.owner_for_point(51.44, 5.47) is None              # Eindhoven: no crawl node, the province never stores
     assert reg.leaves_under(nb) == ["vught", "s-hertogenbosch"]
     time.sleep(0.35)
-    assert reg.owner_for_point(51.65, 5.29).id == "vught"       # a crawl node that is down still owns its area
+    down = reg.owner_for_point(51.65, 5.29)
+    assert down is not None and down.id == "vught"              # a crawl node that is down still owns its area
 
-def test_the_kept_junk_verdicts_match_working_them_out_afresh():
+def test_the_kept_junk_verdicts_match_working_them_out_afresh() -> None:
     """is_junk and _in_junk are worked out once per element; they must say what the plain
     definitions say, for every element (nested junk, a header inside an article, hidden parts)."""
     from geofed.crawler import content as C
@@ -174,14 +180,14 @@ def test_the_kept_junk_verdicts_match_working_them_out_afresh():
     assert C.main_content(C.parse(html)).text.startswith("Titel")
 
 
-def test_websites_are_crawled_side_by_side_each_at_its_own_pace():
+def test_websites_are_crawled_side_by_side_each_at_its_own_pace() -> None:
     """Mercator-style frontier: with N websites and N workers, about N pages per delay, while
     each website still gets one request at a time, spaced by its delay or its Crawl-delay."""
     delay, pages = 0.15, 6
     hosts = [f"site{i}.example" for i in range(4)]
     started: dict[str, list[float]] = {h: [] for h in hosts}
     active: dict[str, int] = {h: 0 for h in hosts}
-    overlap = []
+    overlap: list[bool] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
         h = request.url.host
@@ -199,11 +205,11 @@ def test_websites_are_crawled_side_by_side_each_at_its_own_pace():
         return httpx.Response(200, text=html(f"{h} {request.url.path}", "Vught " * 20, links),
                               headers={"content-type": "text/html"})
 
-    cfg = json.loads(json.dumps(CFG))
+    cfg: dict[str, Any] = json.loads(json.dumps(CFG))
     cfg["crawl"].update(per_host_delay_s=delay, concurrency=len(hosts), max_sites=len(hosts))
 
-    async def go():
-        async def sink(batch):
+    async def go() -> float:
+        async def sink(batch: list[dict[str, Any]]) -> None:
             pass
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         crawler = Crawler(cfg, Gazetteer(cfg["gazetteer"], VUGHT), sink, client)
@@ -223,7 +229,7 @@ def test_websites_are_crawled_side_by_side_each_at_its_own_pace():
     assert fast < pages * delay + 0.35, fast
 
 
-def test_a_crawl_delay_with_a_fraction_is_read():
+def test_a_crawl_delay_with_a_fraction_is_read() -> None:
     from geofed.crawler.crawl import _decimal_crawl_delay
     robots = """# example
 User-agent: Googlebot
@@ -243,13 +249,13 @@ Crawl-delay: 0.5
     assert _decimal_crawl_delay("User-agent: *\nCrawl-delay: soon\n", "geofed-crawler/0.1") is None
 
 
-def test_a_local_websites_sitemap_finds_pages_and_spares_requests_for_unchanged_ones():
+def test_a_local_websites_sitemap_finds_pages_and_spares_requests_for_unchanged_ones() -> None:
     from geofed.crawler.state import CrawlState
     lastmod = {"/": "2026-12-01", "/vereniging": "2026-11-20T10:00:00+01:00",
                "/geschiedenis": "2026-10-01T08:00:00Z", "/verborgen": "2026-11-02"}
-    asked = []
+    asked: list[str] = []
 
-    def sitemap(paths):
+    def sitemap(paths: list[str]) -> str:
         urls = "".join(f"<url><loc>https://club.example{p}</loc><lastmod>{lastmod[p]}</lastmod></url>" for p in paths)
         return f'<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>'
 
@@ -277,12 +283,12 @@ def test_a_local_websites_sitemap_finds_pages_and_spares_requests_for_unchanged_
             return httpx.Response(200, text=pages[path], headers={"content-type": "text/html"})
         return httpx.Response(404)
 
-    cfg = json.loads(json.dumps(CFG))
+    cfg: dict[str, Any] = json.loads(json.dumps(CFG))
     cfg["crawl"].update(per_host_delay_s=0, concurrency=2)
     state = CrawlState()
 
-    def crawl():
-        async def sink(batch):
+    def crawl() -> tuple[CrawlStats, list[str]]:
+        async def sink(batch: list[dict[str, Any]]) -> None:
             pass
         asked.clear()
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -308,7 +314,7 @@ def test_a_local_websites_sitemap_finds_pages_and_spares_requests_for_unchanged_
     assert "/vereniging" in pages and "/geschiedenis" not in pages  # the changed page at once
 
 
-def test_lastmod_in_a_sitemap_is_read_as_a_moment():
+def test_lastmod_in_a_sitemap_is_read_as_a_moment() -> None:
     from geofed.crawler.crawl import _lastmod
     end_of_day = dt.datetime(2026, 12, 6, tzinfo=dt.timezone.utc).timestamp()
     assert _lastmod("2026-12-05") == end_of_day                    # a date: the end of that day
@@ -317,10 +323,10 @@ def test_lastmod_in_a_sitemap_is_read_as_a_moment():
     assert _lastmod("gisteren") is None and _lastmod(None) is None
 
 
-def test_robots_txt_is_kept_for_a_day_and_then_asked_again_conditionally():
+def test_robots_txt_is_kept_for_a_day_and_then_asked_again_conditionally() -> None:
     from geofed.crawler.state import CrawlState
-    robots = {"text": "User-agent: *\nDisallow: /privé\n", "etag": '"r1"', "status": 200}
-    asked = []
+    robots: dict[str, Any] = {"text": "User-agent: *\nDisallow: /privé\n", "etag": '"r1"', "status": 200}
+    asked: list[tuple[str, str | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         asked.append((request.url.path, request.headers.get("if-none-match")))
@@ -335,12 +341,12 @@ def test_robots_txt_is_kept_for_a_day_and_then_asked_again_conditionally():
         return httpx.Response(200, headers={"content-type": "text/html"},
                               text=html("Club Vught", "In Vught. " * 20, ["/privé", "/open"]))
 
-    cfg = json.loads(json.dumps(CFG))
+    cfg: dict[str, Any] = json.loads(json.dumps(CFG))
     cfg["crawl"].update(per_host_delay_s=0)
     state = CrawlState()
 
-    def crawl():
-        async def sink(batch):
+    def crawl() -> tuple[CrawlStats, list[str]]:
+        async def sink(batch: list[dict[str, Any]]) -> None:
             pass
         asked.clear()
         crawler = Crawler(cfg, Gazetteer(cfg["gazetteer"], VUGHT), sink,
@@ -370,23 +376,26 @@ def test_robots_txt_is_kept_for_a_day_and_then_asked_again_conditionally():
     assert "https://club.example" not in state.robots
 
 
-def test_the_crawler_client_uses_http2_and_limits_its_connections(monkeypatch):
+def test_the_crawler_client_uses_http2_and_limits_its_connections(monkeypatch: pytest.MonkeyPatch) -> None:
     import geofed.crawler.crawl as crawl_module
-    made = {}
-    monkeypatch.setattr(crawl_module.httpx, "AsyncClient", lambda **kw: made.update(kw) or kw)
+    made: dict[str, Any] = {}
+
+    def client(**kw: Any) -> dict[str, Any]:
+        return made.update(kw) or kw
+    monkeypatch.setattr(crawl_module.httpx, "AsyncClient", client)
     crawl_module.crawl_client({"timeout_s": 15, "user_agent": "geofed-crawler/0.1", "concurrency": 4})
     assert made["http2"] is True and made["limits"].max_connections == 16
     crawl_module.crawl_client({"timeout_s": 15, "user_agent": "x", "concurrency": 2, "http2": False})
     assert made["http2"] is False and made["limits"].max_keepalive_connections == 4
 
 
-def test_why_a_request_failed():
+def test_why_a_request_failed() -> None:
     import socket
     import ssl
     from geofed.crawler.crawl import failure_of, other_name
     req = httpx.Request("GET", "https://x.example/")
 
-    def chained(cause, msg="x"):
+    def chained(cause: BaseException, msg: str = "x") -> httpx.ConnectError:
         try:
             raise httpx.ConnectError(msg, request=req) from cause
         except httpx.ConnectError as e:

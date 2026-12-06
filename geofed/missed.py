@@ -9,6 +9,8 @@ than KEEP_DAYS are dropped. Stored in the node database (missed, missed_next in 
 from __future__ import annotations
 
 import datetime as dt
+import sqlite3
+from typing import Any
 
 from .index import tokenize
 from .nodedb import NodeDB
@@ -40,7 +42,7 @@ class MissedLog:
         self._pruned = day
         cutoff = ((today or dt.date.today()) - dt.timedelta(days=KEEP_DAYS - 1)).isoformat()
 
-        def write(db):
+        def write(db: sqlite3.Connection) -> None:
             if prune:
                 db.execute("DELETE FROM missed WHERE day < ?", (cutoff,))
                 db.execute("DELETE FROM missed_next WHERE day < ?", (cutoff,))
@@ -56,17 +58,17 @@ class MissedLog:
                            "n = n + 1", (day, before, query))
         self.db.write(write)
 
-    def top(self, days: int = KEEP_DAYS, limit: int = 100, today: dt.date | None = None) -> dict:
+    def top(self, days: int = KEEP_DAYS, limit: int = 100, today: dt.date | None = None) -> dict[str, Any]:
         """The missed searches of the last days, those that found nothing most often first,
         each with what people searched next."""
         since = ((today or dt.date.today()) - dt.timedelta(days=days - 1)).isoformat()
 
-        def read(db):
-            rows = db.execute("SELECT query, sum(n), sum(zero) FROM missed WHERE day >= ? GROUP BY query "
+        def read(db: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows: list[tuple[str, int, int]] = db.execute("SELECT query, sum(n), sum(zero) FROM missed WHERE day >= ? GROUP BY query "
                               "ORDER BY sum(zero) DESC, sum(n) DESC, query LIMIT ?", (since, limit)).fetchall()
-            out = []
+            out: list[dict[str, Any]] = []
             for query, n, zero in rows:
-                nxt = db.execute("SELECT next, sum(n) FROM missed_next WHERE day >= ? AND query = ? GROUP BY next "
+                nxt: list[tuple[str, int]] = db.execute("SELECT next, sum(n) FROM missed_next WHERE day >= ? AND query = ? GROUP BY next "
                                  "ORDER BY sum(n) DESC, next LIMIT 5", (since, query)).fetchall()
                 out.append({"query": query, "searches": n, "zero": zero,
                             "next": [{"query": q, "times": t} for q, t in nxt]})

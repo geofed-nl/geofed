@@ -3,10 +3,15 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from ..geo import Region
 from .extract import Page
+
+if TYPE_CHECKING:
+    from ..places import Matcher
 
 
 @dataclass
@@ -19,17 +24,25 @@ class Placement:
     in_region_evidence: bool  # postcode or coordinates inside the region
 
 
+class Placer(Protocol):
+    """What the crawler places pages with: a Gazetteer or one of the placers below."""
+
+    def point_ok(self, lat: float, lon: float) -> bool: ...
+
+    def place(self, page: Page, site_point: tuple[float, float] | None = None) -> Placement: ...
+
+
 class Gazetteer:
-    def __init__(self, cfg: dict, region: Region):
+    def __init__(self, cfg: dict[str, Any], region: Region):
         self.region = region
         # a place without coordinates (None) is recognised by name, but gives no position
         self.places: dict[str, tuple[float, float] | None] = {
-            k: tuple(v) if v else None for k, v in cfg["places"].items()}
+            k: cast("tuple[float, float]", tuple(v)) if v else None for k, v in cfg["places"].items()}
         self.postcodes: dict[str, str] = cfg.get("postcodes", {})
-        names = list(self.places) + cfg.get("aliases", [])
+        names: list[str] = list(self.places) + cfg.get("aliases", [])
         self._names = re.compile(r"\b(" + "|".join(re.escape(n) for n in
                                                     sorted(names, key=len, reverse=True)) + r")\b", re.I)
-        self._alias_to_place = {}
+        self._alias_to_place: dict[str, str] = {}
         for n in names:
             self._alias_to_place[n.lower()] = next(
                 (p for p in self.places if p.lower() in n.lower()), next(iter(self.places)))
@@ -50,6 +63,9 @@ class Gazetteer:
                      + 3 * min(len(pcs), 3) + 5 * bool(geo_in))
         evidence = bool(pcs or geo_in)
 
+        lat: float | None
+        lon: float | None
+        place: str | None
         if geo_in:
             (lat, lon), how = geo_in[0], "jsonld"
             place = (pc_places or mentions or Counter([None])).most_common(1)[0][0]
@@ -59,7 +75,7 @@ class Gazetteer:
             evidence = True
         elif pc_places:
             place = pc_places.most_common(1)[0][0]
-            (lat, lon), how = self.places[place], "postcode"
+            (lat, lon), how = self.places[place] or (None, None), "postcode"
         elif mentions:
             place = mentions.most_common(1)[0][0]
             (lat, lon), how = self.places[place] or (None, None), "place"
@@ -75,7 +91,7 @@ class PinnedPlacer:
     region, else to the site's pin, else to the site's own address (found on its
     first page). Without any of those it gets no position: it is about the whole area."""
 
-    def __init__(self, pin: tuple[float, float] | None, owns):
+    def __init__(self, pin: tuple[float, float] | None, owns: Callable[[float, float], bool]):
         self.pin = pin
         self.owns = owns  # (lat, lon) -> bool: is this point owned by the target region?
 
@@ -98,7 +114,7 @@ class PlaceListPlacer:
     the place list (places.py). It is placed at region level, about the whole area;
     events keep their own venue (point_ok) if it lies in the region."""
 
-    def __init__(self, matcher, owns):
+    def __init__(self, matcher: Matcher, owns: Callable[[float, float], bool]):
         self.matcher = matcher
         self.owns = owns
 

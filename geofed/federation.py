@@ -26,7 +26,9 @@ import hashlib
 import json
 import random
 import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from typing import Any
 
 from .geo import BBox, Region
 
@@ -52,7 +54,7 @@ class Peer:
     updated_at: float = 0.0  # local monotonic time the heartbeat last increased
     extent: BBox | None = None  # bbox of the data the peer actually holds
     doc_count: int = 0
-    children: list[str] = field(default_factory=list)  # aggregators: ids of the regions below
+    children: list[str] = field(default_factory=list[str])  # aggregators: ids of the regions below
     role: str = ""  # "crawl" (holds an index) or "aggregator"; "" = infer from children
     parent: str = ""  # the address of the aggregator this node asked to join ("" = none)
     region_v: str = ""  # the version of the peer's current outline (as gossip says)
@@ -64,7 +66,7 @@ class Peer:
     # over a restart; (0, 0) = not known. Result caches use it (see Node.search)
     index_v: tuple[int, int] = (0, 0)
 
-    def newer_index(self, v) -> bool:
+    def newer_index(self, v: Iterable[int] | None) -> bool:
         """Take an index version from gossip or a push, if it is newer than the one known."""
         v = tuple(v or (0, 0))
         if len(v) == 2 and v > self.index_v:
@@ -94,12 +96,12 @@ class Peer:
     def name(self) -> str:
         """The region's display name, from its GeoJSON (falls back to the id)."""
         g = self.region.geojson or {}
-        feats = g.get("features") or [g]
-        own = next((f.get("properties", {}).get("name") for f in feats
-                    if (f.get("properties") or {}).get("name")), None)
+        feats: list[dict[str, Any]] = g.get("features") or [g]
+        own: str | None = next((props["name"] for f in feats
+                                if (props := f.get("properties")) and props.get("name")), None)
         return (own if own and not self.outdated else None) or self.label or own or self.id
 
-    def to_digest(self) -> dict:
+    def to_digest(self) -> dict[str, Any]:
         """What gossip carries: everything but the outline, whose size has no bound."""
         return {"id": self.id, "url": self.url, "heartbeat": self.heartbeat, "doc_count": self.doc_count,
                 "extent": self.extent.to_list() if self.extent else None,
@@ -107,7 +109,7 @@ class Peer:
                 "name": self.name, "region_v": self.region_v, "bbox": self.region.bbox.to_list(),
                 "index_v": list(self.index_v)}
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {**self.to_digest(), "region": self.region.geojson}
 
     def covers(self, b: BBox) -> bool:
@@ -115,7 +117,7 @@ class Peer:
         return self.region.intersects_bbox(b) or bool(self.extent and self.extent.intersects(b))
 
 
-def region_version(geojson: dict | None) -> str:
+def region_version(geojson: dict[str, Any] | None) -> str:
     """A short hash of an outline: it changes when the outline (or its name) does."""
     raw = json.dumps(geojson, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
@@ -131,9 +133,9 @@ class Registry:
         self.me.heartbeat = max(self.me.heartbeat, time.time_ns() // 1_000_000)
         self.peers: dict[str, Peer] = {me.id: me}
         self.fail_after = fail_after
-        self.accept = lambda entry: True  # which gossip to believe (see domain.py)
+        self.accept: Callable[[dict[str, Any]], bool] = lambda entry: True  # which gossip to believe (see domain.py)
         # which nodes the node at viewer (None: this one) keeps track of (see domain.py)
-        self.scope = lambda url, viewer=None: True
+        self.scope: Callable[[str, str | None], bool] = lambda url, viewer=None: True
         self.hidden = False  # a node that is not set up yet keeps itself out of gossip
 
     # ---- membership ---------------------------------------------------
@@ -141,12 +143,12 @@ class Registry:
         self.me.heartbeat += 1
         self.me.updated_at = time.monotonic()
 
-    def merge(self, entries: list[dict], source: str = "") -> None:
+    def merge(self, entries: list[dict[str, Any]], source: str = "") -> None:
         """Gossip from a node at source: digests (an outline's version and bbox), or full entries
         with the outline itself (older nodes, tests)."""
         now = time.monotonic()
         for e in entries:
-            if e["id"] == self.me.id or not self.accept(e) or not self.scope(e.get("url") or ""):
+            if e["id"] == self.me.id or not self.accept(e) or not self.scope(e.get("url") or "", None):
                 continue
             p = self.peers.get(e["id"])
             if p is None:
@@ -181,7 +183,7 @@ class Registry:
     def alive(self) -> list[Peer]:
         return [p for p in self.peers.values() if self.is_alive(p)]
 
-    def snapshot(self, to: str | None = None) -> list[dict]:
+    def snapshot(self, to: str | None = None) -> list[dict[str, Any]]:
         """What this node gossips: a digest of every peer it knows, or of those the node at
         `to` keeps track of (so the root does not send the whole country to every province)."""
         return [p.to_digest() for p in self.peers.values()
@@ -203,13 +205,13 @@ class Registry:
     def leaves_under(self, p: Peer, _seen: set[str] | None = None) -> list[str]:
         """Ids of the crawl nodes in p's subtree (p itself if it is one). Unknown children
         are skipped; a cycle in the configuration cannot loop forever."""
-        seen = _seen if _seen is not None else set()
+        seen: set[str] = _seen if _seen is not None else set()
         if p.id in seen:
             return []
         seen.add(p.id)
         if p.is_leaf:
             return [p.id]
-        out = []
+        out: list[str] = []
         for c in p.children:
             if c in self.peers:
                 out += self.leaves_under(self.peers[c], seen)

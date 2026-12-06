@@ -2,10 +2,14 @@
 import asyncio
 import json
 from pathlib import Path
+from collections.abc import Callable, Coroutine
+from typing import Any, NoReturn
 
 import httpx
 import pytest
 
+from geofed.geo import Region
+from geofed.index import Doc
 from geofed.node import Config, Node
 from geofed.sites import SiteEdit, SiteError, SiteIn, SiteManager
 
@@ -32,7 +36,7 @@ def handler(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.fixture
-def node(tmp_path, monkeypatch):
+def node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Node:
     monkeypatch.setenv("GEOFED_NODE_ID", "vught")
     monkeypatch.setenv("GEOFED_REGION", str(ROOT / "regions" / "vught.geojson"))
     monkeypatch.setenv("GEOFED_DATA_DIR", str(tmp_path))
@@ -43,12 +47,12 @@ def node(tmp_path, monkeypatch):
     return n
 
 
-def docs_of(node):
+def docs_of(node: Node) -> dict[str, Doc]:
     return {d.data["url"]: d for d in node.index.docs.values()}
 
 
-def test_a_local_site_without_a_known_position_is_about_the_whole_region(node):
-    async def go():
+def test_a_local_site_without_a_known_position_is_about_the_whole_region(node: Node) -> None:
+    async def go() -> dict[str, Any]:
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url="www.vught.example", name="Vught.nu"))
         await node.sites.tasks[s["id"]]
@@ -69,8 +73,8 @@ def test_a_local_site_without_a_known_position_is_about_the_whole_region(node):
     assert len(site["doc_ids"]) == 3
 
 
-def test_validation_recrawl_and_remove(node):
-    async def go():
+def test_validation_recrawl_and_remove(node: Node) -> None:
+    async def go() -> None:
         node.http = httpx.AsyncClient()
         with pytest.raises(SiteError, match="outside the region"):
             node.sites.add(SiteIn(url="https://x.example/", lat=52.37, lon=4.9))  # Amsterdam
@@ -107,7 +111,7 @@ def test_validation_recrawl_and_remove(node):
     asyncio.run(go())
 
 
-def test_one_list_config_seeds_crawled_sites_and_hand_added_alike(tmp_path, monkeypatch):
+def test_one_list_config_seeds_crawled_sites_and_hand_added_alike(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = tmp_path / "vught.json"
     cfg.write_text(json.dumps({"name": "vught", "region_file": str(ROOT / "regions" / "vught.geojson"),
                                "seeds": [{"url": "https://www.vught.example/", "local": True, "note": "gemeente"},
@@ -127,7 +131,7 @@ def test_one_list_config_seeds_crawled_sites_and_hand_added_alike(tmp_path, monk
     assert not seeds["https://nieuws.example/"]["local"] and seeds["https://nieuws.example/"]["max_pages"] == 5
     assert all("source" not in s for s in seeds.values())
 
-    async def go():
+    async def go() -> None:
         # documents from the command-line crawler, for a website not in the list, join the same list
         club = [{"id": f"c{i}", "title": f"Club {i}", "url": f"https://www.club.example/p{i}",
                  "tags": ["club.example", "local-site"], "location": {"lat": 51.65, "lon": 5.3}} for i in range(3)]
@@ -172,14 +176,14 @@ def test_one_list_config_seeds_crawled_sites_and_hand_added_alike(tmp_path, monk
     asyncio.run(go())
 
 
-def test_a_site_that_refuses_the_crawler_says_so(node):
+def test_a_site_that_refuses_the_crawler_says_so(node: Node) -> None:
     """A firewall answering 403 to everything is reported as such, not as a robots.txt rule."""
-    def refuse(request):
+    def refuse(request: httpx.Request) -> httpx.Response:
         return httpx.Response(403, text="<html><body>The request is blocked.</body></html>")
 
     node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(refuse))
 
-    async def go():
+    async def go() -> dict[str, Any]:
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url="www.vught.example"))
         await node.sites.tasks[s["id"]]
@@ -200,7 +204,7 @@ WEB = {  # a regional site linking out to two other websites
 }
 
 
-def web(request):
+def web(request: httpx.Request) -> httpx.Response:
     if request.url.path == "/robots.txt":
         return httpx.Response(404)
     if request.url.host == "www.vught.example":
@@ -209,10 +213,10 @@ def web(request):
     return httpx.Response(200, text=body, headers={"content-type": "text/html"}) if body else httpx.Response(404)
 
 
-def test_ticked_stays_on_the_website(node):
+def test_ticked_stays_on_the_website(node: Node) -> None:
     node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(web))
 
-    async def go():
+    async def go() -> dict[str, Any]:
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url="regio.example"))  # ticked: the default
         await node.sites.tasks[s["id"]]
@@ -230,17 +234,17 @@ ADDR = {  # a website whose home page says where it is
 }
 
 
-def addr(request):
+def addr(request: httpx.Request) -> httpx.Response:
     if request.url.path == "/robots.txt":
         return httpx.Response(404)
     body = ADDR.get(request.url.path)
     return httpx.Response(200, text=body, headers={"content-type": "text/html"}) if body else httpx.Response(404)
 
 
-def test_a_position_comes_only_from_a_pin_or_the_websites_own_address(node):
+def test_a_position_comes_only_from_a_pin_or_the_websites_own_address(node: Node) -> None:
     node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(addr))
 
-    async def go():
+    async def go() -> None:
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url="bakker.example"))
         await node.sites.tasks[s["id"]]
@@ -261,11 +265,11 @@ def test_a_position_comes_only_from_a_pin_or_the_websites_own_address(node):
     asyncio.run(go())
 
 
-def test_pages_about_the_whole_region_pass_an_area_filter_that_meets_it(node):
+def test_pages_about_the_whole_region_pass_an_area_filter_that_meets_it(node: Node) -> None:
     from geofed.node import InternalQuery
     node.index.put({"id": "a", "title": "Kermis", "body": "kermis", "location": None, "tags": ["geo:area"]}, "vught")
 
-    async def go():
+    async def go() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         inside = await node.tree_search(InternalQuery(terms=["kermis"], bbox=[5.2, 51.6, 5.4, 51.7]))
         elsewhere = await node.tree_search(InternalQuery(terms=["kermis"], bbox=[4.8, 52.3, 4.95, 52.4]))
         return inside["hits"], elsewhere["hits"]
@@ -274,29 +278,31 @@ def test_pages_about_the_whole_region_pass_an_area_filter_that_meets_it(node):
     assert [h["area"] for h in inside] == ["vught"] and elsewhere == []
 
 
-def test_old_pages_put_at_the_centre_become_about_the_whole_region(tmp_path, monkeypatch):
+def test_old_pages_put_at_the_centre_become_about_the_whole_region(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"),
                  "GEOFED_DATA_DIR": str(tmp_path)}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("GEOFED_CRAWL_CONFIG", raising=False)
     n = Node(Config())
+    sites_file = n.cfg.sites_file
+    assert sites_file is not None
     c = n.cfg.region.centroid()
     n.index.put({"id": "p", "title": "x", "url": "https://oud.example/", "tags": ["oud.example", "geo:pin"],
                  "location": {"lat": c[0], "lon": c[1]}}, "vught")
     n.index.put({"id": "q", "title": "y", "url": "https://oud.example/q", "tags": ["oud.example", "geo:jsonld"],
                  "location": {"lat": 51.6317, "lon": 5.2306}}, "vught")
     # a sites.json from before, with an unpinned entry at the centre
-    Path(n.cfg.sites_file).write_text(json.dumps({"sites": [{
+    Path(sites_file).write_text(json.dumps({"sites": [{
         "id": "s1", "url": "https://oud.example/", "host": "oud.example", "name": "", "local": True,
         "lat": c[0], "lon": c[1], "pinned": False, "located": True, "max_pages": None, "scope": None,
         "added": 0, "state": "done", "doc_ids": ["p", "q"]}], "excluded": [], "config_imported": True}))
-    n.sites = SiteManager(n, n.cfg.sites_file)
+    n.sites = SiteManager(n, sites_file)
     n.sites.sync()
     assert n.index.docs["p"].data["location"] is None and "geo:area" in n.index.docs["p"].data["tags"]
     assert n.index.docs["q"].lat == 51.6317                   # its own coordinates stay
     assert n.sites.get("s1")["lat"] is None                   # one page with coordinates is not the address
     assert n.sites.stored()["area_version"] == 1
-    assert (Path(n.cfg.sites_file).parent / "sites.json.imported").exists()   # taken over once
+    assert (Path(sites_file).parent / "sites.json.imported").exists()   # taken over once
 
 
 FOUND = {
@@ -310,23 +316,23 @@ FOUND = {
 SPOTS = {"Taalstraat 1, 5261 BD Vught": (51.6603, 5.2997), "Markt 3, 5261 EH Vught": (51.6558, 5.2936)}
 
 
-def found(request):
+def found(request: httpx.Request) -> httpx.Response:
     if request.url.path == "/robots.txt":
         return httpx.Response(404)
     body = FOUND.get(request.url.path)
     return httpx.Response(200, text=body, headers={"content-type": "text/html"}) if body else httpx.Response(404)
 
 
-def test_an_address_found_while_crawling_gives_the_location(node):
+def test_an_address_found_while_crawling_gives_the_location(node: Node) -> None:
     node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(found))
-    asked = []
+    asked: list[str] = []
 
-    async def locate(address, region):
+    async def locate(address: str, region: Region) -> tuple[float, float] | None:
         asked.append(address)
         return SPOTS.get(address)
     node.geocoder.locate = locate
 
-    async def go():
+    async def go() -> dict[str, Any]:
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url="muziek.example"))
         await node.sites.tasks[s["id"]]
@@ -340,14 +346,14 @@ def test_an_address_found_while_crawling_gives_the_location(node):
     assert set(asked) == set(SPOTS)
 
 
-def test_an_address_outside_the_region_is_not_used(node):
+def test_an_address_outside_the_region_is_not_used(node: Node) -> None:
     node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(found))
 
-    async def locate(address, region):
+    async def locate(address: str, region: Region) -> tuple[float, float] | None:
         return (52.37, 4.90)  # Amsterdam
     node.geocoder.locate = locate
 
-    async def go():
+    async def go() -> dict[str, Any]:
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url="muziek.example"))
         await node.sites.tasks[s["id"]]
@@ -357,8 +363,8 @@ def test_an_address_outside_the_region_is_not_used(node):
     assert s["lat"] is None and not s.get("address")
 
 
-def test_excluded_sites_can_be_allowed_back_or_forgotten(node):
-    async def go():
+def test_excluded_sites_can_be_allowed_back_or_forgotten(node: Node) -> None:
+    async def go() -> None:
         node.http = httpx.AsyncClient()
         a = node.sites.add(SiteIn(url="een.example", name="Een", local=False, max_pages=7, lat=51.65, lon=5.29, crawl=False))
         b = node.sites.add(SiteIn(url="twee.example", crawl=False))
@@ -380,7 +386,7 @@ def test_excluded_sites_can_be_allowed_back_or_forgotten(node):
     asyncio.run(go())
 
 
-def test_every_event_on_a_calendar_page_gets_its_own_venue(node):
+def test_every_event_on_a_calendar_page_gets_its_own_venue(node: Node) -> None:
     """A calendar (The Events Calendar, as on klender.helvoirt.net): each event's venue address is looked up."""
     venues = [(f"Straat {i}", "5268 AA", "Helvoirt", (round(51.630 + i / 10000, 4), 5.230)) for i in range(15)]
     venues.append(("De Lind 79A", "5061 HV", "Oisterwijk", (51.58, 5.19)))  # outside the region: dropped
@@ -393,19 +399,19 @@ def test_every_event_on_a_calendar_page_gets_its_own_venue(node):
             "</script></head><body><h1>Evenementen</h1><p>Agenda Helvoirt</p></body></html>")
     spots = {f"{street}, {pc} {town}": pt for street, pc, town, pt in venues}
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/robots.txt":
             return httpx.Response(404)
         return httpx.Response(200, text=page, headers={"content-type": "text/html"}) if request.url.path == "/" \
             else httpx.Response(404)
     node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    async def locate(address, region):
+    async def locate(address: str, region: Region) -> tuple[float, float] | None:
         pt = spots.get(address)
         return pt if pt and region.contains(*pt) else None
     node.geocoder.locate = locate
 
-    async def go():
+    async def go() -> dict[str, Any]:
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url="klender.example", types=["evenementen"]))
         await node.sites.tasks[s["id"]]
@@ -418,8 +424,8 @@ def test_every_event_on_a_calendar_page_gets_its_own_venue(node):
         assert (evs[f"Activiteit {i}"].lat, evs[f"Activiteit {i}"].lon) == venues[i][3]
 
 
-def test_crawl_states_move_from_sites_json_to_the_store_and_go_with_their_website(node, tmp_path):
-    async def go():
+def test_crawl_states_move_from_sites_json_to_the_store_and_go_with_their_website(node: Node, tmp_path: Path) -> None:
+    async def go() -> str:
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url="www.vught.example", name="Vught.nu"))
         await node.sites.tasks[s["id"]]
@@ -443,10 +449,10 @@ def test_crawl_states_move_from_sites_json_to_the_store_and_go_with_their_websit
     assert again.crawl_store.load(sid)["pages"] == {} and not again.crawl_store.has(sid)
 
 
-def _crawl_with(node, handler, url):
+def _crawl_with(node: Node, handler: Callable[[httpx.Request], httpx.Response], url: str) -> dict[str, Any]:
     node.sites.client_factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    async def go():
+    async def go() -> dict[str, Any]:
         node.http = httpx.AsyncClient()
         s = node.sites.add(SiteIn(url=url))
         await node.sites.tasks[s["id"]]
@@ -454,7 +460,7 @@ def _crawl_with(node, handler, url):
     return asyncio.run(go())
 
 
-def _tls_name_error(request):
+def _tls_name_error(request: httpx.Request) -> NoReturn:
     import ssl
     err = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
                                           f"Hostname mismatch, certificate is not valid for '{request.url.host}'")
@@ -462,14 +468,14 @@ def _tls_name_error(request):
     raise httpx.ConnectError(str(err), request=request) from err
 
 
-def _dns_error(request):
+def _dns_error(request: httpx.Request) -> NoReturn:
     import socket
     err = socket.gaierror(-2, "Name or service not known")
     raise httpx.ConnectError("[Errno -2] Name or service not known", request=request) from err
 
 
-def test_cloudflare_and_a_domain_that_is_gone_are_named(node):
-    def cloudflare(request):
+def test_cloudflare_and_a_domain_that_is_gone_are_named(node: Node) -> None:
+    def cloudflare(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/robots.txt":
             return httpx.Response(200, text="User-agent: *\nAllow: /\n", headers={"content-type": "text/plain"})
         return httpx.Response(403, text="<html>Just a moment...</html>",
@@ -484,10 +490,10 @@ def test_cloudflare_and_a_domain_that_is_gone_are_named(node):
     assert "Ook club.example lukt niet" in site["error"]   # the other name was tried too
 
 
-def test_a_certificate_for_the_other_name_crawls_that_name(node):
-    asked = []
+def test_a_certificate_for_the_other_name_crawls_that_name(node: Node) -> None:
+    asked: list[tuple[str, str]] = []
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         asked.append((request.url.host, request.url.path))
         if request.url.host == "kaatje.example":            # its certificate is for www.kaatje.example
             _tls_name_error(request)
@@ -507,7 +513,7 @@ def test_a_certificate_for_the_other_name_crawls_that_name(node):
     assert "het certificaat hoort bij een andere naam" in site["notice"]
     assert "https://www.kaatje.example/" in site["notice"]
 
-    def neither(request):
+    def neither(request: httpx.Request) -> NoReturn:
         _tls_name_error(request)
 
     site = _crawl_with(node, neither, "https://repair.example/")
@@ -515,7 +521,7 @@ def test_a_certificate_for_the_other_name_crawls_that_name(node):
     assert "Ook www.repair.example lukt niet" in site["error"] and "notice" not in site
 
 
-def test_visitors_propose_websites_and_the_operator_decides(tmp_path, monkeypatch):
+def test_visitors_propose_websites_and_the_operator_decides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from geofed import sites as sites_module
     from geofed.node import create_app
     for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_URL": "http://vught",
@@ -523,18 +529,18 @@ def test_visitors_propose_websites_and_the_operator_decides(tmp_path, monkeypatc
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(sites_module, "PROPOSALS_PER_HOUR", 3)
     app = create_app(Config())
-    node = app.state.node
-    asked = []
+    node: Node = app.state.node
+    asked: list[str] = []
     node.sites.client_factory = lambda: httpx.AsyncClient(
         transport=httpx.MockTransport(lambda r: asked.append(str(r.url)) or httpx.Response(404)))
 
-    async def go():
+    async def go() -> dict[str, Any]:
         node.http = httpx.AsyncClient()
-        out = {}
+        out: dict[str, Any] = {}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://vught") as c:
             node.admin.set_password("geheim wachtwoord")
             op = {"Authorization": "Bearer geheim wachtwoord"}
-            add = lambda body: c.post("/regions/vught/sites/proposals", json=body)
+            add: Callable[[dict[str, Any]], Coroutine[Any, Any, httpx.Response]] = lambda body: c.post("/regions/vught/sites/proposals", json=body)
             out["first"] = (await add({"url": "Repaircafevught.nl", "name": "Repair Café",
                                        "note": "elke eerste zaterdag in de bieb"})).json()
             out["again"] = (await add({"url": "https://repaircafevught.nl/agenda", "note": "ook op de markt"})).json()

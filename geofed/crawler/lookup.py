@@ -20,12 +20,16 @@ import gzip
 import logging
 import re
 import xml.etree.ElementTree as ET
+from typing import TYPE_CHECKING
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from .extract import extract, normalize_url
 from .feeds import parse_feed
+
+if TYPE_CHECKING:
+    from ..places import Matcher
 
 log = logging.getLogger("geofed.lookup")
 MAX_SITEMAPS = 3
@@ -55,18 +59,19 @@ async def _get(client: httpx.AsyncClient, url: str) -> str | None:
     return body.decode(r.encoding or "utf-8", errors="replace")
 
 
-def parse_sitemap(xml: str) -> tuple[list[dict], list[dict]]:
+def parse_sitemap(xml: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """(child sitemaps, urls), each a dict with loc, and for urls title/keywords/date."""
     try:
         root = ET.fromstring(xml.lstrip("﻿ \n\r\t"))
     except ET.ParseError:
         return [], []
-    children, urls = [], []
+    children: list[dict[str, str]] = []
+    urls: list[dict[str, str]] = []
     for el in root:
         tag = _local(el.tag)
         if tag not in ("sitemap", "url"):
             continue
-        d: dict = {}
+        d: dict[str, str] = {}
         for sub in el.iter():
             t = _local(sub.tag)
             text = (sub.text or "").strip()
@@ -83,15 +88,15 @@ def parse_sitemap(xml: str) -> tuple[list[dict], list[dict]]:
     return children, urls
 
 
-def _recent(d: dict, today: dt.date) -> bool:
+def _recent(d: dict[str, str], today: dt.date) -> bool:
     try:
         return (today - dt.date.fromisoformat(d["date"][:10])).days <= RECENT_DAYS
     except (KeyError, ValueError):
         return True  # no date: can't tell, keep it
 
 
-async def candidates(client: httpx.AsyncClient, site_url: str, section: str | None, matcher,
-                     today: dt.date | None = None) -> tuple[list[str], dict]:
+async def candidates(client: httpx.AsyncClient, site_url: str, section: str | None, matcher: Matcher,
+                     today: dt.date | None = None) -> tuple[list[str], dict[str, int]]:
     """The article URLs worth fetching, and where they came from (for the site's stats)."""
     today = today or dt.date.today()
     parts = urlsplit(site_url)

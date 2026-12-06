@@ -16,10 +16,22 @@ The types are also shown with every search result from the site.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
+from typing import Any, TypedDict
 
 DAY = 24  # hours
 
-TYPES: dict[str, dict] = {
+
+class TypeProfile(TypedDict):
+    label: str
+    max_pages: int
+    max_depth: int
+    every_h: int
+    revisit: dict[str, float]
+    focus: list[str]
+
+
+TYPES: dict[str, TypeProfile] = {
     "overheid":    {"label": "Overheid",    "max_pages": 500, "max_depth": 4, "every_h": 7 * DAY,
                     "revisit": {"page": 14 * DAY}, "focus": ["news", "event"]},
     "bedrijf":     {"label": "Bedrijf",     "max_pages": 30,  "max_depth": 2, "every_h": 30 * DAY,
@@ -46,7 +58,7 @@ class TypeError_(ValueError):
     pass
 
 
-def clean(types) -> list[str]:
+def clean(types: str | Iterable[str] | None) -> list[str]:
     """Known types only, each once, in the fixed order."""
     if types is None:
         return []
@@ -58,7 +70,7 @@ def clean(types) -> list[str]:
     return [t for t in ORDER if t in set(types)]
 
 
-def profile(types: list[str], defaults: dict) -> dict:
+def profile(types: list[str], defaults: dict[str, Any]) -> dict[str, Any]:
     """The crawl settings for a site with these types (none: the node's defaults, no schedule)."""
     ps = [TYPES[t] for t in types if t in TYPES]
     if not ps:

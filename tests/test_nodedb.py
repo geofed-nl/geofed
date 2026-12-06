@@ -5,9 +5,11 @@ import json
 import sqlite3
 import time
 from pathlib import Path
+from typing import cast
 
 from geofed.crawler.state import EXTRACTOR_VERSION, CrawlState, CrawlStore
 from geofed.geocode import EMPTY_TTL_S, ReverseGeocoder
+from geofed.node import Node
 from geofed.nodedb import FILE, NodeDB
 
 BIG = (1 << 64) - 5  # a simhash above SQLite's largest signed integer
@@ -35,7 +37,7 @@ def old_crawl_sqlite(path: Path) -> None:
     db.close()
 
 
-def test_crawl_sqlite_of_before_becomes_the_node_database_with_columns(tmp_path):
+def test_crawl_sqlite_of_before_becomes_the_node_database_with_columns(tmp_path: Path) -> None:
     old_crawl_sqlite(tmp_path / "crawl.sqlite")
     store = CrawlStore(db=NodeDB.at(tmp_path / FILE))
     assert not (tmp_path / "crawl.sqlite").exists() and (tmp_path / FILE).exists()
@@ -48,7 +50,7 @@ def test_crawl_sqlite_of_before_becomes_the_node_database_with_columns(tmp_path)
     assert "entry" not in cols and {"etag", "kind", "next_due"} <= set(cols)
 
 
-def test_a_document_still_produced_is_a_lookup_and_due_pages_come_from_the_index(tmp_path):
+def test_a_document_still_produced_is_a_lookup_and_due_pages_come_from_the_index(tmp_path: Path) -> None:
     db = NodeDB.at(tmp_path / FILE)
     state = CrawlState(store=CrawlStore(db=db), scope="s1")
     now = time.time()
@@ -56,6 +58,7 @@ def test_a_document_still_produced_is_a_lookup_and_due_pages_come_from_the_index
     state.put_page("https://v.example/p", {"v": EXTRACTOR_VERSION, "fetched": now, "kind": "page", "docs": ["b"]})
     state.put_page("https://v.example/old", {"v": EXTRACTOR_VERSION - 1, "fetched": now, "docs": ["c"]})
     state.save()
+    assert state.store is not None
     due = state.store.due("s1", now + 3600)
     assert due[:2] == ["https://v.example/old", "https://v.example/"] and "https://v.example/p" not in due
     assert "https://v.example/p" in state.store.due("s1", now + 8 * 24 * 3600)
@@ -63,10 +66,10 @@ def test_a_document_still_produced_is_a_lookup_and_due_pages_come_from_the_index
     assert who == [("https://v.example/p",)]
 
 
-def test_sites_json_is_taken_over_and_saves_write_only_what_changed(tmp_path):
+def test_sites_json_is_taken_over_and_saves_write_only_what_changed(tmp_path: Path) -> None:
     from types import SimpleNamespace
     from geofed.sites import SiteManager
-    node = SimpleNamespace()
+    node = cast(Node, SimpleNamespace())  # SiteManager only keeps it here
     path = tmp_path / "sites.json"
     path.write_text(json.dumps({"sites": [
         {"id": "s1", "url": "https://a.example/", "host": "a.example", "state": "done", "doc_ids": ["d1", "d2"]},
@@ -77,7 +80,7 @@ def test_sites_json_is_taken_over_and_saves_write_only_what_changed(tmp_path):
     assert not path.exists() and path.with_name("sites.json.imported").exists()
     assert m.get("s2")["state"] == "interrupted" and m.doc_site["d2"] == "s1"
 
-    traced = []
+    traced: list[str] = []
     m.db.db.set_trace_callback(traced.append)
     m.sites["s1"]["doc_ids"] += ["d3"]
     m._save()
@@ -95,21 +98,22 @@ def test_sites_json_is_taken_over_and_saves_write_only_what_changed(tmp_path):
     assert [e["host"] for e in again["excluded"]] == ["x.example"]
 
 
-def test_saves_on_the_event_loop_are_written_by_the_writer_thread(tmp_path):
+def test_saves_on_the_event_loop_are_written_by_the_writer_thread(tmp_path: Path) -> None:
     db = NodeDB.at(tmp_path / FILE)
 
-    async def go():
+    async def go() -> None:
         db.write(lambda c: NodeDB.set_meta(c, "k", 1))
         await db.flush_async()
     asyncio.run(go())
     assert db.get_meta("k") == 1
 
 
-def test_the_geocache_is_taken_over_and_not_found_expires(tmp_path):
+def test_the_geocache_is_taken_over_and_not_found_expires(tmp_path: Path) -> None:
     (tmp_path / "geocache.json").write_text(json.dumps({"1.00000,2.00000": "Straat 1", "?nergens": []}))
-    g = ReverseGeocoder(None, str(tmp_path / "geocache.json"))
+    g = ReverseGeocoder(cast(Node, None), str(tmp_path / "geocache.json"))
     assert g.cache == {"1.00000,2.00000": "Straat 1", "?nergens": []}
     assert (tmp_path / "geocache.json.imported").exists()
+    assert g.db is not None
     g.db.transaction(lambda c: c.execute("UPDATE geocache SET fetched = ?", (time.time() - EMPTY_TTL_S - 1,)))
-    g = ReverseGeocoder(None, str(tmp_path / "geocache.json"))
+    g = ReverseGeocoder(cast(Node, None), str(tmp_path / "geocache.json"))
     assert g.cache == {"1.00000,2.00000": "Straat 1"}  # a week-old "not found" is asked again

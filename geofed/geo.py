@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Any, Iterable
 
 EARTH_RADIUS_KM = 6371.0088
 
@@ -142,7 +142,7 @@ class Region:
     Accepts a Polygon, MultiPolygon, Feature or FeatureCollection of those.
     """
 
-    def __init__(self, geojson: dict):
+    def __init__(self, geojson: dict[str, Any]):
         self.geojson = geojson
         self.polygons: list[list[Ring]] = []
         self._collect(geojson)
@@ -152,7 +152,7 @@ class Region:
         self.area = sum(abs(_ring_area(poly[0])) - sum(abs(_ring_area(h)) for h in poly[1:])
                         for poly in self.polygons)
 
-    def _collect(self, g: dict) -> None:
+    def _collect(self, g: dict[str, Any]) -> None:
         t = g.get("type")
         if t == "FeatureCollection":
             for f in g["features"]:

@@ -14,10 +14,13 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from typing import Any
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from geofed.geo import BBox  # noqa: E402
-from geofed.index import open_index  # noqa: E402
+from geofed.index import LocalIndex, Stats, open_index  # noqa: E402
+from geofed.index_sqlite import SqliteIndex  # noqa: E402
 from geofed.node import expand_query, form_candidates, word_forms  # noqa: E402
 
 TODAY = dt.date(2026, 12, 5)
@@ -28,17 +31,18 @@ def rss_mb() -> float:
         return int(f.read().split()[1]) * resource.getpagesize() / 1e6
 
 
-def documents(n: int, vocab: int = 60_000):
+def documents(n: int, vocab: int = 60_000) -> Iterator[dict[str, Any]]:
     rnd = random.Random(1)
     letters = "aaabcdeeeefghiijklmnnoopqrrssttuvwz"
     words = ["".join(rnd.choices(letters, k=rnd.randrange(4, 12))) for _ in range(vocab)]
     words[:6] = ["kermis", "markt", "zondag", "adventszondag", "kerstmarkt", "concert"]
-    cum, total = [], 0.0
+    cum: list[float] = []
+    total = 0.0
     for i in range(vocab):
         total += 1 / (i + 1)
         cum.append(total)
     for i in range(n):
-        doc = {"id": f"d{i}", "title": " ".join(rnd.choices(words, cum_weights=cum, k=4)),
+        doc: dict[str, Any] = {"id": f"d{i}", "title": " ".join(rnd.choices(words, cum_weights=cum, k=4)),
                "body": " ".join(rnd.choices(words, cum_weights=cum, k=40)), "url": f"https://v.example/{i}"}
         r = rnd.random()
         if r < 0.2:
@@ -50,8 +54,9 @@ def documents(n: int, vocab: int = 60_000):
         yield doc
 
 
-def query(ix, terms, expand=True, **kw):
-    stats, groups = None, None
+def query(ix: LocalIndex | SqliteIndex, terms: list[str], expand: bool = True, **kw: Any) -> list[dict[str, Any]]:
+    stats: Stats | None = None
+    groups: list[list[tuple[str, float]]] | None = None
     if expand and terms:
         variants = ix.variants(terms, {"vught"})
         stats = ix.stats(terms + [v for vs in variants.values() for v in vs] + sorted(form_candidates(terms)), {"vught"})
@@ -59,7 +64,7 @@ def query(ix, terms, expand=True, **kw):
     return ix.search(terms, stats, owners={"vught"}, groups=groups, k=30, today=TODAY, **kw)
 
 
-QUERIES = {
+QUERIES: dict[str, dict[str, Any]] = {
     "common word": dict(terms=["kermis"]),
     "two words": dict(terms=["markt", "zondag"]),
     "typo, expanded": dict(terms=["adventzondag"]),
@@ -77,7 +82,7 @@ def run(n: int, backend: str) -> None:
         before = rss_mb()
         t = time.perf_counter()
         ix = open_index(d, backend)
-        batch = []
+        batch: list[dict[str, Any]] = []
         for doc in documents(n):
             batch.append(doc)
             if len(batch) == 5000:
@@ -86,8 +91,7 @@ def run(n: int, backend: str) -> None:
         if batch:
             ix.put_many(batch, "vught")
         build = time.perf_counter() - t
-        if backend == "memory":
-            ix._log.close()
+        ix.close()
         del ix
         gc.collect()
         t = time.perf_counter()

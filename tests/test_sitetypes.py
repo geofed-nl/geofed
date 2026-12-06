@@ -10,11 +10,16 @@ from geofed.node import Config, InternalQuery, Node
 from geofed.sites import SiteEdit, SiteError, SiteIn, SiteManager
 from geofed.sitetypes import TYPES, clean, profile
 
+
+class AskedNode(Node):
+    asked: list[str]  # the paths the crawl fetched
+
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULTS = {"max_pages_per_site": 50, "max_depth": 3}
 
 
-def test_combined_types_take_the_most_generous_setting():
+def test_combined_types_take_the_most_generous_setting() -> None:
     p = profile(["bedrijf", "nieuws"], DEFAULTS)
     assert p["max_pages"] == 300 and p["max_depth"] == 3 and p["every_h"] == 24
     assert p["revisit"]["news_fresh"] == 3 and p["revisit"]["page"] == 30 * 24
@@ -36,14 +41,14 @@ PAGES = {"/": '<html><head><title>Vereniging</title></head><body><p>Welkom</p>'
 
 
 @pytest.fixture
-def node(tmp_path, monkeypatch):
+def node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AskedNode:
     monkeypatch.setenv("GEOFED_NODE_ID", "vught")
     monkeypatch.setenv("GEOFED_REGION", str(ROOT / "regions" / "vught.geojson"))
     monkeypatch.setenv("GEOFED_DATA_DIR", str(tmp_path))
-    n = Node(Config())
-    asked = []
+    n = AskedNode(Config())
+    asked: list[str] = []
 
-    def handler(request):
+    def handler(request: httpx.Request) -> httpx.Response:
         asked.append(request.url.path)
         if request.url.path == "/robots.txt":
             return httpx.Response(404)
@@ -56,8 +61,8 @@ def node(tmp_path, monkeypatch):
     return n
 
 
-def test_types_steer_the_crawl_and_show_with_results(node):
-    async def go():
+def test_types_steer_the_crawl_and_show_with_results(node: AskedNode) -> None:
+    async def go() -> None:
         node.http = httpx.AsyncClient()
         with pytest.raises(SiteError):
             node.sites.add(SiteIn(url="club.example", types=["winkel"]))
@@ -78,7 +83,7 @@ def test_types_steer_the_crawl_and_show_with_results(node):
     asyncio.run(go())
 
 
-def test_sites_with_types_are_crawled_again_when_due(node):
+def test_sites_with_types_are_crawled_again_when_due(node: AskedNode) -> None:
     plain = node.sites.add(SiteIn(url="a.example", crawl=False))
     daily = node.sites.add(SiteIn(url="b.example", types=["nieuws"], crawl=False))
     monthly = node.sites.add(SiteIn(url="c.example", types=["bedrijf"], crawl=False))

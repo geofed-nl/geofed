@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any, cast
 
 import httpx
 
@@ -35,21 +37,23 @@ class SiteSeed:
     local: bool = False         # located in the region → index all its pages
     scope: str | None = None    # only follow paths under this prefix
     max_pages: int | None = None
-    categories: list[str] = field(default_factory=list)
+    categories: list[str] = field(default_factory=list[str])
 
     @property
-    def point(self):
-        return (self.lat, self.lon) if self.lat is not None else None
+    def point(self) -> tuple[float, float] | None:
+        # lat and lon are set together
+        return cast("tuple[float, float]", (self.lat, self.lon)) if self.lat is not None else None
 
 
-def fetch_boundary(cfg: dict, ua: str) -> dict:
+def fetch_boundary(cfg: dict[str, Any], ua: str) -> dict[str, Any]:
     """Municipal boundary as GeoJSON Feature, from OpenStreetMap via Nominatim."""
     b = cfg["boundary"]
     r = httpx.get(NOMINATIM, params={"q": b["nominatim_query"], "format": "geojson",
                                      "polygon_geojson": 1, "limit": 5},
                   headers={"User-Agent": ua}, timeout=60)
     r.raise_for_status()
-    for f in r.json().get("features", []):
+    features: list[dict[str, Any]] = r.json().get("features", [])
+    for f in features:
         props = f.get("properties", {})
         if (props.get("category") == "boundary" and props.get("type") == "administrative"
                 and f["geometry"]["type"] in ("Polygon", "MultiPolygon")):
@@ -60,15 +64,17 @@ def fetch_boundary(cfg: dict, ua: str) -> dict:
     raise RuntimeError("no administrative boundary found; check boundary.nominatim_query")
 
 
-def from_osm(cfg: dict, ua: str) -> list[SiteSeed]:
+def from_osm(cfg: dict[str, Any], ua: str) -> list[SiteSeed]:
     b = cfg["boundary"]
     query = f"""
 [out:json][timeout:180];
 area["boundary"="administrative"]["admin_level"="{b['osm_admin_level']}"]["name"="{b['osm_name']}"]->.a;
 nwr(area.a)[~"^(website|contact:website|url)$"~"^https?://"];
 out center tags;"""
-    data, errors = None, []
-    for url in cfg.get("discovery", {}).get("overpass_urls") or OVERPASS:
+    data: dict[str, Any] | None = None
+    errors: list[str] = []
+    urls: list[str] = cfg.get("discovery", {}).get("overpass_urls") or OVERPASS
+    for url in urls:
         try:
             r = httpx.post(url, data={"data": query}, headers={"User-Agent": ua}, timeout=240)
             r.raise_for_status()
@@ -78,10 +84,11 @@ out center tags;"""
             errors.append(f"{url}: {e.__class__.__name__}: {str(e).splitlines()[0][:120]}")
     if data is None:
         raise RuntimeError("all Overpass instances failed — " + "; ".join(errors))
-    seeds = []
-    for el in data.get("elements", []):
-        t = el.get("tags", {})
-        url = t.get("website") or t.get("contact:website") or t.get("url")
+    seeds: list[SiteSeed] = []
+    elements: list[dict[str, Any]] = data.get("elements", [])
+    for el in elements:
+        t: dict[str, Any] = el.get("tags", {})
+        url = cast(str, t.get("website") or t.get("contact:website") or t.get("url"))  # the query asks for one
         lat = el.get("lat", el.get("center", {}).get("lat"))
         lon = el.get("lon", el.get("center", {}).get("lon"))
         cats = [f"{k}={t[k]}" for k in ("amenity", "shop", "tourism", "leisure", "office",
@@ -90,7 +97,7 @@ out center tags;"""
     return seeds
 
 
-def from_wikidata(cfg: dict, ua: str, region: Region) -> list[SiteSeed]:
+def from_wikidata(cfg: dict[str, Any], ua: str, region: Region) -> list[SiteSeed]:
     label = cfg["discovery"]["wikidata_municipality_label"]
     sparql = f"""
 SELECT DISTINCT ?item ?itemLabel ?website ?coord WHERE {{
@@ -103,8 +110,9 @@ SELECT DISTINCT ?item ?itemLabel ?website ?coord WHERE {{
     r = httpx.get(WIKIDATA, params={"query": sparql, "format": "json"},
                   headers={"User-Agent": ua, "Accept": "application/sparql-results+json"}, timeout=120)
     r.raise_for_status()
-    seeds = []
-    for row in r.json()["results"]["bindings"]:
+    seeds: list[SiteSeed] = []
+    bindings: list[dict[str, Any]] = r.json()["results"]["bindings"]
+    for row in bindings:
         lat = lon = None
         if "coord" in row:  # "Point(lon lat)"
             lon, lat = (float(x) for x in row["coord"]["value"][6:-1].split())
@@ -115,9 +123,10 @@ SELECT DISTINCT ?item ?itemLabel ?website ?coord WHERE {{
     return seeds
 
 
-def from_config(cfg: dict) -> list[SiteSeed]:
+def from_config(cfg: dict[str, Any]) -> list[SiteSeed]:
+    seeds: list[dict[str, Any]] = cfg.get("seeds", [])
     return [SiteSeed(s["url"], s.get("note", ""), source="config", local=s.get("local", False),
-                     scope=s.get("scope"), max_pages=s.get("max_pages")) for s in cfg.get("seeds", [])]
+                     scope=s.get("scope"), max_pages=s.get("max_pages")) for s in seeds]
 
 
 def merge_seeds(seeds: list[SiteSeed]) -> list[SiteSeed]:
@@ -141,10 +150,10 @@ def merge_seeds(seeds: list[SiteSeed]) -> list[SiteSeed]:
     return list(out.values())
 
 
-def discover(cfg: dict, region: Region, log=print) -> list[SiteSeed]:
+def discover(cfg: dict[str, Any], region: Region, log: Callable[[str], object] = print) -> list[SiteSeed]:
     ua = cfg["crawl"]["user_agent"]
     seeds = from_config(cfg)
-    d = cfg.get("discovery", {})
+    d: dict[str, Any] = cfg.get("discovery", {})
     for name, fn in (("osm", lambda: from_osm(cfg, ua)),
                      ("wikidata", lambda: from_wikidata(cfg, ua, region))):
         if d.get(name):

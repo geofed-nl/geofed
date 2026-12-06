@@ -1,0 +1,13 @@
+{
+  "include": ["geofed", "tests", "scripts"],
+  "exclude": ["**/__pycache__", ".venv", "temp", "data", "crawl"],
+  "venvPath": ".",
+  "venv": ".venv",
+  "pythonVersion": "3.12",
+  "typeCheckingMode": "strict",
+  "executionEnvironments": [
+    {"root": "tests", "extraPaths": ["."], "reportPrivateUsage": false},
+    {"root": "scripts", "extraPaths": ["."]},
+    {"root": "."}
+  ]
+}

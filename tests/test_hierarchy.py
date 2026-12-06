@@ -2,12 +2,16 @@
 import asyncio
 import json
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import httpx
+import pytest
+from fastapi import FastAPI
 
 from geofed.latency import Latency
-from geofed.node import Config, create_app
+from geofed.node import Config, Node, create_app
 
 ROOT = Path(__file__).resolve().parent.parent
 TREE = {  # id: (region file, children)
@@ -21,13 +25,13 @@ TREE = {  # id: (region file, children)
 class Router(httpx.AsyncBaseTransport):
     """Sends http://<node id>/… to that node's app, in-process."""
 
-    def __init__(self, apps):
+    def __init__(self, apps: dict[str, FastAPI]) -> None:
         self.transports = {nid: httpx.ASGITransport(app=app) for nid, app in apps.items()}
         self.down: set[str] = set()
         self.delay: dict[str, float] = {}   # node id: seconds before it answers
         self.asked: list[tuple[str, str]] = []
 
-    async def handle_async_request(self, request):
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self.asked.append((request.url.host, request.url.path))
         if request.url.host in self.down or request.url.host not in self.transports:
             raise httpx.ConnectError("down", request=request)
@@ -36,8 +40,9 @@ class Router(httpx.AsyncBaseTransport):
         return await self.transports[request.url.host].handle_async_request(request)
 
 
-def federation(monkeypatch, tmp_path, cache=True):
-    apps = {}
+def federation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cache: bool = True
+               ) -> tuple[dict[str, Node], Router, Callable[[str], httpx.AsyncClient]]:
+    apps: dict[str, FastAPI] = {}
     for nid, (region, children) in TREE.items():
         for k, v in {"GEOFED_RESULT_CACHE": "256" if cache else "0", "GEOFED_NODE_ID": nid, "GEOFED_URL": f"http://{nid}", "GEOFED_CHILDREN": children,
                      "GEOFED_REGION": str(ROOT / "regions" / f"{region}.geojson"),
@@ -45,12 +50,12 @@ def federation(monkeypatch, tmp_path, cache=True):
             monkeypatch.setenv(k, v)
         apps[nid] = create_app(Config())
     router = Router(apps)
-    nodes = {nid: app.state.node for nid, app in apps.items()}
+    nodes: dict[str, Node] = {nid: app.state.node for nid, app in apps.items()}
     for n in nodes.values():
         n.http = httpx.AsyncClient(transport=router)
         for other in nodes.values():  # what gossip would do
             n.registry.merge([{**other.registry.me.to_dict(), "heartbeat": 1}])
-    client = lambda nid: httpx.AsyncClient(transport=router, base_url=f"http://{nid}")
+    client: Callable[[str], httpx.AsyncClient] = lambda nid: httpx.AsyncClient(transport=router, base_url=f"http://{nid}")
     return nodes, router, client
 
 
@@ -61,7 +66,7 @@ DOCS = [
 ]
 
 
-def test_only_crawl_nodes_store_and_aggregators_fan_out(monkeypatch, tmp_path):
+def test_only_crawl_nodes_store_and_aggregators_fan_out(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     nodes, router, client = federation(monkeypatch, tmp_path)
 
     async def go():
@@ -79,7 +84,7 @@ def test_only_crawl_nodes_store_and_aggregators_fan_out(monkeypatch, tmp_path):
         assert nodes["nederland"].index.count() == nodes["noord-brabant"].index.count() == 0
         assert nodes["s-hertogenbosch"].index.count() == 1
 
-        found = {}
+        found: dict[str, tuple[set[str], set[str]]] = {}
         for nid in TREE:
             async with client(nid) as c:
                 res = (await c.get("/search", params={"q": "kerstmarkt"})).json()
@@ -108,10 +113,10 @@ def test_only_crawl_nodes_store_and_aggregators_fan_out(monkeypatch, tmp_path):
     asyncio.run(go())
 
 
-def test_status_page_and_managing_children(monkeypatch, tmp_path):
+def test_status_page_and_managing_children(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     nodes, router, client = federation(monkeypatch, tmp_path)
 
-    def flat(tree, depth=0):
+    def flat(tree: dict[str, Any], depth: int = 0) -> Iterator[tuple[int, dict[str, Any]]]:
         yield depth, tree
         for c in tree.get("children", []):
             yield from flat(c, depth + 1)
@@ -148,8 +153,8 @@ def test_status_page_and_managing_children(monkeypatch, tmp_path):
     asyncio.run(go())
 
 
-def test_a_node_manages_and_crawls_only_its_own_sites(monkeypatch, tmp_path):
-    nodes, router, client = federation(monkeypatch, tmp_path)
+def test_a_node_manages_and_crawls_only_its_own_sites(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    nodes, _, client = federation(monkeypatch, tmp_path)
 
     async def go():
         site = {"url": "www.zinindenbosch.example", "crawl": False}
@@ -171,7 +176,7 @@ def test_a_node_manages_and_crawls_only_its_own_sites(monkeypatch, tmp_path):
     asyncio.run(go())
 
 
-def test_gossip_carries_digests_whose_size_does_not_depend_on_the_outline(monkeypatch, tmp_path):
+def test_gossip_carries_digests_whose_size_does_not_depend_on_the_outline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A detailed outline (here 50 000 corners) is not sent around every second: its version is."""
     import math
     from geofed.federation import Peer, Registry
@@ -187,23 +192,23 @@ def test_gossip_carries_digests_whose_size_does_not_depend_on_the_outline(monkey
     assert "region" not in entry and entry["name"] == "Gemeente Groot" and len(entry["region_v"]) == 16
 
 
-def test_a_redrawn_and_renamed_region_reaches_every_node(monkeypatch, tmp_path):
-    nodes, router, client = federation(monkeypatch, tmp_path)
+def test_a_redrawn_and_renamed_region_reaches_every_node(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    nodes, router, _ = federation(monkeypatch, tmp_path)
     vught = nodes["vught"]
     b = vught.cfg.region.bbox
     w, s, e, n = b.min_lon + 0.01, b.min_lat + 0.01, b.max_lon - 0.01, b.max_lat - 0.01
     new = {"type": "Polygon", "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]}
     vught.area.update(new, "Gemeente Vught (nieuw)")
-    sent = []
+    sent: list[dict[str, Any]] = []
     real = router.handle_async_request
 
-    async def spy(request):
+    async def spy(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/federation/gossip":
             sent.append(json.loads(request.content))
         return await real(request)
     router.handle_async_request = spy
 
-    async def rounds(k):
+    async def rounds(k: int) -> None:
         for _ in range(k):
             for node in nodes.values():
                 node.registry.tick()
@@ -214,7 +219,7 @@ def test_a_redrawn_and_renamed_region_reaches_every_node(monkeypatch, tmp_path):
                     await node._gossip_with(f"http://{other}")
                 await node._fetch_outlines()
 
-    async def go():
+    async def go() -> None:
         await rounds(2)          # noord-brabant hears of the new outline and fetches it from vught
         router.down.add("vught")  # then vught goes down: the others get it from noord-brabant
         await rounds(3)
@@ -229,7 +234,7 @@ def test_a_redrawn_and_renamed_region_reaches_every_node(monkeypatch, tmp_path):
 VUGHT, BOSCH = {"lat": 51.655, "lon": 5.29}, {"lat": 51.688, "lon": 5.304}
 
 
-def _fill(nodes):
+def _fill(nodes: dict[str, Node]) -> None:
     """Vught: 'zwemmen' is common there (low idf locally), Den Bosch: rare. Only the whole
     tree's statistics rank them fairly against each other."""
     for i in range(6):
@@ -243,18 +248,18 @@ def _fill(nodes):
                                             "location": BOSCH}, "s-hertogenbosch")
 
 
-def test_a_search_is_one_round_trip(monkeypatch, tmp_path):
+def test_a_search_is_one_round_trip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     nodes, router, client = federation(monkeypatch, tmp_path)
     _fill(nodes)
-    asked = []
+    asked: list[tuple[str, str]] = []
     real = router.handle_async_request
 
-    async def spy(request):
+    async def spy(request: httpx.Request) -> httpx.Response:
         asked.append((request.url.host, request.url.path))
         return await real(request)
     router.handle_async_request = spy
 
-    async def go():
+    async def go() -> dict[str, Any]:
         async with client("nederland") as c:
             return (await c.get("/search", params={"q": "zwemmen concert"})).json()
     res = asyncio.run(go())
@@ -264,15 +269,15 @@ def test_a_search_is_one_round_trip(monkeypatch, tmp_path):
     assert res["hits"] and all("_m" not in h for h in res["hits"])
 
 
-def test_one_round_ranks_like_the_whole_trees_statistics(monkeypatch, tmp_path):
+def test_one_round_ranks_like_the_whole_trees_statistics(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """The same hits and scores as the two-phase search (statistics first, then the query)."""
     from geofed.index import Stats, tokenize
     from geofed.node import InternalQuery, expand_query, word_forms
-    nodes, router, client = federation(monkeypatch, tmp_path)
+    nodes, _, client = federation(monkeypatch, tmp_path)
     _fill(nodes)
     nl = nodes["nederland"]
 
-    async def go():
+    async def go() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         terms = tokenize("zwemmen concert")
         q = InternalQuery(terms=terms, k=10, today="2026-12-05")
         st = await nl.tree_stats(q.model_copy(update={"expand": True}))
@@ -280,21 +285,21 @@ def test_one_round_ranks_like_the_whole_trees_statistics(monkeypatch, tmp_path):
         groups, _, _ = expand_query(terms, st["variants"], stats, forms=word_forms(terms, lambda w: stats.df.get(w, 0)))
         old = await nl.tree_search(q.model_copy(update={"stats": stats.to_dict(), "groups": groups}))
         async with client("nederland") as c:
-            new = (await c.get("/search", params={"q": "zwemmen concert"})).json()
+            new: dict[str, Any] = (await c.get("/search", params={"q": "zwemmen concert"})).json()
         return old["hits"], new["hits"]
 
     old, new = asyncio.run(go())
-    order = lambda hits: [h["id"] for h in sorted(hits, key=lambda h: (-round(h["score"], 5), h["id"]))]  # ties by id
+    order: Callable[[list[dict[str, Any]]], list[str]] = lambda hits: [h["id"] for h in sorted(hits, key=lambda h: (-round(h["score"], 5), h["id"]))]  # ties by id
     assert order(new) == order(old)
     assert all(abs(a["score"] - b["score"]) < 1e-5 for a, b in zip(new, old))
     assert new[0]["id"] == "b0"  # rare in Den Bosch, common in Vught: the whole tree decides
 
 
-def test_spelling_variants_only_for_a_word_that_occurs_nowhere(monkeypatch, tmp_path):
-    nodes, router, client = federation(monkeypatch, tmp_path)
+def test_spelling_variants_only_for_a_word_that_occurs_nowhere(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    nodes, _, client = federation(monkeypatch, tmp_path)
     _fill(nodes)
 
-    async def search(q):
+    async def search(q: str) -> dict[str, Any]:
         async with client("nederland") as c:
             return (await c.get("/search", params={"q": q})).json()
 
@@ -306,8 +311,8 @@ def test_spelling_variants_only_for_a_word_that_occurs_nowhere(monkeypatch, tmp_
     assert {h["id"] for h in res["hits"]} == {"v0", "b0"} and res["spelling"] == {"concrt": ["concert"]}
 
 
-def test_spelling_is_decided_with_the_whole_trees_counts(monkeypatch, tmp_path):
-    nodes, router, client = federation(monkeypatch, tmp_path)
+def test_spelling_is_decided_with_the_whole_trees_counts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    nodes, _, client = federation(monkeypatch, tmp_path)
     vught, bosch = nodes["vught"].index, nodes["s-hertogenbosch"].index
     # "fietstocht" once in each crawl node: once locally, twice in the tree
     vught.put({"id": "vf", "title": "Fietstocht", "body": "fietstocht", "location": VUGHT}, "vught")
@@ -321,7 +326,7 @@ def test_spelling_is_decided_with_the_whole_trees_counts(monkeypatch, tmp_path):
         bosch.put({"id": f"bk{i}", "title": "Kerstmarkt", "body": "kerstmarkt", "location": BOSCH}, "s-hertogenbosch")
     vught.put({"id": "vt", "title": "Kerstmrakt", "body": "kerstmrakt", "location": VUGHT}, "vught")
 
-    async def search(q):
+    async def search(q: str) -> dict[str, Any]:
         async with client("nederland") as c:
             return (await c.get("/search", params={"q": q, "k": 50})).json()
 
@@ -336,8 +341,8 @@ def test_spelling_is_decided_with_the_whole_trees_counts(monkeypatch, tmp_path):
     assert res["hits"][0]["id"] == "vt"  # the word as typed still ranks first
 
 
-def test_a_name_in_a_crawl_nodes_region_is_the_preferred_correction(monkeypatch, tmp_path):
-    nodes, router, client = federation(monkeypatch, tmp_path)
+def test_a_name_in_a_crawl_nodes_region_is_the_preferred_correction(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    nodes, _, client = federation(monkeypatch, tmp_path)
     for i in range(3):
         nodes["vught"].index.put({"id": f"h{i}", "title": "Helvoirt", "body": "kermis in helvoirt",
                                   "location": VUGHT}, "vught")
@@ -345,7 +350,7 @@ def test_a_name_in_a_crawl_nodes_region_is_the_preferred_correction(monkeypatch,
         nodes["s-hertogenbosch"].index.put({"id": f"x{i}", "title": "Helvert", "body": "helvert",
                                             "location": BOSCH}, "s-hertogenbosch")
 
-    async def search(q):
+    async def search(q: str) -> dict[str, Any]:
         async with client("nederland") as c:
             return (await c.get("/search", params={"q": q, "k": 20})).json()
 
@@ -357,8 +362,8 @@ def test_a_name_in_a_crawl_nodes_region_is_the_preferred_correction(monkeypatch,
     assert {h["id"] for h in res["hits"][:3]} == {"h0", "h1", "h2"}
 
 
-def test_stems_and_compounds_across_the_federation(monkeypatch, tmp_path):
-    nodes, router, client = federation(monkeypatch, tmp_path)
+def test_stems_and_compounds_across_the_federation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    nodes, _, client = federation(monkeypatch, tmp_path)
     nodes["vught"].index.put_many([
         {"id": "v1", "title": "Kerstmarkt", "body": "kerstmarkt op het Marktveld", "location": VUGHT},
         {"id": "v2", "title": "Markten", "body": "alle markten van Vught", "location": VUGHT}], "vught")
@@ -367,7 +372,7 @@ def test_stems_and_compounds_across_the_federation(monkeypatch, tmp_path):
         {"id": "b2", "title": "Markt", "body": "markt elke woensdag", "location": BOSCH},
         {"id": "b3", "title": "Kerst", "body": "kerst in de Sint-Jan", "location": BOSCH}], "s-hertogenbosch")
 
-    async def search(q):
+    async def search(q: str) -> list[str]:
         async with client("nederland") as c:
             return [h["id"] for h in (await c.get("/search", params={"q": q, "k": 20})).json()["hits"]]
 
@@ -379,7 +384,7 @@ def test_stems_and_compounds_across_the_federation(monkeypatch, tmp_path):
     assert ids[0] == "v2" and "b2" in ids                 # markt in Den Bosch for markten in Vught
 
 
-def test_a_search_does_not_wait_for_a_slow_crawl_node(monkeypatch, tmp_path):
+def test_a_search_does_not_wait_for_a_slow_crawl_node(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     nodes, router, client = federation(monkeypatch, tmp_path, cache=False)  # the same search, every time asked
     _fill(nodes)
 
@@ -388,7 +393,8 @@ def test_a_search_does_not_wait_for_a_slow_crawl_node(monkeypatch, tmp_path):
             for _ in range(6):  # Noord-Brabant learns how long its crawl nodes usually take
                 res = (await c.get("/search", params={"q": "zwemmen"})).json()
                 assert not res["partial"]
-            assert nodes["noord-brabant"].latency.p95("s-hertogenbosch") < 0.5
+            p95 = nodes["noord-brabant"].latency.p95("s-hertogenbosch")
+            assert p95 is not None and p95 < 0.5
 
             router.delay["s-hertogenbosch"] = 1.5
             router.asked.clear()
@@ -410,7 +416,7 @@ def test_a_search_does_not_wait_for_a_slow_crawl_node(monkeypatch, tmp_path):
     asyncio.run(go())
 
 
-def test_without_history_a_slow_crawl_node_gets_the_full_timeout(monkeypatch, tmp_path):
+def test_without_history_a_slow_crawl_node_gets_the_full_timeout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     nodes, router, client = federation(monkeypatch, tmp_path)
     _fill(nodes)
 
@@ -424,7 +430,7 @@ def test_without_history_a_slow_crawl_node_gets_the_full_timeout(monkeypatch, tm
     asyncio.run(go())
 
 
-def test_a_crawl_node_that_is_always_slow_earns_more_time():
+def test_a_crawl_node_that_is_always_slow_earns_more_time() -> None:
     lat = Latency()
     assert lat.deadlines("a", 2.0) == (None, None)  # too few answers: the full timeout
     for _ in range(40):
@@ -432,9 +438,10 @@ def test_a_crawl_node_that_is_always_slow_earns_more_time():
     assert lat.deadlines("a", 2.0) == (Latency.HEDGE_FLOOR, Latency.SLOW_FLOOR)
     lat.record("a", Latency.SLOW_FLOOR)  # one late answer barely counts
     assert lat.deadlines("a", 2.0) == (Latency.HEDGE_FLOOR, Latency.SLOW_FLOOR)
-    budgets = []
+    budgets: list[float] = []
     for _ in range(4):  # but late every time: each search gives it more time ...
         give_up = lat.deadlines("a", 2.0)[1]
+        assert give_up is not None
         budgets.append(give_up)
         lat.record("a", give_up)
     assert budgets == sorted(budgets) and budgets[-1] > budgets[0]
@@ -443,8 +450,8 @@ def test_a_crawl_node_that_is_always_slow_earns_more_time():
     assert lat.deadlines("a", 2.0) == (1.5, None)  # ... until it gets the full timeout again
 
 
-def test_dismissed_suggestions_are_listed_and_can_be_put_back(monkeypatch, tmp_path):
-    nodes, router, client = federation(monkeypatch, tmp_path)
+def test_dismissed_suggestions_are_listed_and_can_be_put_back(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    nodes, _, client = federation(monkeypatch, tmp_path)
     for i in range(120):
         nodes["vught"].sites.suggestions[f"site{i}.example"] = {"url": f"https://site{i}.example/", "n": i, "from": []}
 
@@ -463,10 +470,10 @@ def test_dismissed_suggestions_are_listed_and_can_be_put_back(monkeypatch, tmp_p
     asyncio.run(go())
 
 
-def test_a_repeated_search_is_answered_from_the_cache_until_a_crawl_node_changes(monkeypatch, tmp_path):
+def test_a_repeated_search_is_answered_from_the_cache_until_a_crawl_node_changes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     nodes, router, client = federation(monkeypatch, tmp_path)
     _fill(nodes)
-    fan_out = lambda: [a for a in router.asked if a[1] == "/internal/search"]
+    fan_out: Callable[[], list[tuple[str, str]]] = lambda: [a for a in router.asked if a[1] == "/internal/search"]
 
     async def go():
         async with client("nederland") as c:
@@ -516,12 +523,12 @@ def test_a_repeated_search_is_answered_from_the_cache_until_a_crawl_node_changes
     asyncio.run(go())
 
 
-def test_index_versions_only_go_forward(monkeypatch, tmp_path):
-    nodes, router, client = federation(monkeypatch, tmp_path)
+def test_index_versions_only_go_forward(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    nodes, _, _ = federation(monkeypatch, tmp_path)
     reg = nodes["noord-brabant"].registry
     vught = reg.peers["vught"]
     boot = vught.index_v[0]  # when Vught started: its versions are (boot, writes since)
-    entry = lambda hb, v: {**nodes["vught"].registry.me.to_digest(), "heartbeat": hb, "index_v": v}
+    entry: Callable[[int, list[int]], dict[str, Any]] = lambda hb, v: {**nodes["vught"].registry.me.to_digest(), "heartbeat": hb, "index_v": v}
     reg.merge([entry(5, [boot, 5])])
     assert vught.index_v == (boot, 5)
     assert not vught.newer_index([boot, 4])   # a push that arrives after a later one: ignored

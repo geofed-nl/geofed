@@ -1,5 +1,6 @@
 import json
 import time
+from collections.abc import Collection
 from pathlib import Path
 
 from geofed.federation import Peer, Registry
@@ -9,15 +10,15 @@ from geofed.index import Stats, open_index, tokenize
 REGIONS = Path(__file__).resolve().parent.parent / "regions"
 
 
-def region(name):
+def region(name: str) -> Region:
     return Region(json.loads((REGIONS / f"{name}.geojson").read_text()))
 
 
-def test_haversine_amsterdam_paris():
+def test_haversine_amsterdam_paris() -> None:
     assert 425 < haversine_km(52.37, 4.90, 48.86, 2.35) < 435
 
 
-def test_bbox_around_contains_circle():
+def test_bbox_around_contains_circle() -> None:
     b = BBox.around(52.0, 5.0, 100)
     assert b.contains(5.0, 52.89) and b.contains(6.45, 52.0)
 
@@ -29,26 +30,26 @@ ACROSS_180 = Region({"type": "MultiPolygon", "coordinates": [
     [[[-180, -60], [-170, -60], [-170, 85], [-180, 85], [-180, -60]]]]})
 
 
-def test_region_contains_and_multipolygon():
+def test_region_contains_and_multipolygon() -> None:
     assert ACROSS_180.contains(35.68, 139.69)       # Tokyo
     assert ACROSS_180.contains(-13.8, -172.0)       # Samoa, west of -170
     assert not ACROSS_180.contains(52.37, 4.9)
     assert region("nederland").contains(52.09, 5.12) and not region("nederland").contains(50.85, 4.35)  # Utrecht, Brussel
 
 
-def test_region_bbox_intersection_inside_large_region():
+def test_region_bbox_intersection_inside_large_region() -> None:
     # small bbox entirely inside the region, touching no vertex
     assert RECT.intersects_bbox(BBox(4, 51, 6, 53))
     assert not RECT.intersects_bbox(BBox(-100, 30, -90, 40))
     assert region("noord-brabant").intersects_bbox(BBox(5.2, 51.6, 5.35, 51.69))
 
 
-def test_region_distance():
+def test_region_distance() -> None:
     assert RECT.distance_km(10, 10) == 0
     assert 100 < RECT.distance_km(0, -26) < 120  # ~1° west of the -25 edge
 
 
-def test_tokenize_strips_accents_and_stopwords():
+def test_tokenize_strips_accents_and_stopwords() -> None:
     assert tokenize("The Côte d'Ivoire cocoa") == ["cote", "ivoire", "cocoa"]
 
 
@@ -61,7 +62,7 @@ def _idx():
     return idx
 
 
-def test_search_text_geo_and_owner_filters():
+def test_search_text_geo_and_owner_filters() -> None:
     idx = _idx()
     assert {h["id"] for h in idx.search(["cocoa"], None)} == {"a", "c"}
     assert [h["id"] for h in idx.search(["cocoa"], None, bbox=BBox(-20, 0, 10, 20))] == ["a"]
@@ -69,7 +70,7 @@ def test_search_text_geo_and_owner_filters():
     assert [h["id"] for h in idx.search([], None, circle=(6.0, -75.0, 200))] == ["b"]
 
 
-def test_global_stats_change_scores():
+def test_global_stats_change_scores() -> None:
     idx = _idx()
     local = idx.search(["cocoa"], None)[0]["score"]
     # pretend the federation has many more docs containing 'cocoa' → lower idf
@@ -77,7 +78,7 @@ def test_global_stats_change_scores():
     assert idx.search(["cocoa"], glob)[0]["score"] < local
 
 
-def test_persistence_roundtrip(tmp_path):
+def test_persistence_roundtrip(tmp_path: Path) -> None:
     idx = open_index(str(tmp_path))
     idx.put({"id": "x", "title": "forest"}, "n1")
     idx.put({"id": "y", "title": "river"}, "n1")
@@ -86,7 +87,7 @@ def test_persistence_roundtrip(tmp_path):
     assert set(again.docs) == {"x"} and again.docs["x"].owner == "n1"
 
 
-def test_registry_failure_detection():
+def test_registry_failure_detection() -> None:
     me = Peer("vught", "http://v", region("vught"))
     reg = Registry(me, fail_after=0.2)
     reg.merge([Peer("s-hertogenbosch", "http://b", region("s-hertogenbosch"), heartbeat=1).to_dict(),
@@ -98,7 +99,7 @@ def test_registry_failure_detection():
     assert [p.id for p in reg.alive()] == ["vught"]
 
 
-def test_query_expansion_typos_and_compounds():
+def test_query_expansion_typos_and_compounds() -> None:
     from geofed.node import expand_query
     idx = open_index()
     idx.put({"id": "advent", "title": "2e adventszondag viering", "body": "kerk Helvoirt"}, "vught")
@@ -106,7 +107,7 @@ def test_query_expansion_typos_and_compounds():
     idx.put({"id": "zondag", "title": "Zondag markt", "body": "markt op zondag"}, "vught")
     idx.put({"id": "other", "title": "Voetbal", "body": "uitslagen"}, "vught")
 
-    def run(q):
+    def run(q: str) -> tuple[list[str], dict[str, list[str]]]:
         terms = tokenize(q)
         variants = idx.variants(terms, None)
         stats = idx.stats(terms + [v for vs in variants.values() for v in vs], None)
@@ -128,7 +129,7 @@ def test_query_expansion_typos_and_compounds():
     assert expanded == {}  # "markten" is 1 edit away, but "markt" exists, and it is no compound (+2 letters)
 
 
-def test_a_typo_that_is_on_a_page_too_is_corrected_and_a_word_seen_once_is_never_offered():
+def test_a_typo_that_is_on_a_page_too_is_corrected_and_a_word_seen_once_is_never_offered() -> None:
     from geofed.node import FUZZY_RATIO, corrects, expand_query
     idx = open_index()
     for i in range(12):  # the common spelling
@@ -137,11 +138,11 @@ def test_a_typo_that_is_on_a_page_too_is_corrected_and_a_word_seen_once_is_never
     idx.put({"id": "stray", "title": "Kermsis", "body": "kermsis"}, "vught")                        # once
     idx.put({"id": "kermis", "title": "Kermis", "body": "kermis in Vught"}, "vught")                # once too
 
-    def run(q):
+    def run(q: str) -> tuple[set[str], dict[str, list[str]]]:
         terms = tokenize(q)
         variants = idx.variants(terms, None)
         stats = idx.stats(terms + [v for vs in variants.values() for v in vs], None)
-        groups, expanded, spelling = expand_query(terms, variants, stats)
+        groups, _, spelling = expand_query(terms, variants, stats)
         return {h["id"] for h in idx.search(terms, stats, groups=groups, k=50)}, spelling
 
     # the typo is on one page: still corrected, the common spelling is 12 times more common
@@ -158,13 +159,13 @@ def test_a_typo_that_is_on_a_page_too_is_corrected_and_a_word_seen_once_is_never
     assert corrects(3, 3 * FUZZY_RATIO) and corrects(0, 1, min_df=1) and corrects(3, 3, min_df=1, ratio=1)
 
 
-def test_spelling_swaps_dutch_confusions_and_names_in_the_region():
+def test_spelling_swaps_dutch_confusions_and_names_in_the_region() -> None:
     from geofed.index import edit_cost
     from geofed.node import expand_query
     idx = open_index()
     n = 0
 
-    def put(word, times):
+    def put(word: str, times: int) -> None:
         nonlocal n
         for _ in range(times):
             n += 1
@@ -173,7 +174,7 @@ def test_spelling_swaps_dutch_confusions_and_names_in_the_region():
     put("advent", 3); put("kerstmarkt", 3); put("kerstmarka", 3); put("helvoirt", 3); put("helvert", 6)
     put("vught", 5); put("wijk", 3); put("bank", 4); put("band", 30)
 
-    def spelling(q, known=()):
+    def spelling(q: str, known: Collection[str] = ()) -> dict[str, list[str]]:
         terms = tokenize(q)
         variants = idx.variants(terms, None)
         stats = idx.stats(terms + [v for vs in variants.values() for v in vs], None)
@@ -196,7 +197,7 @@ def test_spelling_swaps_dutch_confusions_and_names_in_the_region():
     assert edit_cost("kaas", "kaas") == 0 and edit_cost("ab", "abcd") == 2
 
 
-def test_stems_and_compounds():
+def test_stems_and_compounds() -> None:
     from geofed.index import split_compound, stem
     from geofed.node import expand_query, form_candidates, word_forms
     pairs = [("markt", "markten"), ("fiets", "fietsen"), ("wandeling", "wandelingen"), ("huis", "huizen"),
@@ -218,7 +219,7 @@ def test_stems_and_compounds():
         ("f1", "Fiets", "fiets"), ("f2", "Fietsen", "fietsen"), ("kr", "Kraam", "kraam"), ("kr2", "Kraam", "kraam"),
         ("kmk", "Kerstmarktkraam", "kerstmarktkraam")]], "vught")
 
-    def search(q):
+    def search(q: str) -> list[str]:
         terms = tokenize(q)
         variants = idx.variants(terms, None)
         stats = idx.stats(terms + [v for vs in variants.values() for v in vs] + sorted(form_candidates(terms)), None)
@@ -238,7 +239,7 @@ def test_stems_and_compounds():
     assert "kmk" in search("kraam")   # the last part of a three-part compound
 
 
-def test_hierarchy_leaves_and_cycles():
+def test_hierarchy_leaves_and_cycles() -> None:
     reg = Registry(Peer("nederland", "http://nl", region("nederland"), children=["noord-brabant"]))
     reg.merge([Peer("noord-brabant", "http://nb", region("noord-brabant"), heartbeat=1,
                     children=["vught", "s-hertogenbosch", "nederland"]).to_dict(),   # a cycle back up
@@ -247,7 +248,7 @@ def test_hierarchy_leaves_and_cycles():
     assert [p.id for p in reg.leaves()] == ["vught"]
 
 
-def test_the_crawl_node_role_and_its_old_name():
+def test_the_crawl_node_role_and_its_old_name() -> None:
     from geofed.federation import Peer, Registry, role_of
     assert role_of("crawl") == role_of("gemeente") == role_of("") == role_of(None) == "crawl"
     assert role_of("", has_children=True) == role_of("aggregator") == "aggregator"

@@ -19,14 +19,14 @@ import os
 import re
 import time
 import uuid
-from collections import Counter, OrderedDict, defaultdict, deque
+from collections import Counter, OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
-from collections.abc import Collection, Iterable
-from typing import Literal
+from collections.abc import Awaitable, Callable, Collection, Iterable
+from typing import Any, Literal, cast
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
@@ -67,9 +67,9 @@ class DocIn(BaseModel):
     tags: list[str] = []
     location: Location | None = None
     kind: Literal["page", "news", "event"] = "page"
-    date: str | None = Field(None, max_length=40)   # news: published; event: start (ISO 8601)
-    ends: str | None = Field(None, max_length=40)   # event end
-    venue: str | None = Field(None, max_length=300)
+    date: str | None = Field(default=None, max_length=40)   # news: published; event: start (ISO 8601)
+    ends: str | None = Field(default=None, max_length=40)   # event end
+    venue: str | None = Field(default=None, max_length=300)
 
 
 class DeleteIn(BaseModel):
@@ -84,7 +84,7 @@ class InternalQuery(BaseModel):
     circle: list[float] | None = None  # lat, lon, radius_km
     near: list[float] | None = None    # lat, lon
     half_life_km: float = 500.0
-    stats: dict | None = None
+    stats: dict[str, Any] | None = None
     k: int = 10
     kind: str | None = None
     date_from: str | None = None
@@ -104,12 +104,12 @@ class HostIn(BaseModel):
 
 
 class PlacesIn(BaseModel):
-    names: list[dict] = Field(max_length=2000)
-    postcodes: list[str] | None = Field(None, max_length=500)
+    names: list[dict[str, Any]] = Field(max_length=2000)
+    postcodes: list[str] | None = Field(default=None, max_length=500)
 
 
 class FetchPlacesIn(BaseModel):
-    code: str | None = Field(None, max_length=10)
+    code: str | None = Field(default=None, max_length=10)
 
 
 class ParentIn(BaseModel):
@@ -117,12 +117,12 @@ class ParentIn(BaseModel):
 
 
 class RegionIn(BaseModel):
-    name: str | None = Field(None, max_length=200)
-    geojson: dict | None = None
+    name: str | None = Field(default=None, max_length=200)
+    geojson: dict[str, Any] | None = None
 
 
 class Gossip(BaseModel):
-    peers: list[dict]
+    peers: list[dict[str, Any]]
     sender: str = ""  # the address of the node gossiping: it holds the outlines it tells about
 
 
@@ -238,7 +238,7 @@ def form_candidates(terms: list[str]) -> set[str]:
     return out
 
 
-def word_forms(terms: list[str], df) -> dict[str, list[tuple[str, float]]]:
+def word_forms(terms: list[str], df: Callable[[str], int]) -> dict[str, list[tuple[str, float]]]:
     """Per query word the other forms it matches, with their weight: its stem as a word and as
     a stem of other words, the compounds it is part of, the compound it makes with the next or
     previous query word, and the parts of a query compound. Only forms that occur (df(term))."""
@@ -262,15 +262,16 @@ def word_forms(terms: list[str], df) -> dict[str, list[tuple[str, float]]]:
 KNOWN_BONUS = 2.3  # a spelling variant that is a name in the region (places, streets, sites): as if 10 times more common
 
 
-def likely_first(word: str, variants: Iterable[str], df, known: Collection[str] = ()) -> list[str]:
+def likely_first(word: str, variants: Iterable[str], df: Callable[[str], int], known: Collection[str] = ()) -> list[str]:
     """Spelling variants of word, the most likely meant first (index.spelling_score): common,
     a cheap mistake away, and a name in the region."""
     return sorted(variants, key=lambda w: (-spelling_score(word, w, df(w), KNOWN_BONUS if w in known else 0.0), w))
 
 
 def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: Stats,
-                 max_fuzzy: int = 3, max_compound: int = 5, rule: dict | None = None,
-                 known: Collection[str] = (), forms: dict[str, list[tuple[str, float]]] | None = None):
+                 max_fuzzy: int = 3, max_compound: int = 5, rule: dict[str, Any] | None = None,
+                 known: Collection[str] = (), forms: dict[str, list[tuple[str, float]]] | None = None
+                 ) -> tuple[list[list[tuple[str, float]]], dict[str, list[str]], dict[str, list[str]]]:
     """Turn each query term into a weighted group of alternatives.
 
     * Spelling variants for a word that occurs nowhere, or far less often than the variant
@@ -283,11 +284,13 @@ def expand_query(terms: list[str], variants: dict[str, dict[str, str]], stats: S
     word (word_forms). Scoring keeps every alternative below the word (index.weighted).
     Returns (groups, {term: [all variants used]}, {term: [spelling variants used]}).
     """
-    df = lambda w: stats.df.get(w, 0)
-    groups, expanded, spelling = [], {}, {}
+    df: Callable[[str], int] = lambda w: stats.df.get(w, 0)
+    groups: list[list[tuple[str, float]]] = []
+    expanded: dict[str, list[str]] = {}
+    spelling: dict[str, list[str]] = {}
     for t in terms:
         vs = variants.get(t, {})
-        by_df = lambda kind: sorted((w for w, k in vs.items() if k == kind), key=lambda w: (-df(w), w))
+        by_df: Callable[[str], list[str]] = lambda kind: sorted((w for w, k in vs.items() if k == kind), key=lambda w: (-df(w), w))
         fuzzy = likely_first(t, (w for w, k in vs.items() if k == "fuzzy" and corrects(df(t), df(w), **(rule or {}))),
                              df, known)[:max_fuzzy]
         compound = by_df("compound")[:max_compound]
@@ -313,7 +316,7 @@ class Node:
         self.domain = Domain(cfg.domain, cfg.url, cfg.node_id)
         self.admin = Admin(cfg.admin_file, public=self.domain.enabled, env_password=os.environ.get("GEOFED_ADMIN_PASSWORD"))
         self.registry = Registry(Peer(cfg.node_id, cfg.url, cfg.region, role=cfg.role), cfg.fail_after)
-        self._outlines: asyncio.Task | None = None  # fetching the outlines gossip says changed
+        self._outlines: asyncio.Task[None] | None = None  # fetching the outlines gossip says changed
         self.registry.accept = self.domain.accepts  # gossip only from names under the domain
         self.registry.scope = self.domain.in_scope  # and only about itself, its subtree, parent and siblings
         self.area = AreaStore(self, cfg.region_override_file)  # may replace cfg.region
@@ -324,9 +327,9 @@ class Node:
         # ---- result cache (see search): keyed by the index versions of the crawl nodes asked
         self._boot_ms = time.time_ns() // 1_000_000  # so a restarted crawl node's versions are higher
         self._loop: asyncio.AbstractEventLoop | None = None  # where index writes are announced
-        self._results: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+        self._results: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
         self._announced: dict[str, tuple[int, int]] = {}  # index versions still to tell the parents
-        self._pusher: asyncio.Task | None = None
+        self._pusher: asyncio.Task[None] | None = None
         if self.is_leaf:
             self.registry.me.index_v = (self._boot_ms, self.index.version)
             self.index.on_change = self._index_changed
@@ -356,6 +359,18 @@ class Node:
     @property
     def is_leaf(self) -> bool:
         return self.cfg.role == CRAWL
+
+    @property
+    def client(self) -> httpx.AsyncClient:
+        """The HTTP client to other nodes (made when the app starts)."""
+        if self.http is None:
+            raise RuntimeError("the node's HTTP client is not started yet")
+        return self.http
+
+    @property
+    def cached_results(self) -> int:
+        """How many search answers the result cache holds."""
+        return len(self._results)
 
     @property
     def ready(self) -> bool:
@@ -396,7 +411,7 @@ class Node:
 
     async def _gossip_with(self, url: str) -> None:
         try:
-            r = await self.http.post(f"{url}/federation/gossip",
+            r = await self.client.post(f"{url}/federation/gossip",
                                      json={"peers": self.registry.snapshot(to=url), "sender": self.cfg.url},
                                      timeout=1.0)
             self.registry.merge(r.json()["peers"], source=url)
@@ -406,10 +421,10 @@ class Node:
     async def _fetch_outlines(self, at_once: int = 5) -> None:
         """The outlines gossip says have changed (or never arrived): from the peer itself, else
         from the node that told us about it. A failure waits a while before the next try."""
-        async def one(p) -> None:
+        async def one(p: Peer) -> None:
             for base in dict.fromkeys(u for u in (p.url, p.source) if u and u != self.cfg.url):
                 try:
-                    r = await self.http.get(f"{base}/federation/region/{p.id}", timeout=3.0)
+                    r = await self.client.get(f"{base}/federation/region/{p.id}", timeout=3.0)
                     if r.status_code == 200 and r.json().get("region_v") == p.region_v:
                         p.set_region(Region(r.json()["region"]))
                         return
@@ -423,7 +438,7 @@ class Node:
     # to other nodes. Aggregators accept no documents at all. So whoever crawls for a region
     # has to do it on that region's crawl node: a province cannot crawl on behalf of the
     # crawl nodes below it.
-    def accepts(self, doc: dict) -> str | None:
+    def accepts(self, doc: dict[str, Any]) -> str | None:
         """None if this node stores the document, else the reason it does not."""
         if not self.is_leaf:
             return "aggregator"
@@ -439,12 +454,12 @@ class Node:
             return f"belongs to {owner.id}" if owner else "outside every crawl node"
         return None
 
-    async def ingest(self, docs: list[dict], adopt: bool = True) -> dict:
+    async def ingest(self, docs: list[dict[str, Any]], adopt: bool = True) -> dict[str, Any]:
         """adopt: attach documents to the entry for their website in the Sites list (a crawl
         started here attaches them to its own site instead)."""
         self._loop = asyncio.get_running_loop()
-        result: dict = {"stored": {}, "rejected": {}, "ids": []}
-        stored = []
+        result: dict[str, Any] = {"stored": {}, "rejected": {}, "ids": []}
+        stored: list[dict[str, Any]] = []
         for d in docs:
             d["id"] = d.get("id") or uuid.uuid4().hex
             result["ids"].append(d["id"])
@@ -461,7 +476,7 @@ class Node:
             self.sites.adopt(stored)
         return result
 
-    async def delete_everywhere(self, doc_id: str) -> dict:
+    async def delete_everywhere(self, doc_id: str) -> dict[str, bool]:
         """Remove a document from this crawl node's index (the only place it is kept)."""
         return {self.id: await self.delete_docs([doc_id]) == 1} if self.is_leaf else {}
 
@@ -525,11 +540,18 @@ class Node:
             if node_id in below and p is not None and p is not self.registry.me and p.newer_index(v):
                 self._announce(node_id, p.index_v)
 
+    async def changed_below_heard(self, changes: dict[str, list[int]]) -> None:
+        """changed_below, then wait until the parents heard, before the crawl node's write returns."""
+        self._loop = asyncio.get_running_loop()
+        self.changed_below(changes)
+        await self._parents_heard()
+
     def _cache_key(self, q: InternalQuery) -> str | None:
         """What a search's answer depends on: the query, and which crawl nodes it reaches with their
         index versions (and which children could not be asked). None: not known well enough to
         cache (a child or crawl node not in gossip yet, or one without a version)."""
         reg = self.registry
+        parts: list[list[Any]]
         if self.is_leaf:
             parts = [[self.id, list(reg.me.index_v)]]
         else:
@@ -554,13 +576,13 @@ class Node:
     # over every crawl node so BM25 scores compare across regions, (2) the query itself, each
     # crawl node returning its top k and each aggregator passing on the best k of its children.
     # Nothing is cached: every search asks the crawl nodes again.
-    async def _call(self, url: str, path: str, body: dict | None, timeout: float):
+    async def _call(self, url: str, path: str, body: dict[str, Any] | None, timeout: float) -> tuple[str, Any, float]:
         """POST (or GET without a body). Returns (status, payload, ms)."""
         t0 = time.perf_counter()
         ms = lambda: round((time.perf_counter() - t0) * 1000, 1)
         try:
-            r = await (self.http.post(f"{url}{path}", json=body, timeout=timeout) if body is not None
-                       else self.http.get(f"{url}{path}", timeout=timeout))
+            r = await (self.client.post(f"{url}{path}", json=body, timeout=timeout) if body is not None
+                       else self.client.get(f"{url}{path}", timeout=timeout))
             r.raise_for_status()
             return "ok", r.json(), ms()
         except httpx.TimeoutException:
@@ -568,10 +590,11 @@ class Node:
         except Exception as exc:
             return f"error: {type(exc).__name__}", None, ms()
 
-    def _children(self, q: InternalQuery) -> tuple[list[tuple[str, str]], dict[str, dict]]:
+    def _children(self, q: InternalQuery) -> tuple[list[tuple[str, str]], dict[str, dict[str, Any]]]:
         """The child regions to ask as (id, url), and a status for the ones that cannot be asked."""
         area = BBox(*q.bbox) if q.bbox else (BBox.around(*q.circle) if q.circle else None)
-        ask, skipped = [], {}
+        ask: list[tuple[str, str]] = []
+        skipped: dict[str, dict[str, Any]] = {}
         for cid in self.children.ids:
             p = self.registry.peers.get(cid)
             url = self.children.url_of(cid)
@@ -587,7 +610,8 @@ class Node:
                 ask.append((cid, url))                     # alive, or not in gossip yet: just ask
         return ask, skipped
 
-    async def _ask(self, cid: str, url: str, endpoint: str, body: dict, timeout: float):
+    async def _ask(self, cid: str, url: str, endpoint: str, body: dict[str, Any], timeout: float
+                   ) -> tuple[str, Any, float]:
         """Ask one child, like _call, but without waiting much longer than it usually takes:
         after its usual time ask once more (whichever answer comes first counts), after twice
         that give up and call it "slow" (see Latency). Only for a crawl node: an aggregator
@@ -600,7 +624,8 @@ class Node:
         t0 = time.perf_counter()
         took = lambda: time.perf_counter() - t0
         call = lambda: asyncio.create_task(self._call(url, endpoint, body, timeout))
-        pending, failed = {call()}, None
+        pending = {call()}
+        failed: tuple[str, Any, float] | None = None
         try:
             while pending:
                 until = [d for d in (hedge, give_up) if d is not None]
@@ -619,17 +644,19 @@ class Node:
                 elif give_up is not None and took() >= give_up and pending:
                     self.latency.record(cid, took())  # counts with the time it was given
                     return "slow", None, round(took() * 1000, 1)
+            assert failed is not None  # pending only runs out once every answer failed
             return failed
         finally:
             for task in pending:
                 task.cancel()
 
-    async def _fan_out(self, q: InternalQuery, endpoint: str, extra: dict | None = None):
+    async def _fan_out(self, q: InternalQuery, endpoint: str, extra: dict[str, Any] | None = None
+                       ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         ask, nodes = self._children(q)
         body = {**q.model_dump(), **(extra or {}), "path": q.path + [self.id],
                 "timeout": max(0.3, q.timeout - 0.2)}  # leave each level time to merge
         res = await asyncio.gather(*(self._ask(cid, url, endpoint, body, q.timeout) for cid, url in ask))
-        out = []
+        out: list[dict[str, Any]] = []
         for (cid, _), (st, payload, ms) in zip(ask, res):
             if st == "ok":
                 out.append(payload)
@@ -639,18 +666,18 @@ class Node:
         return out, nodes
 
     # ---- status of the tree below (live: every node is asked now) ------------
-    async def status(self, path: list[str], timeout: float = 2.0) -> dict:
+    async def status(self, path: list[str], timeout: float = 2.0) -> dict[str, Any]:
         me = self.registry.me
-        out = {"id": self.id, "name": me.name, "role": self.cfg.role, "url": self.cfg.url,
+        out: dict[str, Any] = {"id": self.id, "name": me.name, "role": self.cfg.role, "url": self.cfg.url,
                "status": "up", "docs": me.doc_count, "contact": self.settings.contact}
         if self.is_leaf:
             return out
         path = path + [self.id]
 
-        async def child(cid: str) -> dict:
+        async def child(cid: str) -> dict[str, Any]:
             p = self.registry.peers.get(cid)
             e = self.children.entries.get(cid, {})
-            base = {"id": cid, "name": self.children.name_of(cid), "configured_url": e.get("url"),
+            base: dict[str, Any] = {"id": cid, "name": self.children.name_of(cid), "configured_url": e.get("url"),
                     "role": p.role if p else None, "url": self.children.url_of(cid),
                     "last_seen_s": round(time.monotonic() - p.updated_at, 1) if p else None,
                     # how long its searches usually take; a search stops waiting about twice that
@@ -670,23 +697,24 @@ class Node:
         out["children"] = list(await asyncio.gather(*(child(c) for c in self.children.ids)))
         return out
 
-    def _leaf_stats(self, q: InternalQuery) -> dict:
+    def _leaf_stats(self, q: InternalQuery) -> dict[str, Any]:
         t0 = time.perf_counter()
         mine = {self.id}
         variants = self.index.variants(q.terms, mine) if q.expand else {}
         extra = [v for vs in variants.values() for v in vs] + (sorted(form_candidates(q.terms)) if q.expand else [])
-        out = self.index.stats(list(q.terms) + extra, mine).to_dict()
+        out: dict[str, Any] = self.index.stats(list(q.terms) + extra, mine).to_dict()
         out["variants"] = variants
         out["nodes"] = {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1)}}
         return out
 
-    async def tree_stats(self, q: InternalQuery) -> dict:
+    async def tree_stats(self, q: InternalQuery) -> dict[str, Any]:
         """Phase 1: document frequencies, plus (with expand) words related to the query terms,
         so the coordinator can expand the query from the numbers of the whole tree."""
         if self.is_leaf:
             return await asyncio.to_thread(self._leaf_stats, q)
         parts, nodes = await self._fan_out(q, "/internal/stats")
-        stats, variants = Stats(), {}
+        stats = Stats()
+        variants: dict[str, dict[str, str]] = {}
         for part in parts:
             stats.merge(Stats.from_dict(part))
             for t, vs in part.get("variants", {}).items():
@@ -699,28 +727,31 @@ class Node:
         box = BBox(*q.bbox) if q.bbox else BBox.around(*q.circle) if q.circle else None
         return box is not None and self.cfg.region.intersects_bbox(box)
 
-    def _leaf_search(self, q: InternalQuery) -> dict:
+    def _leaf_search(self, q: InternalQuery) -> dict[str, Any]:
         """This crawl node's part of a search (see tree_search)."""
         two_phase = q.stats is not None or q.groups is not None
         t0 = time.perf_counter()
         mine = {self.id}
-        stats, groups, expanded, fuzzy = (Stats.from_dict(q.stats) if q.stats else None), q.groups, {}, {}
+        stats, groups = (Stats.from_dict(q.stats) if q.stats else None), q.groups
+        expanded: dict[str, list[str]] = {}
+        fuzzy: dict[str, list[str]] = {}
         known: list[str] = []
         forms: dict[str, list[tuple[str, float]]] = {}
+        own: Stats | None = None  # one phase: this crawl node's own statistics
         if not two_phase:
             variants = self.index.variants(q.terms, mine) if q.terms else {}
-            stats = self.index.stats(list(q.terms) + [v for vs in variants.values() for v in vs]
-                                     + sorted(form_candidates(q.terms)), mine)
-            forms = word_forms(q.terms, lambda w: stats.df.get(w, 0))  # stems, compounds and their parts
+            stats = own = self.index.stats(list(q.terms) + [v for vs in variants.values() for v in vs]
+                                           + sorted(form_candidates(q.terms)), mine)
+            forms = word_forms(q.terms, lambda w: own.df.get(w, 0))  # stems, compounds and their parts
             names = self.places.known_words()  # place, street and site names: preferred corrections
             known = sorted({w for vs in variants.values() for w, kind in vs.items() if kind == "fuzzy" and w in names})
             # leniently: a variant in one document here may be in more elsewhere (the top decides)
             groups, expanded, fuzzy = expand_query(q.terms, variants, stats, rule=LENIENT, known=known, forms=forms)
-        hits = self.index.search(
+        hits: list[dict[str, Any]] = self.index.search(
             q.terms, stats, owners=mine,
             bbox=BBox(*q.bbox) if q.bbox else None,
-            circle=tuple(q.circle) if q.circle else None,
-            near=tuple(q.near) if q.near else None,
+            circle=cast(tuple[float, float, float], tuple(q.circle)) if q.circle else None,
+            near=cast(tuple[float, float], tuple(q.near)) if q.near else None,
             half_life_km=q.half_life_km, k=q.k * OVERSAMPLE,
             groups=[[(t, w) for t, w in g] for g in groups] if groups else None,
             kind=q.kind, date_from=q.date_from, sort=q.sort,
@@ -731,16 +762,16 @@ class Node:
             h["site_types"] = self.sites.types_of_doc(h.get("id", ""))  # overheid, nieuws, …
             if not h.get("location"):
                 h["area"] = self.id  # about the node's whole region
-        out = {"hits": merge_hits(hits, q.sort, q.k if two_phase else q.k * OVERSAMPLE),
+        out: dict[str, Any] = {"hits": merge_hits(hits, q.sort, q.k if two_phase else q.k * OVERSAMPLE),
                "nodes": {self.id: {"status": "ok", "ms": round((time.perf_counter() - t0) * 1000, 1),
                                    "hits": len(hits)}}}
-        if not two_phase:
-            stats = Stats(stats.n_docs, stats.total_len, {t: n for t, n in stats.df.items() if n})  # what occurs
+        if own is not None:
+            stats = Stats(own.n_docs, own.total_len, {t: n for t, n in own.df.items() if n})  # what occurs
             out.update(stats=stats.to_dict(), expanded=expanded, fuzzy=fuzzy, known=known,
                        forms={t: [f for f, _ in fs] for t, fs in forms.items()})
         return out
 
-    async def tree_search(self, q: InternalQuery) -> dict:
+    async def tree_search(self, q: InternalQuery) -> dict[str, Any]:
         """The best hits of this node's tree, in one round trip.
 
         A crawl node expands the query with its own words, scores with its own statistics and
@@ -755,12 +786,16 @@ class Node:
         parts, nodes = await self._fan_out(q, "/internal/search")
         if two_phase:
             return {"hits": merge_hits([h for part in parts for h in part["hits"]], q.sort, q.k), "nodes": nodes}
-        stats, expanded, fuzzy, forms, known = Stats(), {}, {}, {}, set()
+        stats = Stats()
+        expanded: dict[str, list[str]] = {}
+        fuzzy: dict[str, list[str]] = {}
+        forms: dict[str, list[str]] = {}
+        known: set[str] = set()
         for part in parts:
             stats.merge(Stats.from_dict(part.get("stats") or {"n_docs": 0, "total_len": 0, "df": {}}))
             known.update(part.get("known") or [])
             for key, into in (("expanded", expanded), ("fuzzy", fuzzy), ("forms", forms)):
-                for t, ws in (part.get(key) or {}).items():
+                for t, ws in cast(dict[str, list[str]], part.get(key) or {}).items():
                     into[t] = list(dict.fromkeys(into.get(t, []) + ws))
         # leniently too: only the top has the whole tree's statistics
         hits = rescored([h for part in parts for h in part["hits"]], q.terms, stats, fuzzy, rule=LENIENT, forms=forms)
@@ -769,10 +804,11 @@ class Node:
 
     RESULT_TTL = 300.0  # seconds: a cached answer is not kept longer than this in any case
 
-    async def search(self, q: str, bbox: BBox | None, circle, near, half_life_km: float,
+    async def search(self, q: str, bbox: BBox | None, circle: tuple[float, float, float] | None,
+                     near: tuple[float, ...] | None, half_life_km: float,
                      k: int, timeout: float, kind: str | None = None, sort: str = "relevance",
                      upcoming: bool = False, past_events: bool = False, if_none_match: str | None = None,
-                     prev: str | None = None) -> dict:
+                     prev: str | None = None) -> dict[str, Any]:
         """The search, answered from the result cache while no crawl node it reaches has changed.
         "etag" in the answer: its cache key (None: not cacheable); with if_none_match equal to
         it, {"not_modified": True, "etag": …} instead, without searching. A search for words,
@@ -795,8 +831,10 @@ class Node:
                 self.missed.record(q, len(hits), prev)
         return out
 
-    async def _cached_search(self, q, bbox, circle, near, half_life_km, k, timeout, kind, sort,
-                             upcoming, past_events, if_none_match) -> dict:
+    async def _cached_search(self, q: str, bbox: BBox | None, circle: tuple[float, float, float] | None,
+                             near: tuple[float, ...] | None, half_life_km: float, k: int, timeout: float,
+                             kind: str | None, sort: str, upcoming: bool, past_events: bool,
+                             if_none_match: str | None) -> dict[str, Any]:
         self._loop = asyncio.get_running_loop()
         t0 = time.perf_counter()
         terms = tokenize(q)
@@ -827,7 +865,7 @@ class Node:
                 self._results.popitem(last=False)
         return out
 
-    async def _search(self, base: InternalQuery, q: str, terms: list[str], sort: str, k: int, t0: float) -> dict:
+    async def _search(self, base: InternalQuery, q: str, terms: list[str], sort: str, k: int, t0: float) -> dict[str, Any]:
         # one round: every crawl node expands and scores itself, every level scores again with the
         # statistics of its subtree, so here they are the whole tree's (see tree_search)
         res = await self.tree_search(base)
@@ -835,7 +873,7 @@ class Node:
         expanded, spelling = summarize_expansion(terms, res.get("expanded", {}), res.get("fuzzy", {}), stats,
                                                  known=set(res.get("known") or []))
         # the last scoring: only the variants the whole tree settled on (its most common ones)
-        forms = res.get("forms") or {}  # stems and compounds: always counted, never listed as "also looked for"
+        forms: dict[str, list[str]] = res.get("forms") or {}  # stems and compounds: always counted, never listed as "also looked for"
         allow = {t: expanded.get(t, []) + forms.get(t, []) for t in terms}
         hits = merge_hits(rescored(res["hits"], terms, stats, res.get("fuzzy", {}), allow=allow, forms=forms), sort, k)
         for h in hits:
@@ -851,20 +889,20 @@ class Node:
         }
 
 
-def rescored(hits: list[dict], terms: list[str], stats: Stats, fuzzy: dict[str, list[str]],
-             allow: dict[str, list[str]] | None = None, rule: dict | None = None,
-             forms: dict[str, list[str]] | None = None) -> list[dict]:
+def rescored(hits: list[dict[str, Any]], terms: list[str], stats: Stats, fuzzy: dict[str, list[str]],
+             allow: dict[str, list[str]] | None = None, rule: dict[str, Any] | None = None,
+             forms: dict[str, list[str]] | None = None) -> list[dict[str, Any]]:
     """The hits scored again with these statistics. A spelling variant only counts where it
     corrects the word in them (see corrects): a crawl node without the word looked for its
     variants, but where the word itself is common elsewhere, that is what the query meant.
     allow (at the top): per word only the variants the whole tree settled on, as one
     expansion for all would; forms: the word forms used (word_forms), never skipped."""
-    df = lambda w: stats.df.get(w, 0)
+    df: Callable[[str], int] = lambda w: stats.df.get(w, 0)
     forms = forms or {}
     skip = [{v for v in fuzzy.get(t, []) if not corrects(df(t), df(v), **(rule or {}))} - set(forms.get(t, ()))
             for t in terms]
     only = [{t, *allow.get(t, [])} for t in terms] if allow is not None else None
-    out = []
+    out: list[dict[str, Any]] = []
     for h in hits:
         if "_m" not in h:
             out.append(h)
@@ -876,12 +914,14 @@ def rescored(hits: list[dict], terms: list[str], stats: Stats, fuzzy: dict[str, 
 
 
 def summarize_expansion(terms: list[str], expanded: dict[str, list[str]], fuzzy: dict[str, list[str]],
-                        stats: Stats, max_fuzzy: int = 3, max_compound: int = 5, known: Collection[str] = ()):
+                        stats: Stats, max_fuzzy: int = 3, max_compound: int = 5, known: Collection[str] = ()
+                        ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     """What the search says it also looked for, from what the crawl nodes used: spelling variants
     where they correct the word (see corrects), the likely ones first (as expand_query does;
     known: the variants that are names in a crawl node's region)."""
-    df = lambda w: stats.df.get(w, 0)
-    out, spelling = {}, {}
+    df: Callable[[str], int] = lambda w: stats.df.get(w, 0)
+    out: dict[str, list[str]] = {}
+    spelling: dict[str, list[str]] = {}
     for t in dict.fromkeys(terms):
         fz = likely_first(t, (w for w in fuzzy.get(t, []) if corrects(df(t), df(w))), df, known)[:max_fuzzy]
         comp = sorted((w for w in expanded.get(t, []) if w not in set(fuzzy.get(t, []))), key=lambda w: (-df(w), w))[:max_compound]
@@ -892,7 +932,7 @@ def summarize_expansion(terms: list[str], expanded: dict[str, list[str]], fuzzy:
     return out, spelling
 
 
-def _same(h: dict) -> str:
+def _same(h: dict[str, Any]) -> str:
     """What makes two hits the same: one document, or one event (the same name on the same day,
     from an agenda, the event's own page and the organiser's website)."""
     if h.get("kind") == "event" and h.get("date"):
@@ -900,8 +940,8 @@ def _same(h: dict) -> str:
     return h["id"]
 
 
-def merge_hits(hits: list[dict], sort: str, k: int) -> list[dict]:
-    best: dict[str, dict] = {}
+def merge_hits(hits: list[dict[str, Any]], sort: str, k: int) -> list[dict[str, Any]]:
+    best: dict[str, dict[str, Any]] = {}
     for h in hits:
         key = _same(h)
         if key not in best or h["score"] > best[key]["score"]:
@@ -928,7 +968,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         schedule.cancel()
         for t in node.sites.tasks.values():
             t.cancel()
-        await node.http.aclose()
+        await node.client.aclose()
 
     app = FastAPI(title=f"geofed node {cfg.node_id}", lifespan=lifespan)
     app.state.node = node
@@ -982,7 +1022,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     def get_settings():
         return {**node.settings.public(), "crawls": node.is_leaf, "node": node_info()}
 
-    def node_info() -> dict:
+    def node_info() -> dict[str, Any]:
         return {"id": node.id, "role": node.cfg.role, "ready": node.ready, "url": node.cfg.url}
 
     @app.put("/settings", dependencies=ADMIN)
@@ -1069,9 +1109,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.post("/federation/changed")
     async def changed(c: Changed):
         """A crawl node below wrote to its index: what this node cached for it is out of date."""
-        node._loop = asyncio.get_running_loop()
-        node.changed_below(c.changes)
-        await node._parents_heard()  # and on up, before the crawl node's write returns
+        await node.changed_below_heard(c.changes)
         return {"ok": True}
 
     # -- the place names of the node's region (places.py): which articles of general websites count
@@ -1102,7 +1140,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             raise HTTPException(400, str(exc))
 
     # -- joining: the aggregator this node hangs under (membership.py)
-    def parent_info() -> dict:
+    def parent_info() -> dict[str, Any]:
         info = node.membership.info()
         return {**info, "state": "setup" if not node.ready and info["url"] else info["state"], "node": node_info()}
 
@@ -1205,7 +1243,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     # -- the crawl list. A node manages and crawls only its own sites: there is no
     #    forwarding, so no node can start a crawl on another, and aggregators have none.
-    async def at_region(rid: str, request: Request, local, body: dict | None = None):
+    async def at_region[T](rid: str, request: Request, local: Callable[[], Awaitable[T]],
+                           body: dict[str, Any] | None = None) -> T:
         if rid != node.id:
             peer = node.registry.peers.get(rid)
             where = f" ({peer.url})" if peer else ""
@@ -1279,7 +1318,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return await at_region(rid, request, local)
 
     @app.post("/regions/{rid}/sites/include", dependencies=ADMIN)
-    async def include_site(rid: str, body: dict, request: Request):
+    async def include_site(rid: str, body: dict[str, Any], request: Request):
         """Put a removed site back in the list, with its settings: {"url": …}."""
         async def local():
             return node.sites.include(str(body.get("url", "")))
@@ -1310,6 +1349,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     # -- public search
     @app.get("/search")
     async def search(
+        request: Request, response: Response,
         q: str = "",
         bbox: str | None = Query(None, description="minLon,minLat,maxLon,maxLat"),
         lat: float | None = None, lon: float | None = None,
@@ -1324,7 +1364,6 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         past_events: bool = Query(False, description="also return events that ended before today"),
         prev: str | None = Query(None, max_length=200, description="the search just before this one, if it "
                                  "found nothing or little (the missed log: what people searched next)"),
-        request: Request = None, response: Response = None,
     ):
         try:
             b = BBox.parse(bbox) if bbox else None
@@ -1345,8 +1384,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         headers = {"ETag": f'"{res["etag"]}"', "Cache-Control": "no-cache"} if res.get("etag") else {}
         if res.get("not_modified"):
             return Response(status_code=304, headers=headers)
-        if response is not None:
-            response.headers.update(headers)
+        response.headers.update(headers)
         return res
 
     return app

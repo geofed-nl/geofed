@@ -15,16 +15,20 @@ import math
 import os
 import re
 import threading
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 import unicodedata
 from collections import Counter, OrderedDict, defaultdict
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Callable, Iterable
+from typing import TYPE_CHECKING, Any, Protocol, TextIO, TypedDict, Unpack, overload
 
-import snowballstemmer
+import snowballstemmer  # pyright: ignore[reportMissingTypeStubs]  # no stubs; typed via _Stemmer below
 
 from .geo import BBox, haversine_km
+
+if TYPE_CHECKING:
+    from .index_sqlite import SqliteIndex
 
 _TOKEN = re.compile(r"\w+", re.UNICODE)
 STOPWORDS = frozenset(
@@ -36,14 +40,14 @@ FRESH_BOOST, FRESH_HALF_LIFE_DAYS = 0.6, 14.0  # recent news / soon events: up t
 PAST_EVENT_FACTOR = 0.5
 
 
-def _day(iso) -> dt.date | None:
+def _day(iso: Any) -> dt.date | None:
     try:
         return dt.date.fromisoformat(iso[:10]) if iso else None
     except (TypeError, ValueError):
         return None
 
 
-def freshness(data: dict, today: dt.date) -> float:
+def freshness(data: dict[str, Any], today: dt.date) -> float:
     """Ranking factor from a document's date: fresh news and upcoming events first."""
     kind = data.get("kind")
     if kind == "news":
@@ -78,7 +82,7 @@ def impact(tf: int, length: int, ref: float) -> float:
     return tf * (K1 + 1) / (tf + K1 * (1 - B + B * length / ref))
 
 
-def bucket_of(data: dict) -> str:
+def bucket_of(data: dict[str, Any]) -> str:
     """Which freshness bucket a document is in: "p" (never above 1), "nYYYY-MM" (news of
     that month) or "eYYYY-MM" (events starting that month)."""
     kind = data.get("kind")
@@ -104,13 +108,14 @@ def bucket_bound(bucket: str, today: dt.date) -> float:
     return 1 + FRESH_BOOST * 0.5 ** (days / FRESH_HALF_LIFE_DAYS)
 
 
-class Stream:
+class Stream[I]:
     """One word's postings in one bucket, highest key first (for pruned_rank). Hands them
     out in growing batches; skip: ids whose stored key may be stale (the caller scores them
     anyway)."""
     FIRST, MOST = 64, 4096
+    scale: float  # set by pruned_rank
 
-    def __init__(self, keys, ids, ref: float, skip=frozenset()):
+    def __init__(self, keys: list[float], ids: list[I], ref: float, skip: frozenset[I] = frozenset()):
         self.keys, self.ids, self.ref, self.skip = keys, ids, ref, skip  # ref: the keys' average length
         self.pos, self.batch = 0, self.FIRST
 
@@ -122,7 +127,7 @@ class Stream:
         self._fill(self.pos + 1)
         return self.keys[self.pos] if self.pos < len(self.keys) else 0.0
 
-    def take(self) -> list[str]:
+    def take(self) -> list[I]:
         self._fill(self.pos + self.batch)
         out = self.ids[self.pos:self.pos + self.batch]
         self.pos += self.batch
@@ -145,7 +150,7 @@ def _within_edits(a: str, b: str, maxd: int) -> bool:
     neighbouring letters as one edit) is at most maxd (with early exit)."""
     if abs(len(a) - len(b)) > maxd:
         return False
-    before, prev = None, list(range(len(b) + 1))
+    before = prev = list(range(len(b) + 1))  # before: read from the second row on
     for i, ca in enumerate(a, 1):
         cur = [i]
         for j, cb in enumerate(b, 1):
@@ -186,13 +191,13 @@ def filing_keys(w: str) -> list[str]:
 CHEAP = 0.5      # a Dutch confusion, or a doubled letter put in or left out
 NEIGHBOUR = 0.75  # a letter changed into one next to it on the keyboard
 _CONFUSE = [("ij", "ei"), ("ij", "y"), ("ei", "y"), ("au", "ou"), ("ch", "g"), ("sch", "s"), ("s", "z"), ("f", "v")]
-_CONFUSE += [(b, a) for a, b in _CONFUSE]
+_CONFUSE.extend([(b, a) for a, b in _CONFUSE])
 _AT_END = [("dt", "t"), ("dt", "d"), ("d", "t")]
-_AT_END += [(b, a) for a, b in _AT_END]
+_AT_END.extend([(b, a) for a, b in _AT_END])
 _ROWS = ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
 _NEAR = {(a, b) for r in _ROWS for a, b in zip(r, r[1:])}
-_NEAR |= {(u[i], d[i]) for u, d in zip(_ROWS, _ROWS[1:]) for i in range(len(d))}
-_NEAR |= {(b, a) for a, b in _NEAR}
+_NEAR.update({(u[i], d[i]) for u, d in zip(_ROWS, _ROWS[1:]) for i in range(len(d))})
+_NEAR.update({(b, a) for a, b in _NEAR})
 
 
 def edit_cost(a: str, b: str) -> float:
@@ -348,6 +353,12 @@ class _Vocabulary:
         return {w for w in found if len(w) >= len(t) + extra and w in self.words}
 
 
+def _count_down[K](c: Counter[K], k: K) -> None:
+    c[k] -= 1
+    if not c[k]:
+        del c[k]
+
+
 class _Extent:
     """The bounding box of one owner's located documents, kept up to date as they come and go.
 
@@ -359,7 +370,7 @@ class _Extent:
         self.live: Counter[tuple[float, float]] = Counter()
         self.lats: Counter[float] = Counter()
         self.lons: Counter[float] = Counter()
-        self.heaps: tuple[list, list, list, list] = ([], [], [], [])  # min lat, -max lat, min lon, -max lon
+        self.heaps: tuple[list[float], list[float], list[float], list[float]] = ([], [], [], [])  # min lat, -max lat, min lon, -max lon
         self._mu = threading.Lock()  # readers share the index's read lock; this guards the pops
 
     def add(self, lat: float, lon: float) -> None:
@@ -370,10 +381,9 @@ class _Extent:
             heapq.heappush(h, v)
 
     def remove(self, lat: float, lon: float) -> None:
-        for c, k in ((self.live, (lat, lon)), (self.lats, lat), (self.lons, lon)):
-            c[k] -= 1
-            if not c[k]:
-                del c[k]
+        _count_down(self.live, (lat, lon))
+        _count_down(self.lats, lat)
+        _count_down(self.lons, lon)
         if sum(map(len, self.heaps)) > 8 * len(self.live) + 256:  # mostly removed: start afresh
             self.heaps = ([], [], [], [])
             for (la, lo), n in self.live.items():
@@ -387,7 +397,7 @@ class _Extent:
         if not self.live:
             return None
         with self._mu:
-            out = []
+            out: list[float] = []
             for h, c, sign in zip(self.heaps, (self.lats, self.lats, self.lons, self.lons), (1, -1, 1, -1)):
                 while h[0] * sign not in c:
                     heapq.heappop(h)
@@ -399,7 +409,8 @@ class _Extent:
 COMPOUND_EXTRA = 3  # a compound is at least this many letters longer than the word in it
 
 
-def pick_variants(terms: Iterable[str], longer, near, df, per_kind: int) -> dict[str, dict[str, str]]:
+def pick_variants(terms: Iterable[str], longer: Callable[[str], set[str]], near: Callable[[str, int], set[str]],
+                  df: Callable[[str], int], per_kind: int) -> dict[str, dict[str, str]]:
     """variants() for any backend: longer(t) gives compounds, near(t, maxd) spelling variants,
     df(w) a word's document frequency."""
     out: dict[str, dict[str, str]] = {}
@@ -409,7 +420,7 @@ def pick_variants(terms: Iterable[str], longer, near, df, per_kind: int) -> dict
         maxd = 2 if len(t) >= 8 else 1
         compound = longer(t)
         fuzzy = near(t, maxd) - compound
-        found = {}
+        found: dict[str, str] = {}
         # spelling variants: the likely ones first (spelling_score); compounds: the common ones
         ranked = sorted(((spelling_score(t, w, df(w)), df(w), w) for w in fuzzy), reverse=True)
         found.update({w: "fuzzy" for _, n, w in ranked[:per_kind] if n})
@@ -432,7 +443,13 @@ STEM, PART = "=", "+"
 SPLIT_MIN_DF = 2   # a part of a compound is a word in at least this many documents
 PART_MIN = 4       # and at least this long
 LINKS = ("", "s", "en", "e")  # what Dutch puts between the parts: advent-s-zondag, boek-en-kast
-_porter = snowballstemmer.stemmer("dutch_porter")
+
+
+class _Stemmer(Protocol):
+    def stemWord(self, word: str) -> str: ...
+
+
+_porter: _Stemmer = snowballstemmer.stemmer("dutch_porter")  # pyright: ignore[reportUnknownMemberType]  # untyped lang parameter
 
 
 def derived(term: str) -> bool:
@@ -485,7 +502,7 @@ def split_compound(w: str, known: Callable[[str], bool], parts: int = 3) -> list
     return None
 
 
-def index_terms(token_lists: list[list[str]], df: Callable[[set[str]], dict[str, int]]) -> list[Counter]:
+def index_terms(token_lists: list[list[str]], df: Callable[[set[str]], dict[str, int]]) -> list[Counter[str]]:
     """What each of a batch of documents (their words) is indexed under: its words and their
     stems and compound parts. df(words): their document frequency in the index; a part is
     known if it is in SPLIT_MIN_DF documents, counting those of the batch."""
@@ -496,14 +513,17 @@ def index_terms(token_lists: list[list[str]], df: Callable[[set[str]], dict[str,
     # what split_compound asks, in two rounds instead of every part of every word: how each word
     # starts and ends, then (where its start is a word) how the rest after it starts
     ends = {x for w in long for i in range(PART_MIN, len(w) - PART_MIN + 1) for x in (w[:i], w[i:])}
-    seen = df(ends) if ends else {}
-    known = lambda x: seen.get(x, 0) + batch.get(x, 0) >= SPLIT_MIN_DF
+    seen: dict[str, int] = df(ends) if ends else {}
+
+    def known(x: str) -> bool:
+        return seen.get(x, 0) + batch.get(x, 0) >= SPLIT_MIN_DF
+
     mids = {r[:j] for w in long for i in range(PART_MIN, len(w) - PART_MIN + 1) if known(w[:i])
             for r in (w[i:], w[i + 1:], w[i + 2:]) if len(r) >= 2 * PART_MIN
             for j in range(PART_MIN, len(r) - PART_MIN + 1)} - ends
     seen.update(df(mids) if mids else {})
     extra: dict[str, list[str]] = {}
-    out = []
+    out: list[Counter[str]] = []
     for toks in token_lists:
         tf = Counter(toks)
         for w, n in list(tf.items()):
@@ -516,7 +536,7 @@ def index_terms(token_lists: list[list[str]], df: Callable[[set[str]], dict[str,
     return out
 
 
-def doc_tokens(doc: dict) -> list[str]:
+def doc_tokens(doc: dict[str, Any]) -> list[str]:
     """The words a document is indexed under: the title counts twice."""
     text = " ".join(str(doc.get(k) or "") for k in ("title", "title", "body"))
     text += " " + " ".join(doc.get("tags") or [])
@@ -533,7 +553,7 @@ def tokenize(text: str) -> list[str]:
 class Stats:
     n_docs: int = 0
     total_len: int = 0
-    df: dict[str, int] = field(default_factory=dict)
+    df: dict[str, int] = field(default_factory=dict[str, int])
 
     def merge(self, o: "Stats") -> None:
         self.n_docs += o.n_docs
@@ -550,11 +570,11 @@ class Stats:
         df = self.df.get(t, 0)
         return math.log(1 + (self.n_docs - df + 0.5) / (df + 0.5))
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {"n_docs": self.n_docs, "total_len": self.total_len, "df": self.df}
 
     @classmethod
-    def from_dict(cls, d: dict) -> "Stats":
+    def from_dict(cls, d: dict[str, Any]) -> "Stats":
         return cls(d["n_docs"], d["total_len"], dict(d["df"]))
 
 
@@ -562,9 +582,9 @@ class Stats:
 class Doc:
     id: str
     owner: str
-    data: dict
+    data: dict[str, Any]
     length: int
-    tf: Counter
+    tf: dict[str, int]  # a Counter, or (SqliteIndex) a dict of only the query's words
     lat: float | None
     lon: float | None
     bucket: str = "p"  # see bucket_of
@@ -574,7 +594,11 @@ class Doc:
         return self.lat is not None and self.lon is not None
 
 
-def _cell(lat: float, lon: float) -> tuple[int, int]:
+Group = list[tuple[str, float]]  # a query word's weighted alternatives
+Ranked = tuple[float, float | None, Doc, float]  # rank(): (score, distance, doc, factor)
+
+
+def grid_cell(lat: float, lon: float) -> tuple[int, int]:
     return (math.floor(lat / GRID_DEG), math.floor(lon / GRID_DEG))
 
 
@@ -589,7 +613,7 @@ class RWLock:
         self._waiting = 0
 
     @contextmanager
-    def read(self):
+    def read(self) -> Generator[None]:
         with self._cond:
             while self._writer or self._waiting:
                 self._cond.wait()
@@ -603,7 +627,7 @@ class RWLock:
                     self._cond.notify_all()
 
     @contextmanager
-    def write(self):
+    def write(self) -> Generator[None]:
         with self._cond:
             self._waiting += 1
             while self._writer or self._readers:
@@ -636,7 +660,7 @@ class _Impact:
         for i in ix.postings.get(t, ()):
             d = ix.docs[i]
             rows[d.bucket].append((impact(d.tf[t], d.length, ref), i))
-        lists = {}
+        lists: dict[str, tuple[list[float], list[str]]] = {}
         for b, r in rows.items():
             r.sort(reverse=True)
             lists[b] = ([x[0] for x in r], [x[1] for x in r])
@@ -650,8 +674,9 @@ class _Dated:
     def __init__(self, ix: "LocalIndex", kind: str):
         rows = sorted((d.data["date"], i) for i, d in ix.docs.items()
                       if d.data.get("kind", "page") == kind and d.data.get("date"))
-        self.dates, self.ids = [r[0] for r in rows], [r[1] for r in rows]
-        self.ending = [(ix.docs[i].data["ends"], date, i) for date, i in rows if ix.docs[i].data.get("ends")]
+        self.dates: list[str] = [r[0] for r in rows]
+        self.ids: list[str] = [r[1] for r in rows]
+        self.ending: list[tuple[str, str, str]] = [(ix.docs[i].data["ends"], date, i) for date, i in rows if ix.docs[i].data.get("ends")]
         self.dirty: set[str] = set()
 
 
@@ -671,12 +696,12 @@ class LocalIndex:
         self.extents: dict[str, _Extent] = defaultdict(_Extent)  # per owner, for gossip
         self.prune = True  # top-k pruning (pruned_rank); off: score every candidate
         self.version = 0  # goes up with every write (see _changed)
-        self.on_change = None  # called with the new version after a write, in the writer's thread
+        self.on_change: Callable[[int], object] | None = None  # called with the new version after a write, in the writer's thread
         self._impact: OrderedDict[str, _Impact] = OrderedDict()  # common words' postings by key
         self._impact_lock = threading.Lock()  # searches side by side build them
         self._dated: dict[str, _Dated] = {}  # per kind its documents by date (news, events)
         self._lock = RWLock()
-        self._log = None
+        self._log: TextIO | None = None
         if data_dir:
             os.makedirs(data_dir, exist_ok=True)
             path = os.path.join(data_dir, "docs.jsonl")
@@ -684,7 +709,7 @@ class LocalIndex:
             if not os.path.exists(path) and os.path.exists(db):  # coming from SQLite: take it over once
                 self._import_sqlite(data_dir, path)
             if os.path.exists(path):
-                self._replay(path)
+                self.replay(path)
                 self._compact(path)
             self.vocab.settle(force=True)
             self._log = open(path, "a", encoding="utf-8")
@@ -696,16 +721,16 @@ class LocalIndex:
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             for d in old.docs.values():
                 f.write(json.dumps({"op": "put", "owner": d.owner, "doc": d.data}) + "\n")
-        old._db().close()
+        old.close()
         os.replace(path + ".tmp", path)
         for ext in ("", "-wal", "-shm"):
             if os.path.exists(old.path + ext):
                 os.replace(old.path + ext, old.path + ext + ".imported")
 
-    def _replay(self, path: str) -> None:
+    def replay(self, path: str) -> None:
         """The log's documents as they are now, indexed as one batch (so compounds are split
         with every word known)."""
-        docs: dict[str, tuple[dict, str]] = {}
+        docs: dict[str, tuple[dict[str, Any], str]] = {}
         with open(path, encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
@@ -725,20 +750,26 @@ class LocalIndex:
                 f.write(json.dumps({"op": "put", "owner": d.owner, "doc": d.data}) + "\n")
         os.replace(tmp, path)
 
-    def _append(self, rec: dict) -> None:
+    def close(self) -> None:
+        """Close the append log (docs.jsonl); later changes are kept in memory only."""
+        if self._log:
+            self._log.close()
+            self._log = None
+
+    def _append(self, rec: dict[str, Any]) -> None:
         if self._log:
             self._log.write(json.dumps(rec) + "\n")
             self._log.flush()
 
     # ---- mutation ----------------------------------------------------
-    def reading(self):
+    def reading(self) -> AbstractContextManager[None]:
         """For code outside the index that walks over self.docs: hold this while doing so."""
         return self._lock.read()
 
-    def put(self, doc: dict, owner: str) -> None:
+    def put(self, doc: dict[str, Any], owner: str) -> None:
         self.put_many([doc], owner)
 
-    def put_many(self, docs: list[dict], owner: str) -> None:
+    def put_many(self, docs: list[dict[str, Any]], owner: str) -> None:
         with self._lock.write():
             self._put_batch([(doc, owner) for doc in docs])
             for doc in docs:
@@ -763,15 +794,17 @@ class LocalIndex:
         if self.on_change:
             self.on_change(self.version)
 
-    def _put_batch(self, items: list[tuple[dict, str]]) -> None:
+    def _put_batch(self, items: list[tuple[dict[str, Any], str]]) -> None:
         tokens = [doc_tokens(doc) for doc, _ in items]
         tfs = index_terms(tokens, lambda words: {w: len(self.postings.get(w, ())) for w in words})
         for (doc, owner), toks, tf in zip(items, tokens, tfs):
             self._put(doc, owner, len(toks), tf)
 
-    def _put(self, doc: dict, owner: str, length: int, tf: Counter) -> None:
+    def _put(self, doc: dict[str, Any], owner: str, length: int, tf: Counter[str]) -> None:
         self._delete(doc["id"])
         loc = doc.get("location")
+        lat: float | None
+        lon: float | None
         lat, lon = (loc["lat"], loc["lon"]) if loc else (None, None)
         d = Doc(doc["id"], owner, doc, length, tf, lat, lon, bucket_of(doc))
         self.docs[d.id] = d
@@ -785,8 +818,8 @@ class LocalIndex:
             self.postings[t].add(d.id)
             if t in self._impact:
                 self._impact[t].dirty.add(d.id)
-        if d.has_location:
-            self.grid[_cell(lat, lon)].add(d.id)
+        if lat is not None and lon is not None:  # d.has_location
+            self.grid[grid_cell(lat, lon)].add(d.id)
             self.extents[owner].add(lat, lon)
         else:
             self.unlocated.add(d.id)
@@ -811,13 +844,14 @@ class LocalIndex:
                     del self.postings[t]
                     if not derived(t):
                         self.vocab.remove(t)
-        if d.has_location:
-            cell = self.grid.get(_cell(d.lat, d.lon))
+        lat, lon = d.lat, d.lon
+        if lat is not None and lon is not None:  # d.has_location
+            cell = self.grid.get(grid_cell(lat, lon))
             if cell is not None:
                 cell.discard(doc_id)
                 if not cell:
-                    del self.grid[_cell(d.lat, d.lon)]
-            self.extents[d.owner].remove(d.lat, d.lon)
+                    del self.grid[grid_cell(lat, lon)]
+            self.extents[d.owner].remove(lat, lon)
         else:
             self.unlocated.discard(doc_id)
         return True
@@ -829,7 +863,7 @@ class LocalIndex:
 
     def _df(self, t: str, owners: set[str] | None, every: bool) -> int:
         ids = self.postings.get(t, ())
-        return len(ids) if every else sum(1 for i in ids if self.docs[i].owner in owners)
+        return len(ids) if every or owners is None else sum(1 for i in ids if self.docs[i].owner in owners)
 
     def count(self, owners: set[str] | None = None) -> int:
         with self._lock.read():
@@ -848,7 +882,7 @@ class LocalIndex:
     def _stats(self, terms: Iterable[str], owners: set[str] | None) -> Stats:
         """O(number of terms) when the owners hold every document; else df walks the postings."""
         every = self._covers(owners)
-        held = self.n_docs if owners is None else {o: self.n_docs[o] for o in owners}
+        held: Mapping[str, int] = self.n_docs if owners is None else {o: self.n_docs[o] for o in owners}
         n = sum(held.values())
         total = sum(self.total_len[o] for o in held)
         return Stats(n, total, {t: self._df(t, owners, every) for t in set(terms)})
@@ -874,12 +908,17 @@ class LocalIndex:
                                  self.vocab.near, df, per_kind)
 
     # ---- search ------------------------------------------------------
+    @overload
+    def _geo_candidates(self, bbox: BBox, limit: None = None) -> set[str]: ...
+    @overload
+    def _geo_candidates(self, bbox: BBox, limit: int) -> set[str] | None: ...
+
     def _geo_candidates(self, bbox: BBox, limit: int | None = None) -> set[str] | None:
         """Located documents in the grid cells the box touches (search checks the exact box).
         With a limit: None as soon as there would be more than that, then the caller's own
         (smaller) candidates are cheaper to check one by one."""
-        lat0, lon0 = _cell(bbox.min_lat, bbox.min_lon)
-        lat1, lon1 = _cell(bbox.max_lat, bbox.max_lon)
+        lat0, lon0 = grid_cell(bbox.min_lat, bbox.min_lon)
+        lat1, lon1 = grid_cell(bbox.max_lat, bbox.max_lon)
         if (lat1 - lat0 + 1) * (lon1 - lon0 + 1) > len(self.grid):  # a big box: walk the filled cells
             cells = (s for (a, o), s in self.grid.items() if lat0 <= a <= lat1 and lon0 <= o <= lon1)
         else:
@@ -898,7 +937,7 @@ class LocalIndex:
                k: int = 10, groups: list[list[tuple[str, float]]] | None = None,
                kind: str | None = None, date_from: str | None = None, sort: str = "relevance",
                today: dt.date | None = None, past_events: bool = False,
-               area_in: bool = False, explain: bool = False) -> list[dict]:
+               area_in: bool = False, explain: bool = False) -> list[dict[str, Any]]:
         """Return top-k hits. circle = (lat, lon, radius_km); near = (lat, lon) boost.
 
         groups expands each query term into weighted alternatives, e.g.
@@ -920,8 +959,8 @@ class LocalIndex:
         with self._lock.read():
             if circle and not bbox:
                 bbox = BBox.around(*circle)
-            filters = dict(owners=owners, bbox=bbox, circle=circle, near=near, half_life_km=half_life_km,
-                           kind=kind, date_from=date_from, past_events=past_events, area_in=area_in)
+            filters = Filters(owners=owners, bbox=bbox, circle=circle, near=near, half_life_km=half_life_km,
+                              kind=kind, date_from=date_from, past_events=past_events, area_in=area_in)
             if (self.prune and terms and sort == "relevance"
                     and sum(len(self.postings.get(t, ())) for t in terms) >= PRUNE_MIN
                     and not (bbox and self._geo_candidates(bbox, limit=max(PRUNE_MIN, len(self.docs) // 2)) is not None)):
@@ -973,7 +1012,7 @@ class LocalIndex:
             self._impact.move_to_end(t)
             return c
 
-    def _by_date(self, kind: str, sort: str, low: str | None):
+    def _by_date(self, kind: str, sort: str, low: str | None) -> tuple[Iterator[list[Doc]], list[Doc]]:
         """The documents of this kind from the day low on, in date order (earliest first for
         soonest), in batches; and those to consider apart (begun before low and still running,
         or changed since the order was built)."""
@@ -988,7 +1027,7 @@ class LocalIndex:
         if low:
             extra += [self.docs[i] for ends, date, i in c.ending if ends >= low and date < low and i not in dirty]
 
-        def batches():
+        def batches() -> Iterator[list[Doc]]:
             size, pos, end = 64, start, len(c.ids)
             while (pos < end) if sort == "soonest" else (end > pos):
                 if sort == "soonest":
@@ -999,9 +1038,9 @@ class LocalIndex:
                 size = min(size * 2, 4096)
         return batches(), extra
 
-    def _streams(self, terms: list[str], kind: str | None):
+    def _streams(self, terms: list[str], kind: str | None) -> tuple[dict[str, dict[str, Stream[str]]], set[str]]:
         """Streams per bucket and word, and the documents whose keys may be stale."""
-        streams: dict[str, dict[str, Stream]] = defaultdict(dict)
+        streams: dict[str, dict[str, Stream[str]]] = defaultdict(dict)
         extra: set[str] = set()
         for t in terms:
             c = self._impact_of(t)
@@ -1014,27 +1053,43 @@ class LocalIndex:
         return streams, extra
 
 
-def weighted(groups, idf: dict[str, float]) -> list[list[tuple[str, float]]]:
+def weighted(groups: list[Group], idf: dict[str, float]) -> list[Group]:
     """Each group's alternatives with their weight times idf, where an alternative never gets a
     higher idf than the query word it stands for (the first of its group): a rarer form of a
     word (a stem, a compound, a part) must not score above the word itself."""
-    out = []
+    out: list[Group] = []
     for g in groups:
         head = idf[g[0][0]] if g else 0.0
         out.append([(t, w * (idf[t] if i == 0 else min(idf[t], head))) for i, (t, w) in enumerate(g)])
     return out
 
 
-def query_groups(terms: list[str], groups: list[list[tuple[str, float]]] | None):
+def query_groups(terms: list[str], groups: list[Group] | None) -> tuple[list[Group], list[str]]:
     """The query as groups of weighted alternatives, and all distinct terms in it."""
     if groups is None:
         groups = [[(t, 1.0)] for t in terms]
     return groups, list(dict.fromkeys(t for g in groups for t, _ in g))
 
 
-def rank(docs: Iterable[Doc], terms: list[str], groups, stats: Stats, *, owners=None, bbox=None,
-         circle=None, near=None, half_life_km=500.0, k=10, kind=None, date_from=None,
-         sort="relevance", today=None, past_events=False, area_in=False) -> list[tuple]:
+class Filters(TypedDict):
+    """search()'s filters, as rank() takes them."""
+    owners: set[str] | None
+    bbox: BBox | None
+    circle: tuple[float, float, float] | None
+    near: tuple[float, float] | None
+    half_life_km: float
+    kind: str | None
+    date_from: str | None
+    past_events: bool
+    area_in: bool
+
+
+def rank(docs: Iterable[Doc], terms: list[str], groups: list[Group], stats: Stats, *,
+         owners: set[str] | None = None, bbox: BBox | None = None,
+         circle: tuple[float, float, float] | None = None, near: tuple[float, float] | None = None,
+         half_life_km: float = 500.0, k: int = 10, kind: str | None = None, date_from: str | None = None,
+         sort: str = "relevance", today: dt.date | None = None, past_events: bool = False,
+         area_in: bool = False) -> list[Ranked]:
     """The best k of the candidate documents, as (score, distance, doc, factor): every filter
     is checked here, so a backend may hand over more candidates than match. A document needs
     in data only kind, date and ends, and in tf only the query's terms."""
@@ -1044,7 +1099,7 @@ def rank(docs: Iterable[Doc], terms: list[str], groups, stats: Stats, *, owners=
     idf = {t: stats.idf(t) for t in set(terms)}
     wgroups = weighted(groups, idf)
 
-    def scored():
+    def scored() -> Iterator[Ranked]:
         for d in docs:
             if owners is not None and d.owner not in owners:
                 continue
@@ -1061,16 +1116,17 @@ def rank(docs: Iterable[Doc], terms: list[str], groups, stats: Stats, *, owners=
                     continue
             dist = None
             if bbox or circle or near:
-                if not d.has_location:
+                lat, lon = d.lat, d.lon
+                if lat is None or lon is None:  # not d.has_location
                     if (bbox or circle) and not area_in:
                         continue
                 else:
-                    if bbox and not bbox.contains(d.lon, d.lat):
+                    if bbox and not bbox.contains(lon, lat):
                         continue
-                    if circle and haversine_km(circle[0], circle[1], d.lat, d.lon) > circle[2]:
+                    if circle and haversine_km(circle[0], circle[1], lat, lon) > circle[2]:
                         continue
                     if near:
-                        dist = haversine_km(near[0], near[1], d.lat, d.lon)
+                        dist = haversine_km(near[0], near[1], lat, lon)
             text = 0.0
             norm = K1 * (1 - B + B * d.length / avgdl)
             for g in wgroups:
@@ -1096,8 +1152,9 @@ def rank(docs: Iterable[Doc], terms: list[str], groups, stats: Stats, *, owners=
     return heapq.nlargest(k, scored(), key=lambda x: x[0])
 
 
-def pruned_rank(streams: dict[str, dict[str, Stream]], fetch, terms: list[str], groups, stats: Stats,
-                *, k: int, today=None, extra: Iterable[str] = (), **filters) -> list[tuple]:
+def pruned_rank[I](streams: Mapping[str, Mapping[str, Stream[I]]], fetch: Callable[[list[I]], Iterable[Doc]],
+                   terms: list[str], groups: list[Group], stats: Stats, *, k: int, today: dt.date | None = None,
+                   extra: Iterable[I] = (), **filters: Unpack[Filters]) -> list[Ranked]:
     """What rank() returns for sort="relevance", without scoring every candidate.
 
     streams: per bucket, per word, its postings by key (Stream); fetch(ids): those documents
@@ -1126,10 +1183,10 @@ def pruned_rank(streams: dict[str, dict[str, Stream]], fetch, terms: list[str], 
         for s in ss.values():
             s.scale = max(1.0, avgdl / s.ref)
     bound = {b: bucket_bound(b, today) for b in streams}
-    best: list[tuple] = []
-    seen: set[str] = set()
+    best: list[Ranked] = []
+    seen: set[I] = set()
 
-    def score(ids: Iterable[str]) -> None:
+    def score(ids: Iterable[I]) -> None:
         nonlocal best
         ids = [i for i in ids if i not in seen]
         if ids:
@@ -1158,8 +1215,9 @@ def date_low(kind: str | None, today_s: str, date_from: str | None, past_events:
     return max(lows) if lows else None
 
 
-def dated_rank(batches: Iterable[list[Doc]], extra: Iterable[Doc], terms: list[str], groups, stats: Stats,
-               *, k: int, sort: str, today=None, **filters) -> list[tuple]:
+def dated_rank(batches: Iterable[list[Doc]], extra: Iterable[Doc], terms: list[str], groups: list[Group],
+               stats: Stats, *, k: int, sort: str, today: dt.date | None = None,
+               **filters: Unpack[Filters]) -> list[Ranked]:
     """What rank() returns for sort="soonest" or "newest", from documents handed over in date
     order (batches: earliest first for soonest, latest first for newest) instead of all of them.
     extra: documents to consider in any case (those that started before the first day but still
@@ -1169,7 +1227,8 @@ def dated_rank(batches: Iterable[list[Doc]], extra: Iterable[Doc], terms: list[s
     if k <= 0:
         return []
     soonest = sort == "soonest"
-    key = (lambda x: (x[2].data["date"], -x[0])) if soonest else (lambda x: (x[2].data["date"], x[0]))
+    key: Callable[[Ranked], tuple[Any, float]] = \
+        (lambda x: (x[2].data["date"], -x[0])) if soonest else (lambda x: (x[2].data["date"], x[0]))
     pick = heapq.nsmallest if soonest else heapq.nlargest
     best = rank(extra, terms, groups, stats, k=k, sort=sort, today=today, **filters)
     for batch in batches:
@@ -1183,10 +1242,10 @@ def dated_rank(batches: Iterable[list[Doc]], extra: Iterable[Doc], terms: list[s
     return best
 
 
-def as_hit(top: tuple, groups, explain: bool, data: dict | None = None) -> dict:
+def as_hit(top: Ranked, groups: list[Group], explain: bool, data: dict[str, Any] | None = None) -> dict[str, Any]:
     """A ranked document as a search hit (data: its full data, when rank() had only a part)."""
     sc, dist, d, mult = top
-    h = {**(data if data is not None else d.data), "score": round(sc, 6), "owner": d.owner,
+    h: dict[str, Any] = {**(data if data is not None else d.data), "score": round(sc, 6), "owner": d.owner,
          "distance_km": None if dist is None else round(dist, 1)}
     if explain:
         h["_m"] = {"len": d.length, "mult": mult,
@@ -1194,7 +1253,7 @@ def as_hit(top: tuple, groups, explain: bool, data: dict | None = None) -> dict:
     return h
 
 
-def rescore(hit: dict, stats: Stats, skip: list[set[str]] | None = None,
+def rescore(hit: dict[str, Any], stats: Stats, skip: list[set[str]] | None = None,
             allow: list[set[str]] | None = None, heads: list[str] | None = None) -> float:
     """A hit's score again, with other statistics (those of a larger part of the federation),
     from what search(explain=True) put in hit["_m"]. skip: per group, terms not to count
@@ -1222,7 +1281,7 @@ def rescore(hit: dict, stats: Stats, skip: list[set[str]] | None = None,
 BACKENDS = ("memory", "sqlite")
 
 
-def open_index(data_dir: str | None = None, backend: str | None = None):
+def open_index(data_dir: str | None = None, backend: str | None = None) -> LocalIndex | SqliteIndex:
     """The index for a node: "memory" (LocalIndex, the default) or "sqlite" (SqliteIndex, for
     large crawl nodes). backend None: GEOFED_INDEX, else memory. Either takes over the other's
     stored documents the first time it opens a data directory."""

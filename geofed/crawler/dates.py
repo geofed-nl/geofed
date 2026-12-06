@@ -66,7 +66,8 @@ def find_dates(text: str, today: dt.date | None = None, future: bool = False) ->
             found.append((m.start(), m.end(), _fmt(d, m[4], m[5])))
     # earliest first; of overlapping matches keep the longest (it carries the year/time)
     found.sort(key=lambda f: (f[0], -(f[1] - f[0])))
-    out, last_end = [], -1
+    out: list[tuple[int, str]] = []
+    last_end = -1
     for a, b, iso in found:
         if a >= last_end:
             out.append((a, iso))
@@ -79,7 +80,7 @@ def first_date(text: str, today: dt.date | None = None, future: bool = False) ->
     return found[0][1] if found else None
 
 
-def norm_iso(value) -> str | None:
+def norm_iso(value: object) -> str | None:
     """Normalise a machine-readable date (ISO 8601, RFC 822 from RSS) to our ISO form."""
     if not value or not isinstance(value, str):
         return None

@@ -13,7 +13,8 @@ import threading
 import time
 from importlib import metadata
 from pathlib import Path
-from typing import TYPE_CHECKING
+from collections.abc import Collection
+from typing import TYPE_CHECKING, Any
 
 from . import __version__
 
@@ -39,8 +40,8 @@ def commit() -> str | None:
         return None
 
 
-def software() -> dict:
-    libs = {}
+def software() -> dict[str, Any]:
+    libs: dict[str, str | None] = {}
     for name in LIBRARIES:
         try:
             libs[name] = metadata.version(name)
@@ -67,29 +68,29 @@ def memory_mb() -> float | None:
         return None
 
 
-def files(data_dir: str | None) -> list[dict]:
+def files(data_dir: str | None) -> list[dict[str, Any]]:
     if not data_dir or not os.path.isdir(data_dir):
         return []
-    out = []
+    out: list[dict[str, Any]] = []
     for e in os.scandir(data_dir):
         if e.is_file():
             out.append({"name": e.name, "bytes": e.stat().st_size})
     return sorted(out, key=lambda f: -f["bytes"])
 
 
-def percentile(values, p: float) -> float | None:
+def percentile(values: Collection[float], p: float) -> float | None:
     if not values:
         return None
     s = sorted(values)
     return round(s[min(len(s) - 1, int(p * len(s)))], 1)
 
 
-def info(node: "Node") -> dict:
+def info(node: Node) -> dict[str, Any]:
     cfg = node.cfg
     t = os.times()
     took = list(node.took)
     data_files = files(cfg.data_dir)
-    out = {
+    out: dict[str, Any] = {
         "software": software(),
         "node": {"id": node.id, "role": cfg.role, "url": cfg.url, "domain": cfg.domain},
         "storage": {"index": "none" if not node.is_leaf else cfg.index_backend, "data_dir": cfg.data_dir,
@@ -101,7 +102,7 @@ def info(node: "Node") -> dict:
         "search": {**{k: node.counts.get(k, 0) for k in ("searches", "cached", "not_modified", "partial")},
                    "median_ms": round(statistics.median(took), 1) if took else None,
                    "p95_ms": percentile(took, 0.95), "measured": len(took),
-                   "cache": {"entries": len(node._results), "size": cfg.result_cache,
+                   "cache": {"entries": node.cached_results, "size": cfg.result_cache,
                              "ttl_s": node.RESULT_TTL}},
         "federation": {"peers": len(node.registry.peers), "alive": len(node.registry.alive()),
                        "gossip_interval_s": cfg.gossip_interval, "timeout_s": cfg.timeout,

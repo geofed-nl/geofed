@@ -2,14 +2,17 @@
 import asyncio
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from geofed.admin import COOKIE, Admin
 from geofed.domain import Domain, DomainError
-from geofed.node import Config, create_app
+from geofed.node import Config, Node, create_app
 
 ROOT = Path(__file__).resolve().parent.parent
 D = "geofed.test"
@@ -21,7 +24,7 @@ TREE = {  # id: (region file, children, host)
 
 
 # ---------------------------------------------------------------- Domain
-def test_names_follow_the_tree():
+def test_names_follow_the_tree() -> None:
     nb = Domain(D, f"https://noord-brabant.{D}", "noord-brabant")
     assert nb.enabled and nb.child_url("vught") == f"https://vught.noord-brabant.{D}"
     assert Domain(D, f"https://{D}", "nederland").child_url("noord-brabant") == f"https://noord-brabant.{D}"
@@ -36,7 +39,7 @@ def test_names_follow_the_tree():
     assert Domain(None, "http://anything:8000", "x").accepts({"id": "y", "url": "http://z"})  # no domain: open
 
 
-def test_a_node_must_live_at_its_name():
+def test_a_node_must_live_at_its_name() -> None:
     with pytest.raises(DomainError):
         Domain(D, "https://10.0.0.7:8000", "vught")
     with pytest.raises(DomainError):
@@ -44,7 +47,7 @@ def test_a_node_must_live_at_its_name():
 
 
 # ---------------------------------------------------------------- Admin
-def test_admin_password_and_sessions(tmp_path):
+def test_admin_password_and_sessions(tmp_path: Path) -> None:
     a = Admin(str(tmp_path / "admin.json"), public=False)
     assert not a.required and a.allowed(None, None)        # test setup: open
     with pytest.raises(ValueError):
@@ -67,19 +70,20 @@ def test_admin_password_and_sessions(tmp_path):
 
 # ---------------------------------------------------------------- nodes with a domain
 class Router(httpx.AsyncBaseTransport):
-    def __init__(self, apps):
+    def __init__(self, apps: dict[str, FastAPI]) -> None:
         self.t = {host: httpx.ASGITransport(app=app) for host, app in apps.items()}
         self.asked: list[str] = []
 
-    async def handle_async_request(self, request):
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self.asked.append(request.url.host)
         if request.url.host not in self.t:
             raise httpx.ConnectError("no such host", request=request)
         return await self.t[request.url.host].handle_async_request(request)
 
 
-def federation(monkeypatch, tmp_path, password="beheer wachtwoord"):
-    apps = {}
+def federation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, password: str = "beheer wachtwoord"
+               ) -> tuple[dict[str, Node], Router, Callable[[str], httpx.AsyncClient]]:
+    apps: dict[str, FastAPI] = {}
     for nid, (region, children, host) in TREE.items():
         for k, v in {"GEOFED_NODE_ID": nid, "GEOFED_URL": f"http://{host}", "GEOFED_CHILDREN": children,
                      "GEOFED_REGION": str(ROOT / "regions" / f"{region}.geojson"), "GEOFED_DOMAIN": D,
@@ -88,14 +92,14 @@ def federation(monkeypatch, tmp_path, password="beheer wachtwoord"):
         monkeypatch.delenv("GEOFED_CRAWL_CONFIG", raising=False)
         apps[host] = create_app(Config())
     router = Router(apps)
-    nodes = {a.state.node.id: a.state.node for a in apps.values()}
+    nodes: dict[str, Node] = {a.state.node.id: a.state.node for a in apps.values()}
     for n in nodes.values():
         n.http = httpx.AsyncClient(transport=router)
-    client = lambda host: httpx.AsyncClient(transport=router, base_url=f"http://{host}")
+    client: Callable[[str], httpx.AsyncClient] = lambda host: httpx.AsyncClient(transport=router, base_url=f"http://{host}")
     return nodes, router, client
 
 
-def test_wrong_url_for_the_domain_stops_the_node(tmp_path, monkeypatch):
+def test_wrong_url_for_the_domain_stops_the_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for k, v in {"GEOFED_NODE_ID": "vught", "GEOFED_URL": "http://10.0.0.7:8000", "GEOFED_DOMAIN": D,
                  "GEOFED_REGION": str(ROOT / "regions" / "vught.geojson"), "GEOFED_DATA_DIR": str(tmp_path)}.items():
         monkeypatch.setenv(k, v)
@@ -103,7 +107,7 @@ def test_wrong_url_for_the_domain_stops_the_node(tmp_path, monkeypatch):
         create_app(Config())
 
 
-def test_parents_call_children_at_their_name_and_ignore_foreign_gossip(tmp_path, monkeypatch):
+def test_parents_call_children_at_their_name_and_ignore_foreign_gossip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     nodes, router, client = federation(monkeypatch, tmp_path)
     vught_host = f"vught.noord-brabant.{D}"
 
@@ -139,8 +143,8 @@ def test_parents_call_children_at_their_name_and_ignore_foreign_gossip(tmp_path,
     asyncio.run(go())
 
 
-def test_login_in_the_browser(tmp_path, monkeypatch):
-    nodes, router, client = federation(monkeypatch, tmp_path)
+def test_login_in_the_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, client = federation(monkeypatch, tmp_path)
 
     async def go():
         async with client(f"vught.noord-brabant.{D}") as c:
@@ -162,8 +166,8 @@ def test_login_in_the_browser(tmp_path, monkeypatch):
     asyncio.run(go())
 
 
-def test_a_public_node_without_password_refuses_changes(tmp_path, monkeypatch):
-    nodes, router, client = federation(monkeypatch, tmp_path, password="")
+def test_a_public_node_without_password_refuses_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, client = federation(monkeypatch, tmp_path, password="")
 
     async def go():
         async with client(f"vught.noord-brabant.{D}") as c:
@@ -186,8 +190,9 @@ BIG = {  # id: (region, children, host): Nederland → two provinces → crawl n
 }
 
 
-def big_federation(monkeypatch, tmp_path, tree):
-    apps = {}
+def big_federation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                   tree: dict[str, tuple[str, str, str]]) -> dict[str, FastAPI]:
+    apps: dict[str, FastAPI] = {}
     for nid, (region, children, host) in tree.items():
         for k, v in {"GEOFED_NODE_ID": nid, "GEOFED_URL": f"http://{host}", "GEOFED_CHILDREN": children,
                      "GEOFED_REGION": region, "GEOFED_DOMAIN": D, "GEOFED_DATA_DIR": str(tmp_path / nid),
@@ -198,14 +203,14 @@ def big_federation(monkeypatch, tmp_path, tree):
     return apps
 
 
-def test_gossip_stays_with_the_parent_the_siblings_and_the_subtree(monkeypatch, tmp_path):
+def test_gossip_stays_with_the_parent_the_siblings_and_the_subtree(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     apps = big_federation(monkeypatch, tmp_path, BIG)
     router = Router(apps)
-    nodes = {a.state.node.id: a.state.node for a in apps.values()}
+    nodes: dict[str, Node] = {a.state.node.id: a.state.node for a in apps.values()}
     sent: dict[str, list[int]] = {}
     real = router.handle_async_request
 
-    async def spy(request):
+    async def spy(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/federation/gossip":
             sent.setdefault(request.url.host, []).append(len(json.loads(request.content)["peers"]))
         return await real(request)
@@ -213,7 +218,7 @@ def test_gossip_stays_with_the_parent_the_siblings_and_the_subtree(monkeypatch, 
     for n in nodes.values():
         n.http = httpx.AsyncClient(transport=router)
 
-    async def rounds(k):
+    async def rounds(k: int) -> None:
         for _ in range(k):
             for node in list(nodes.values()):
                 node.registry.tick()
@@ -236,12 +241,12 @@ def test_gossip_stays_with_the_parent_the_siblings_and_the_subtree(monkeypatch, 
     assert max(sent[f"noord-brabant.{D}"]) <= len(known["noord-brabant"])
 
     # searches still reach every crawl node from the root, and a province finds its own
-    async def search(host, q):
+    async def search(host: str, q: str) -> dict[str, Any]:
         async with httpx.AsyncClient(transport=router, base_url=f"http://{host}") as c:
             return (await c.get("/search", params={"q": q})).json()
     pw = {"authorization": "Bearer beheer wachtwoord"}
 
-    async def put():
+    async def put() -> None:
         for host, doc in ((f"venlo.limburg.{D}", {"title": "Kermis Venlo", "body": "kermis", "location": {"lat": 51.37, "lon": 6.17}}),
                           (f"vught.noord-brabant.{D}", {"title": "Kermis Vught", "body": "kermis", "location": {"lat": 51.655, "lon": 5.29}})):
             async with httpx.AsyncClient(transport=router, base_url=f"http://{host}") as c:
@@ -253,7 +258,7 @@ def test_gossip_stays_with_the_parent_the_siblings_and_the_subtree(monkeypatch, 
     # a crawl node that joins under a province shows up at the root
     more = big_federation(monkeypatch, tmp_path, {"cuijk": ("5.85,51.68,5.95,51.75", "", f"cuijk.noord-brabant.{D}")})
     router.t.update({h: httpx.ASGITransport(app=a) for h, a in more.items()})
-    cuijk = next(iter(more.values())).state.node
+    cuijk: Node = next(iter(more.values())).state.node
     cuijk.http = httpx.AsyncClient(transport=router)
     nodes["cuijk"] = cuijk
     asyncio.run(rounds(4))
@@ -261,9 +266,9 @@ def test_gossip_stays_with_the_parent_the_siblings_and_the_subtree(monkeypatch, 
     assert "cuijk" not in nodes["venlo"].registry.peers and "cuijk" in nodes["vught"].registry.peers
 
 
-def test_which_nodes_a_node_keeps_track_of():
+def test_which_nodes_a_node_keeps_track_of() -> None:
     vught = Domain(D, f"https://vught.noord-brabant.{D}", "vught")
-    at = lambda name: f"https://{name}"
+    at: Callable[[str], str] = lambda name: f"https://{name}"
     for name, seen in ((f"vught.noord-brabant.{D}", True), (f"boxtel.noord-brabant.{D}", True),  # itself, a sibling
                        (f"noord-brabant.{D}", True), (D, False),                                  # its parent, not the root
                        (f"limburg.{D}", False), (f"venlo.limburg.{D}", False)):                   # another subtree
