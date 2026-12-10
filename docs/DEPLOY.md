@@ -97,7 +97,7 @@ A removed or declined node doesn't come back by itself. To include it later, add
 
 Then add websites under **Index**.
 
-Without Docker, it's the same with `geofed serve --port 8000` (after `pip install .`), the same environment variables (`GEOFED_ROLE=crawl` or `aggregator`), and any reverse proxy that does HTTPS.
+Without Docker, it's the same with `geofed serve --port 8000` (after `pip install geofed`), the same environment variables (`GEOFED_ROLE=crawl` or `aggregator`), and any reverse proxy that does HTTPS.
 
 ## Passwords
 

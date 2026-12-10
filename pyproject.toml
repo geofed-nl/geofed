@@ -18,8 +18,22 @@ dependencies = [
     "snowballstemmer>=3.2",
 ]
 
+keywords = ["search engine", "federated search", "geographic", "crawler", "gossip"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: FastAPI",
+    "Intended Audience :: System Administrators",
+    "Natural Language :: Dutch",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
+]
+
 [project.urls]
 Source = "https://github.com/geofed-nl/geofed"
+Issues = "https://github.com/geofed-nl/geofed/issues"
+Documentation = "https://github.com/geofed-nl/geofed#readme"
 
 [project.scripts]
 geofed = "geofed.cli:main"

@@ -1,5 +1,6 @@
-name: tests and image
-# pull requests: tests only. The image is built from main (after a merge) and from version tags.
+name: tests, image and package
+# pull requests: tests, and the package built and checked. The image is built from main (after a
+# merge) and from version tags; the package goes to PyPI from version tags only (v0.1.0 → 0.1.0).
 on:
   push: { branches: [main], tags: ["v*"] }
   pull_request:
@@ -27,6 +28,34 @@ jobs:
           geofed serve --help > /dev/null
           geofed i18n build --out pages
           test -s pages/index.nl.html
+  package:
+    # the wheel and sdist, on every run: a packaging mistake shows on the pull request, not at release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: pip install build twine
+      - name: a version tag must match geofed.__version__
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(python -c "import geofed; print(geofed.__version__)")
+          test "${GITHUB_REF_NAME#v}" = "$version" || { echo "tag $GITHUB_REF_NAME, but geofed.__version__ is $version"; exit 1; }
+      - run: python -m build
+      - run: twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with: { name: dist, path: dist/ }
+  pypi:
+    # trusted publishing: PyPI trusts this workflow (geofed-nl/geofed, ci.yml, environment pypi), no token
+    needs: [test, package]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: { name: pypi, url: "https://pypi.org/p/geofed" }
+    permissions: { id-token: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: dist, path: dist/ }
+      - uses: pypa/gh-action-pypi-publish@release/v1
   image:
     # publishes ghcr.io/geofed-nl/geofed, which the crawl-node and aggregate-node repositories run
     needs: test
