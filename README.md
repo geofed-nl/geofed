@@ -32,10 +32,10 @@ Search is organised like the country itself. **Crawl nodes** each hold the index
 
 ## Run it
 
-One node, from a checkout:
+One node:
 
 ```bash
-pip install .                                  # or: pipx install . ; installs the geofed command
+pip install geofed                             # or: pipx install geofed ; from a checkout: pip install .
 geofed serve --data ./data                     # a crawl node on http://127.0.0.1:8000
 geofed serve --help                            # every flag; each sets a GEOFED_* variable (see Configuration)
 ```
@@ -153,7 +153,7 @@ Each entry can be edited (name, page limit, path prefix, lokaal/regionaal, locat
 
 ### General websites
 
-A general website writes about the whole country or region. It is not crawled. Its own search is usually closed to robots (NOS, BD and Omroep Brabant all disallow `/zoeken` in robots.txt), so candidates come from what the site publishes for machines ([geofed/crawler/lookup.py](geofed/crawler/lookup.py)):
+A general website writes about the whole country or region. It is not crawled. Its own search is usually closed to robots (NOS, BD and Omroep Brabant all disallow `/zoeken` in robots.txt), so candidates come from what the site publishes for machines ([geofed/crawler/lookup.py](https://github.com/geofed-nl/geofed/blob/main/geofed/crawler/lookup.py)):
 
 1. its **news sitemap**, listed in robots.txt: recent articles (14 days) with title and keywords;
 2. its **RSS/Atom feeds**, advertised on the home page;
@@ -163,7 +163,7 @@ An article from the sitemap or a feed is a candidate when a strong place name is
 
 ### Place names
 
-Each crawl node has a place list ([geofed/places.py](geofed/places.py)), edited under **Instellingen → Plaatsen**. For a region that is a municipality in the Netherlands, **Ophalen bij CBS en BAG** fills it from PDOK by `gemeentecode` (found by name, e.g. GM0865 for Vught):
+Each crawl node has a place list ([geofed/places.py](https://github.com/geofed-nl/geofed/blob/main/geofed/places.py)), edited under **Instellingen → Plaatsen**. For a region that is a municipality in the Netherlands, **Ophalen bij CBS en BAG** fills it from PDOK by `gemeentecode` (found by name, e.g. GM0865 for Vught):
 
 - the gemeente and its BAG **woonplaatsen**: *strong*, unless the woonplaats name also exists elsewhere in the country;
 - its CBS **wijken and buurten**: *weak*. CBS wording is cleaned ("Verspr huizen Brokkenbroek en Laar" → Brokkenbroek, Laar), and generic names (Centrum, Villapark) are dropped;
@@ -245,11 +245,11 @@ Each website in the crawl list can have one or more types. They decide how it is
 - **Page limit:** a `max_pages` set on the site wins over its type.
 - **Re-crawling:** scheduled crawls are incremental: unchanged pages cost one cheap request, or none until their revisit time.
 
-The profiles are in [geofed/sitetypes.py](geofed/sitetypes.py).
+The profiles are in [geofed/sitetypes.py](https://github.com/geofed-nl/geofed/blob/main/geofed/sitetypes.py).
 
 ## Running it for real
 
-Put the federation under one domain, with names following the tree: `geofed.nl` → `noord-brabant.geofed.nl` → `vught.noord-brabant.geofed.nl`. You keep the DNS. To hand a name to an operator you trust, you add one record. They run the node on their own server with HTTPS and their own admin password. Step by step: [docs/DEPLOY.md](docs/DEPLOY.md).
+Put the federation under one domain, with names following the tree: `geofed.nl` → `noord-brabant.geofed.nl` → `vught.noord-brabant.geofed.nl`. You keep the DNS. To hand a name to an operator you trust, you add one record. They run the node on their own server with HTTPS and their own admin password. Step by step: [docs/DEPLOY.md](https://github.com/geofed-nl/geofed/blob/main/docs/DEPLOY.md).
 
 Each node type has a ready-made repository with Docker Compose and automatic HTTPS: [geofed-nl/crawl-node](https://github.com/geofed-nl/crawl-node) for crawl nodes (the lowest level, e.g. one per municipality) and [geofed-nl/aggregate-node](https://github.com/geofed-nl/aggregate-node) for aggregate nodes (provinces, the country; they can hang under each other). A new node needs no region file. Its operator logs in, sets the outline and contact details, and names its parent. The parent's operator then adds it, or under a domain it joins by itself.
 
@@ -273,7 +273,7 @@ Set as environment variables; the ones with a `geofed serve` flag (in brackets) 
 | `GEOFED_PDOK` | `https://api.pdok.nl/bzk/locatieserver/search/v3_1` | the Locatieserver |
 | `GEOFED_NOMINATIM` | `https://nominatim.openstreetmap.org/reverse` | where Nominatim is asked (point it at your own Nominatim if you run one) |
 | `GEOFED_SETTINGS_FILE` | `<data dir>/settings.json` | the owner's contact details and the crawler's User-Agent |
-| `GEOFED_DOMAIN` (`--domain`) | – | the federation's domain, e.g. `geofed.nl`. Names then follow the tree (`vught.noord-brabant.geofed.nl`): `GEOFED_URL` must fit, parents call children at `<id>.<own name>`, foreign gossip is ignored, and every node needs a password. See [docs/DEPLOY.md](docs/DEPLOY.md) |
+| `GEOFED_DOMAIN` (`--domain`) | – | the federation's domain, e.g. `geofed.nl`. Names then follow the tree (`vught.noord-brabant.geofed.nl`): `GEOFED_URL` must fit, parents call children at `<id>.<own name>`, foreign gossip is ignored, and every node needs a password. See [docs/DEPLOY.md](https://github.com/geofed-nl/geofed/blob/main/docs/DEPLOY.md) |
 | `GEOFED_ADMIN_PASSWORD` | – | the admin password (otherwise set with `geofed admin set-password --data <data dir>`) |
 | `GEOFED_ADMIN_FILE` | `<data dir>/admin.json` | the password hash and session secret |
 | `GEOFED_NODE_PASSWORD` | – | for the command-line crawler: the password of the node it sends pages to |
@@ -298,6 +298,16 @@ To add a language, copy `geofed/locales/nl/` to `geofed/locales/<code>/`, set `l
 - **Availability:** a crawl node is the only home of its documents. Run it on reliable hosting, or add replicas between crawl nodes if a region must stay searchable while its node is down.
 - **Security:** changes need the node's admin password once it has one, or always under `GEOFED_DOMAIN`. Under a domain, DNS decides which server answers for which node. The node-to-node search calls stay unauthenticated, since what they return is public. For more, put mTLS between nodes.
 - **Scale:** each node has one in-memory index. To scale within a region, put Tantivy, Lucene or OpenSearch behind `LocalIndex` and shard inside the region. The federation layer does not change.
+
+## Releasing
+
+The version is `__version__` in `geofed/__init__.py`. Raise it in a pull request; once merged, tag main with the same version and push the tag:
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+CI then tests, publishes the package to [PyPI](https://pypi.org/p/geofed) (trusted publishing, no token) and the image `ghcr.io/geofed-nl/geofed` with that version. A tag that differs from `__version__` stops the release.
 
 ## License
 
