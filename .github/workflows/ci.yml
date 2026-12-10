@@ -57,13 +57,16 @@ jobs:
         with: { name: dist, path: dist/ }
       - uses: pypa/gh-action-pypi-publish@release/v1
   image:
-    # publishes ghcr.io/geofed-nl/geofed, which the crawl-node and aggregate-node repositories run
-    needs: test
+    # publishes ghcr.io/geofed-nl/geofed, which the crawl-node and aggregate-node repositories run.
+    # It installs the wheel the package job built: on a tag, the same file as on PyPI.
+    needs: [test, package]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions: { contents: read, packages: write }
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { name: dist, path: dist/ }
       - uses: docker/login-action@v3
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
       - id: meta
@@ -75,4 +78,10 @@ jobs:
             type=semver,pattern={{version}}
             type=sha
       - uses: docker/build-push-action@v6
-        with: { context: ., push: true, tags: "${{ steps.meta.outputs.tags }}", build-args: "GEOFED_COMMIT=${{ github.sha }}" }
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            WHEEL_FROM=wheel-ci
+            GEOFED_COMMIT=${{ github.sha }}
