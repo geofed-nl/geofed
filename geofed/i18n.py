@@ -155,8 +155,8 @@ def _compiled(lang: str, langs: tuple[str, ...], stamp: tuple[float, ...]) -> st
     return compile_page(lang, list(langs))
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Compile index.html per language.")
+def main(argv: list[str] | None = None, prog: str = "python -m geofed.i18n") -> int:
+    ap = argparse.ArgumentParser(prog=prog, description="Compile index.html per language.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="write index.<lang>.html")
     b.add_argument("--out", default=".", help="directory to write to (default: here)")

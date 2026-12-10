@@ -97,13 +97,13 @@ A removed or declined node doesn't come back by itself. To include it later, add
 
 Then add websites under **Index**.
 
-Without Docker, it's the same with `uvicorn geofed.server:app --host 127.0.0.1 --port 8000`, the same environment variables (`GEOFED_ROLE=crawl` or `aggregator`), and any reverse proxy that does HTTPS.
+Without Docker, it's the same with `geofed serve --port 8000` (after `pip install .`), the same environment variables (`GEOFED_ROLE=crawl` or `aggregator`), and any reverse proxy that does HTTPS.
 
 ## Passwords
 
 Each node has its own password. Only its operator knows it.
 
-- **Set or change it** with `python -m geofed.admin set-password --data <data dir>`. A running node picks up the change without a restart, and every logged-in session ends.
+- **Set or change it** with `geofed admin set-password --data <data dir>`. A running node picks up the change without a restart, and every logged-in session ends.
 - **Or set it from the environment** with `GEOFED_ADMIN_PASSWORD`. That wins over the file and suits secrets managers. Use at least 10 characters.
 - **The password is stored** as a salted PBKDF2 hash in `admin.json` in the data dir, readable only by its owner.
 

@@ -122,12 +122,12 @@ class Admin:
         return False
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(prog="python -m geofed.admin", description="Manage a node's admin password.")
+def main(argv: list[str] | None = None, prog: str = "python -m geofed.admin") -> None:
+    ap = argparse.ArgumentParser(prog=prog, description="Manage a node's admin password.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sp = sub.add_parser("set-password", help="set or change the password (asks for it)")
     sp.add_argument("--data", required=True, help="the node's data dir (GEOFED_DATA_DIR)")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     pw = getpass.getpass("New password: ")
     if pw != getpass.getpass("Again: "):
         sys.exit("the passwords differ")

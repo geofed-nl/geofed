@@ -32,6 +32,18 @@ Search is organised like the country itself. **Crawl nodes** each hold the index
 
 ## Run it
 
+One node, from a checkout:
+
+```bash
+pip install .                                  # or: pipx install . ; installs the geofed command
+geofed serve --data ./data                     # a crawl node on http://127.0.0.1:8000
+geofed serve --help                            # every flag; each sets a GEOFED_* variable (see Configuration)
+```
+
+`geofed serve` listens on this machine only; `--host 0.0.0.0` opens it to others (the Docker image does that). `--url` (the address other nodes reach it at) follows from `--host` and `--port` unless given. A flag wins over its environment variable. The other commands: `geofed crawl` (the crawler, below), `geofed admin set-password`, `geofed i18n build`, `geofed version`. Without installing, `python -m geofed ...` does the same.
+
+A small federation and the checks:
+
 ```bash
 pip install -r requirements.txt
 python scripts/demo.py --keep --data ./data   # Nederland :8001, Noord-Brabant :8002, 's-Hertogenbosch :8003, Vught :8004
@@ -46,11 +58,11 @@ Aggregator nodes have a **Status** tab (`/?view=status`): every region below the
 Nodes by hand:
 ```bash
 # a crawl node
-GEOFED_NODE_ID=vught GEOFED_URL=http://10.0.0.5:8000 GEOFED_REGION=regions/vught.geojson \
-GEOFED_SEEDS=http://10.0.1.5:8000 GEOFED_DATA_DIR=./data uvicorn geofed.server:app --host 0.0.0.0
+geofed serve --host 0.0.0.0 --id vught --url http://10.0.0.5:8000 --region regions/vught.geojson \
+  --seeds http://10.0.1.5:8000 --data ./data
 # a province aggregate node above it
-GEOFED_NODE_ID=noord-brabant GEOFED_URL=http://10.0.1.5:8000 GEOFED_REGION=regions/noord-brabant.geojson \
-GEOFED_CHILDREN=vught,s-hertogenbosch uvicorn geofed.server:app --host 0.0.0.0
+geofed serve --host 0.0.0.0 --id noord-brabant --url http://10.0.1.5:8000 --region regions/noord-brabant.geojson \
+  --children vught,s-hertogenbosch
 ```
 
 The outlines of Nederland, Noord-Brabant and 's-Hertogenbosch in `regions/` come from OpenStreetMap (simplified). An aggregator's outline is used for the map and to skip children outside a searched area.
@@ -243,30 +255,33 @@ Each node type has a ready-made repository with Docker Compose and automatic HTT
 
 ## Configuration
 
+Set as environment variables; the ones with a `geofed serve` flag (in brackets) can also be given on the command line, and the flag wins.
+
 | Env var | Default | |
 |---|---|---|
-| `GEOFED_NODE_ID` | from the name under `GEOFED_DOMAIN`, else made up once and kept in `<data dir>/node_id` | unique node name |
-| `GEOFED_URL` | `http://127.0.0.1:8000` | URL other nodes use to reach this one |
-| `GEOFED_REGION` | none | path to a GeoJSON file, or `minLon,minLat,maxLon,maxLat`. Optional: without it the node starts unset, stays out of the federation and refuses documents until its outline is set on the settings page |
+| `GEOFED_NODE_ID` (`--id`) | from the name under `GEOFED_DOMAIN`, else made up once and kept in `<data dir>/node_id` | unique node name |
+| `GEOFED_URL` (`--url`) | `http://127.0.0.1:8000` | URL other nodes use to reach this one |
+| `GEOFED_REGION` (`--region`) | none | path to a GeoJSON file, or `minLon,minLat,maxLon,maxLat`. Optional: without it the node starts unset, stays out of the federation and refuses documents until its outline is set on the settings page |
 | `GEOFED_PARENT_FILE` | `<data dir>/parent.json` | the aggregator this node asked to join (under a domain it follows from the name) |
-| `GEOFED_SEEDS` | – | comma-separated node URLs to join through |
-| `GEOFED_CHILDREN` | – | comma-separated ids of the regions directly below; makes this node an aggregator without an index. Seeds the list once; after that the aggregator keeps it in `children.json` in its data dir (or `GEOFED_CHILDREN_FILE`), edited on its status page |
-| `GEOFED_ROLE` | from `GEOFED_CHILDREN` | `crawl` or `aggregator`; set `aggregator` to start one without children (`gemeente`, the old name for `crawl`, still works) |
-| `GEOFED_DATA_DIR` | in-memory only | persistence directory |
-| `GEOFED_INDEX` | `memory` | index backend of a crawl node: `memory` or `sqlite` (see Storage) |
+| `GEOFED_SEEDS` (`--seeds`) | – | comma-separated node URLs to join through |
+| `GEOFED_CHILDREN` (`--children`) | – | comma-separated ids of the regions directly below; makes this node an aggregator without an index. Seeds the list once; after that the aggregator keeps it in `children.json` in its data dir (or `GEOFED_CHILDREN_FILE`), edited on its status page |
+| `GEOFED_ROLE` (`--role`) | from `GEOFED_CHILDREN` | `crawl` or `aggregator`; set `aggregator` to start one without children (`gemeente`, the old name for `crawl`, still works) |
+| `GEOFED_DATA_DIR` (`--data`) | in-memory only | persistence directory |
+| `GEOFED_INDEX` (`--index`) | `memory` | index backend of a crawl node: `memory` or `sqlite` (see Storage) |
 | `GEOFED_REGION_OVERRIDE` | `<data dir>/region.geojson` | the outline and name set on the settings page; wins over `GEOFED_REGION` until reset |
 | `GEOFED_GEOCODER` | `pdok` | addresses ↔ spots. `pdok`: in the Netherlands PDOK's Locatieserver (the BAG; no rate limit), with Nominatim for what it does not find and for anywhere else. `nominatim`: only Nominatim (one request per second) |
 | `GEOFED_PDOK` | `https://api.pdok.nl/bzk/locatieserver/search/v3_1` | the Locatieserver |
 | `GEOFED_NOMINATIM` | `https://nominatim.openstreetmap.org/reverse` | where Nominatim is asked (point it at your own Nominatim if you run one) |
 | `GEOFED_SETTINGS_FILE` | `<data dir>/settings.json` | the owner's contact details and the crawler's User-Agent |
-| `GEOFED_DOMAIN` | – | the federation's domain, e.g. `geofed.nl`. Names then follow the tree (`vught.noord-brabant.geofed.nl`): `GEOFED_URL` must fit, parents call children at `<id>.<own name>`, foreign gossip is ignored, and every node needs a password. See [docs/DEPLOY.md](docs/DEPLOY.md) |
-| `GEOFED_ADMIN_PASSWORD` | – | the admin password (otherwise set with `python -m geofed.admin set-password --data <data dir>`) |
+| `GEOFED_DOMAIN` (`--domain`) | – | the federation's domain, e.g. `geofed.nl`. Names then follow the tree (`vught.noord-brabant.geofed.nl`): `GEOFED_URL` must fit, parents call children at `<id>.<own name>`, foreign gossip is ignored, and every node needs a password. See [docs/DEPLOY.md](docs/DEPLOY.md) |
+| `GEOFED_ADMIN_PASSWORD` | – | the admin password (otherwise set with `geofed admin set-password --data <data dir>`) |
 | `GEOFED_ADMIN_FILE` | `<data dir>/admin.json` | the password hash and session secret |
 | `GEOFED_NODE_PASSWORD` | – | for the command-line crawler: the password of the node it sends pages to |
 | `GEOFED_GOSSIP_INTERVAL` / `GEOFED_FAIL_AFTER` / `GEOFED_TIMEOUT` | 1 / 5 / 2 s | |
 | `GEOFED_RESULT_CACHE` | `256` | search answers kept in memory (see Result cache); `0` turns the cache off |
-| `GEOFED_LANG` | `nl` | the page's language (see Languages) |
-| `GEOFED_LANGS` | `GEOFED_LANG` | comma-separated languages the page is served in, e.g. `nl,en`; each needs `geofed/locales/<lang>/` |
+| `GEOFED_LANG` (`--lang`) | `nl` | the page's language (see Languages) |
+| `GEOFED_LANGS` (`--langs`) | `GEOFED_LANG` | comma-separated languages the page is served in, e.g. `nl,en`; each needs `geofed/locales/<lang>/` |
+| `GEOFED_LOG` (`--log`) | `INFO` | log level: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `GEOFED_COMMIT` | (set when the image is built) | the commit shown under Systeem; without it, asked of git in a checkout |
 
 ## Languages
