@@ -18,6 +18,15 @@ jobs:
       - name: types (pyright strict, see pyrightconfig.json)
         if: ${{ !cancelled() }}  # also when a test failed: both reports in one run
         run: pyright --pythonpath "$(which python)"
+      - name: the geofed command, installed (the package carries the page and its texts)
+        if: ${{ !cancelled() }}
+        working-directory: ${{ runner.temp }}  # outside the checkout: only the installed package
+        run: |
+          pip install "${{ github.workspace }}"
+          geofed version
+          geofed serve --help > /dev/null
+          geofed i18n build --out pages
+          test -s pages/index.nl.html
   image:
     # publishes ghcr.io/geofed-nl/geofed, which the crawl-node and aggregate-node repositories run
     needs: test

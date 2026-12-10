@@ -29,8 +29,8 @@ from .discover import discover, fetch_boundary, load_seeds, save_seeds
 from .geoparse import Gazetteer
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(prog="python -m geofed.crawler")
+def main(argv: list[str] | None = None, prog: str = "python -m geofed.crawler") -> None:
+    ap = argparse.ArgumentParser(prog=prog)
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("boundary", help="download the region boundary from OpenStreetMap")
     b.add_argument("config")
@@ -56,7 +56,7 @@ def main() -> None:
     n.add_argument("--out")
     n.add_argument("--state", help="default: <config>.state.sqlite")
     ap.add_argument("-v", "--verbose", action="store_true")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
