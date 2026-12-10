@@ -251,8 +251,10 @@ Crawl-delay: 0.5
 
 def test_a_local_websites_sitemap_finds_pages_and_spares_requests_for_unchanged_ones() -> None:
     from geofed.crawler.state import CrawlState
-    lastmod = {"/": "2026-12-01", "/vereniging": "2026-11-20T10:00:00+01:00",
-               "/geschiedenis": "2026-10-01T08:00:00Z", "/verborgen": "2026-11-02"}
+    # dates well before any run of this test: a date near today would count as changed or not
+    # depending on the day the test runs (the second crawl below moves the fetches back 8 days)
+    lastmod = {"/": "2026-09-01", "/vereniging": "2026-08-20T10:00:00+01:00",
+               "/geschiedenis": "2026-07-01T08:00:00Z", "/verborgen": "2026-08-02"}
     asked: list[str] = []
 
     def sitemap(paths: list[str]) -> str:
@@ -304,8 +306,9 @@ def test_a_local_websites_sitemap_finds_pages_and_spares_requests_for_unchanged_
     for e in state.pages.values():
         e["fetched"] -= week
     stats, pages = crawl()
-    # only what the sitemap cannot vouch for is asked: the homepage, an overview, if it is one
-    assert [p for p in pages if p != "/"] == [] and stats.sitemap_unchanged == 3
+    # nothing changed according to the sitemap, so nothing is asked (an overview page would be:
+    # the sitemap has no say over those, but this homepage is a plain page)
+    assert pages == [] and stats.sitemap_unchanged == 4
 
     lastmod["/vereniging"] = dt.datetime.now(dt.timezone.utc).isoformat()  # changed since
     for e in state.pages.values():
