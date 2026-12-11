@@ -14,7 +14,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, cast
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 from . import content as C
 from .dates import first_date, norm_iso
@@ -82,6 +82,7 @@ class Page:
     geo_points: list[tuple[float, float]] = field(default_factory=list[tuple[float, float]])  # (lat, lon)
     postal_codes: list[str] = field(default_factory=list[str])
     addresses: list[str] = field(default_factory=list[str])   # postal addresses of the site itself (not of event venues)
+    contact: dict[str, str] = field(default_factory=dict[str, str])  # phone, email, opening_hours (contact_of)
     noindex: bool = False
     nofollow: bool = False
     kind: str = "page"            # page | news | event | hub
@@ -109,6 +110,8 @@ class _Parser(C.Builder):
         self.canonical: str | None = None
         self.feeds: list[str] = []
         self.frames: list[str] = []
+        self.tels: list[str] = []     # tel: links
+        self.mails: list[str] = []    # mailto: links
 
     def handle_starttag(self, tag: str, attrs: C.Attrs) -> None:
         self._start(tag, self._open(tag, attrs).attrs)
@@ -139,6 +142,9 @@ class _Parser(C.Builder):
             self.feeds.append(a["href"])
         elif tag in ("iframe", "frame") and a.get("src"):
             self.frames.append(a["src"])  # embedded agendas and widgets live on other pages
+        elif tag == "a" and a.get("href", "").strip().lower().startswith(("tel:", "mailto:")):
+            href = a["href"].strip()
+            (self.tels if href.lower().startswith("tel:") else self.mails).append(href.split(":", 1)[1])
         elif tag == "a" and a.get("href") and "nofollow" not in a.get("rel", ""):
             self.links.append(a["href"])
         if tag in SKIP_TAGS:
@@ -310,6 +316,7 @@ def extract(html: str, url: str, today: dt.date | None = None,
             page.geo_points.append((lat, lon))
         except ValueError:
             pass
+    page.contact = contact_of(p.jsonld, p.tels, p.mails)
     page.postal_codes += ["".join(m) for m in POSTCODE_NL.findall(text)]
     page.addresses += [a for a in text_addresses(text) if a not in page.addresses]
 
@@ -362,6 +369,115 @@ def _feed_url(href: str, base: str) -> str | None:
 
 
 # ---------------------------------------------------------------- schema.org JSON-LD
+# ---- contact details: a website's own phone, e-mail and opening hours
+DAYS = {"monday": "Mo", "tuesday": "Tu", "wednesday": "We", "thursday": "Th", "friday": "Fr",
+        "saturday": "Sa", "sunday": "Su", "publicholidays": "PH"}
+WEEK = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+NOT_THE_SITE = {"event", "person", "offer", "review", "jobposting", "product"}  # their phone isn't the site's
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
+
+
+def phone_number(raw: object) -> str | None:
+    """A phone number as written, if it looks like one (8 to 15 digits)."""
+    text = " ".join(unquote(str(raw or "")).split()).removeprefix("tel:").strip()
+    return text if 8 <= len(re.sub(r"\D", "", text)) <= 15 and not re.search(r"[a-zA-Z]", text) else None
+
+
+def email_address(raw: object) -> str | None:
+    text = unquote(str(raw or "")).removeprefix("mailto:").split("?")[0].strip()
+    return text.lower() if EMAIL.fullmatch(text) else None
+
+
+def _hhmm(t: object) -> str | None:
+    m = re.match(r"(\d{1,2}):(\d{2})", str(t or ""))
+    return f"{int(m[1]):02d}:{m[2]}" if m else None
+
+
+def opening_hours(obj: dict[str, Any]) -> str | None:
+    """schema.org openingHours ("Mo-Fr 08:00-17:00", OSM's own syntax) or
+    openingHoursSpecification, as OSM's opening_hours: "Mo-Fr 08:00-17:00; Sa 09:00-12:00"."""
+    given: Any = obj.get("openingHours")
+    if isinstance(given, str) and given.strip():
+        return " ".join(given.split())
+    if isinstance(given, list) and given:
+        return "; ".join(" ".join(str(x).split()) for x in cast(list[Any], given) if str(x).strip()) or None
+    spec: Any = obj.get("openingHoursSpecification")
+    specs: list[Any] = cast(list[Any], spec) if isinstance(spec, list) else [spec] if isinstance(spec, dict) else []
+    hours: dict[str, list[str]] = {}
+    for raw in specs:
+        if not isinstance(raw, dict):
+            continue
+        sp = cast(dict[str, Any], raw)
+        if sp.get("validFrom") or sp.get("validThrough"):
+            continue  # a holiday or a season: not the usual week
+        opens, closes = _hhmm(sp.get("opens")), _hhmm(sp.get("closes"))
+        if not opens or not closes:
+            continue
+        raw_days: Any = sp.get("dayOfWeek")
+        days = cast(list[Any], raw_days) if isinstance(raw_days, list) else [raw_days]
+        for d in days:
+            day = DAYS.get(str(d or "").rsplit("/", 1)[-1].lower())
+            if day:
+                span = "off" if opens == closes == "00:00" else f"{opens}-{closes}"
+                if span not in hours.setdefault(day, []):
+                    hours[day].append(span)
+    if not hours:
+        return None
+    # consecutive days with the same hours together: Mo-Fr 08:00-17:00
+    rules: list[str] = []
+    order = [d for d in WEEK + ["PH"] if d in hours]
+    i = 0
+    while i < len(order):
+        j = i
+        while (j + 1 < len(order) and hours[order[j + 1]] == hours[order[i]] and order[j + 1] != "PH"
+               and WEEK.index(order[j + 1]) == WEEK.index(order[j]) + 1):
+            j += 1
+        days = order[i] if i == j else f"{order[i]}-{order[j]}" if j > i + 1 else f"{order[i]},{order[j]}"
+        rules.append(f"{days} {','.join(hours[order[i]])}")
+        i = j + 1
+    return "; ".join(rules)
+
+
+def _contact_objects(data: Any, out: list[dict[str, Any]], skip: bool = False) -> None:
+    """The JSON-LD objects that may say how to reach the website's owner: an Organization,
+    LocalBusiness, Place and the like, nested too, but not an event, a person or an offer."""
+    if isinstance(data, list):
+        for d in cast(list[Any], data):
+            _contact_objects(d, out, skip)
+    elif isinstance(data, dict):
+        obj = cast(dict[str, Any], data)
+        skip = skip or bool(_types(obj) & NOT_THE_SITE) or any(t.endswith("event") for t in _types(obj))
+        if not skip and "@type" in obj:
+            out.append(obj)
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _contact_objects(v, out, skip)
+
+
+def contact_of(jsonld: list[str], tels: list[str], mails: list[str]) -> dict[str, str]:
+    """A page's phone, e-mail and opening hours: schema.org data first, then its first tel: and
+    mailto: links."""
+    out: dict[str, str] = {}
+    objects: list[dict[str, Any]] = []
+    for block in jsonld:
+        try:
+            _contact_objects(json.loads(block), objects)
+        except ValueError:
+            continue
+    for o in objects:
+        for key, value in (("phone", phone_number(o.get("telephone"))), ("email", email_address(o.get("email"))),
+                           ("opening_hours", opening_hours(o))):
+            if value and key not in out:
+                out[key] = value
+    phone = next((x for x in map(phone_number, tels) if x), None)
+    email = next((x for x in map(email_address, mails) if x), None)
+    if phone and "phone" not in out:
+        out["phone"] = phone
+    if email and "email" not in out:
+        out["email"] = email
+    return out
+
+
 def _flatten(data: Any, out: list[dict[str, Any]]) -> None:
     """All typed objects in a JSON-LD block, including those inside @graph."""
     if isinstance(data, list):

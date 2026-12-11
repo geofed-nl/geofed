@@ -281,9 +281,10 @@ A new crawl node can start from OpenStreetMap:
 4. **Run it again** whenever you like. Places no longer in OSM are dropped. A suggestion that only OSM made disappears with them.
 
 **Contact details:**
+- **From the website:** the crawl reads a local website's phone, e-mail, address and opening hours from its first page and its contact pages. It uses schema.org data (`telephone`, `email`, `openingHours`, `openingHoursSpecification`) and, failing that, the first `tel:` and `mailto:` links. Opening hours are written the way OSM writes them (`Mo-Fr 08:00-17:00; Sa 09:00-12:00`), so the two can be compared. Each crawl updates what it finds again and keeps the rest.
 - **Edit form:** **Bewerken** shows the contact details and opening hours in the crawl list.
 - **Precedence:** what the website itself says wins. OpenStreetMap fills the gaps.
-- **Differences:** where the two differ, both are shown, so OSM can be corrected.
+- **Differences:** where the two differ, both are shown, so OSM can be corrected. The same value written differently doesn't count as a difference, for example `+31 73 123 4567` and `073-1234567`.
 - **Public list:** the crawl list (`GET …/sites`) carries them as `contact: {phone, email, address, opening_hours}`. Each field holds `{value, source: crawl|osm, osm?}`, plus `osm_places`.
 
 ## Running it for real

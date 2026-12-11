@@ -1,0 +1,122 @@
+"""A website's own phone, e-mail, address and opening hours, from the crawl: first class next to
+what OpenStreetMap says (sites.contact_of: the crawl wins, OSM fills the gaps)."""
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from geofed import osm
+from geofed.crawler.extract import extract, opening_hours
+from geofed.node import Config, Node
+from geofed.sites import SiteIn, SiteManager, same
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def ld(*objects: dict[str, Any]) -> str:
+    return f'<script type="application/ld+json">{json.dumps({"@context": "https://schema.org", "@graph": list(objects)})}</script>'
+
+
+def test_schema_org_first_then_the_links() -> None:
+    html = ('<a href="tel:+31%2073%20999%209999">bel</a><a href="mailto:Info@Bakker.example?subject=hoi">mail</a>' +
+            ld({"@type": "Event", "name": "Markt", "telephone": "06 12345678", "email": "markt@x.example"},
+               {"@type": "Bakery", "name": "Bakker", "telephone": "073-1234567",
+                "openingHours": ["Mo-Fr 08:00-17:00", "Sa 09:00-12:00"]}))
+    c = extract(html, "https://bakker.example/").contact
+    # the bakery's, not the event's; its e-mail from the link, in lower case
+    assert c == {"phone": "073-1234567", "opening_hours": "Mo-Fr 08:00-17:00; Sa 09:00-12:00",
+                 "email": "info@bakker.example"}
+    # nested (a website's publisher), and only links: the first that is a number
+    nested = ld({"@type": "WebSite", "publisher": {"@type": "Organization", "email": "mailto:post@club.example"}})
+    assert extract(nested, "https://club.example/").contact == {"email": "post@club.example"}
+    links = '<a href="tel:112">x</a><a href="tel:+31 (0)73 - 612 34 56">y</a><a href="mailto:geen-adres">z</a>'
+    assert extract(links, "https://x.example/").contact == {"phone": "+31 (0)73 - 612 34 56"}
+    assert extract("<p>niets</p>", "https://x.example/").contact == {}
+
+
+def test_opening_hours_specification_becomes_osm_syntax() -> None:
+    spec = [{"@type": "OpeningHoursSpecification", "dayOfWeek": [f"https://schema.org/{d}" for d in
+             ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")], "opens": "08:00:00", "closes": "17:00:00"},
+            {"dayOfWeek": "Saturday", "opens": "09:00", "closes": "12:00"},
+            {"dayOfWeek": "Saturday", "opens": "13:00", "closes": "16:00"},
+            {"dayOfWeek": "Monday", "opens": "10:00", "closes": "12:00",
+             "validFrom": "2026-12-24", "validThrough": "2026-12-24"}]          # Christmas: not the usual week
+    assert opening_hours({"openingHoursSpecification": spec}) == "Mo-Fr 08:00-17:00; Sa 09:00-12:00,13:00-16:00"
+    two = [{"dayOfWeek": d, "opens": "09:00", "closes": "17:00"} for d in ("Monday", "Wednesday", "Thursday")]
+    assert opening_hours({"openingHoursSpecification": two}) == "Mo 09:00-17:00; We,Th 09:00-17:00"
+    assert opening_hours({"openingHoursSpecification": {"dayOfWeek": "Sunday", "opens": "x"}}) is None
+
+
+def test_the_same_written_differently_is_no_difference() -> None:
+    assert same("phone", "+31 73 123 4567", "073-1234567") and same("phone", "+31 (0)73 1234567", "0031731234567")
+    assert not same("phone", "073 123 4567", "073 123 4568")
+    assert same("address", "Markt 1, 5261 AA Vught", "Markt 1, 5261AA Vught") and same("email", "Info@x.nl", "info@x.nl")
+
+
+PAGES = {
+    "/": '<html><body><h1>Bakker Vught</h1><p>Brood en banket.</p><a href="/contact">Contact</a>'
+         '<a href="/brood">Brood</a><a href="tel:0739999999">Bel ons</a></body></html>',
+    "/contact": '<html><body><h1>Contact</h1><p>Markt 1, 5261 AA Vught</p>' +
+                ld({"@type": "Bakery", "email": "info@bakker.example", "telephone": "073 111 1111",
+                    "openingHoursSpecification": [{"dayOfWeek": d, "opens": "08:00", "closes": "18:00"} for d in
+                                                  ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")]}) +
+                '</body></html>',
+    "/brood": '<html><body><h1>Brood</h1><p>Vers.</p><a href="tel:0612345678">bestel</a></body></html>',
+}
+
+
+CONTACT = PAGES["/contact"]
+
+
+@pytest.fixture
+def node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Node:
+    monkeypatch.setenv("GEOFED_NODE_ID", "vught")
+    monkeypatch.setenv("GEOFED_REGION", str(ROOT / "regions" / "vught.geojson"))
+    monkeypatch.setenv("GEOFED_DATA_DIR", str(tmp_path))
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        body = PAGES.get(r.url.path) if r.url.host == "bakker.example" else None
+        return httpx.Response(200, text=body, headers={"content-type": "text/html"}) if body else httpx.Response(404)
+    n = Node(Config())
+    n.sites = SiteManager(n, n.cfg.sites_file, {"per_host_delay_s": 0, "concurrency": 2},
+                          client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return n
+
+
+def test_the_crawl_finds_them_and_wins_over_openstreetmap(node: Node) -> None:
+    async def go() -> dict[str, Any]:
+        node.http = httpx.AsyncClient()
+        s = node.sites.add(SiteIn(url="bakker.example", name="Bakker"))
+        await node.sites.tasks[s["id"]]
+        return node.sites.get(s["id"])
+
+    site = asyncio.run(go())
+    # the homepage's number first; the contact page adds the rest; a product page's number not
+    assert site["crawled"] == {"phone": "0739999999", "email": "info@bakker.example",
+                               "opening_hours": "Mo-Fr 08:00-18:00", "address": "Markt 1, 5261 AA Vught"}
+    place = osm.place_of({"type": "node", "id": 7, "lat": 51.6534, "lon": 5.2925, "tags": {
+        "name": "Bakker", "shop": "bakery", "website": "https://bakker.example/", "phone": "+31 73 999 9999",
+        "email": "bakker@elders.example", "opening_hours": "Mo-Sa 08:00-18:00"}})
+    assert place
+    node.sites.import_osm([place])
+    c = node.sites.public(node.sites.get(site["id"]))["contact"]
+    assert c["phone"] == {"value": "0739999999", "source": "crawl"}            # the same number: no difference
+    assert c["email"] == {"value": "info@bakker.example", "source": "crawl", "osm": "bakker@elders.example"}
+    assert c["opening_hours"] == {"value": "Mo-Fr 08:00-18:00", "source": "crawl", "osm": "Mo-Sa 08:00-18:00"}
+
+    # a later crawl: what it finds again wins, what it no longer finds (an unchanged page answers
+    # 304 and isn't read) stays
+    node.sites.sites[site["id"]]["crawled"]["phone"] = "0730000000"
+    PAGES["/contact"] = "<html><body><h1>Contact</h1><p>Bel of mail ons.</p></body></html>"
+    try:
+        async def again() -> None:
+            node.sites.start(site["id"])
+            await node.sites.tasks[site["id"]]
+        asyncio.run(again())
+    finally:
+        PAGES["/contact"] = CONTACT
+    crawled = node.sites.get(site["id"])["crawled"]
+    assert crawled["phone"] == "0739999999" and crawled["email"] == "info@bakker.example"

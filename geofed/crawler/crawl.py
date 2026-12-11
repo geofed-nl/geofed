@@ -73,6 +73,7 @@ class Site:
         default_factory=list[tuple[str, list[dict[str, Any]], list[str]]])  # (url, docs, old_ids) awaiting release
     warm: bool = False
     address: str | None = None    # the site's own postal address, if found and located
+    contact: dict[str, str] = field(default_factory=dict[str, str])  # its phone, email, address, opening_hours
     sitemaps: list[str] = field(default_factory=list[str])  # from robots.txt
     sitemaps_read: bool = False
     other_name: bool = False      # the start page was tried with or without www. (see _other_name)
@@ -634,6 +635,7 @@ class Crawler:
         site.boiler.observe(page.main_text)
 
         await self._addresses(page, final_url, site)
+        self._contact(page, final_url, site)
         pl = self.gaz.place(page, site.seed.point)
         if site.seed.point is None and pl.how in ("jsonld", "postcode") and site.fetched == 1:
             # the first page (usually the homepage / address) fixes the site's location;
@@ -670,6 +672,16 @@ class Crawler:
         if site.warm or site.boiler.pages >= WARM_PAGES:
             site.warm = True
             await self._release(site)
+
+    def _contact(self, page: Page, url: str, site: Site) -> None:
+        """A local site's own phone, e-mail, address and opening hours: from its first page and
+        its contact pages, where it gives its address too; the first one found counts."""
+        if not site.local or not (site.fetched == 1 or CONTACT_PAGE.search(urlsplit(url).path)):
+            return
+        for key, value in page.contact.items():
+            site.contact.setdefault(key, value)
+        if page.addresses:
+            site.contact.setdefault("address", page.addresses[0])
 
     async def _addresses(self, page: Page, url: str, site: Site) -> None:
         """Postal addresses found on a page give positions: a local site's own address (on its

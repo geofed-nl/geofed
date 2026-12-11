@@ -37,7 +37,7 @@ HOUR = 3600.0
 ROBOTS_TTL_H = 24  # robots.txt is used this long before it is asked again (RFC 9309: at most 24 h)
 # Bump when extraction changes what a page becomes (content, kind, events, dates): pages
 # processed by an older version are fetched and processed again, not answered with a 304.
-EXTRACTOR_VERSION = 7  # 7: event dates from eventSchedule, event ids by their page
+EXTRACTOR_VERSION = 8  # 8: a website's phone, e-mail and opening hours; 7: event dates from eventSchedule
 DEFAULT_REVISIT_HOURS = {
     "hub": 0,          # overview pages and homepages: this is where new content appears
     "feed": 0,

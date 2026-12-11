@@ -224,7 +224,7 @@
   "site.contact.crawl": "van de website",
   "site.contact.differs": "OpenStreetMap zegt: {value}",
   "site.contact.email": "E-mail",
-  "site.contact.none": "Nog niets bekend. OpenStreetMap importeren vult dit aan.",
+  "site.contact.none": "Nog niets bekend. Indexeren leest het van de website; OpenStreetMap importeren vult aan.",
   "site.contact.opening_hours": "Openingstijden",
   "site.contact.osm": "van OpenStreetMap",
   "site.contact.phone": "Telefoon",
