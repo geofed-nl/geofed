@@ -115,6 +115,16 @@
           <input type="text" id="set-ua" autocomplete="off" spellcheck="false">
           <div class="f">{{settings.crawler.now}}</div>
         </div>
+        <h3>{{settings.colors.title}}</h3>
+        <div class="hint">{{settings.colors.hint}}</div>
+        <div class="colors">
+          <span class="pick"><input type="color" id="set-region-color" aria-label="{{settings.colors.region}}">{{settings.colors.region}}
+            <span class="theme-default" id="set-region-color-why"></span>
+            <button type="button" class="sec admin" data-color-reset="set-region-color">{{settings.colors.reset}}</button></span>
+          <span class="pick"><input type="color" id="set-hit-color" aria-label="{{settings.colors.hit}}">{{settings.colors.hit}}
+            <span class="theme-default" id="set-hit-color-why"></span>
+            <button type="button" class="sec admin" data-color-reset="set-hit-color">{{settings.colors.reset}}</button></span>
+        </div>
         <div class="admin"><button class="btn" id="set-save">{{settings.save}}</button></div>
       </form>
       <div class="meta" id="set-msg" style="margin-top:12px"></div>

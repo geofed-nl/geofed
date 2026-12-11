@@ -214,3 +214,41 @@ def test_an_unknown_geocoder_is_refused(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setenv("GEOFED_GEOCODER", "google")
     with pytest.raises(ValueError, match="GEOFED_GEOCODER"):
         make(tmp_path, monkeypatch)
+
+
+def test_the_operator_sets_the_map_colours(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, c = make(tmp_path, monkeypatch)
+
+    async def go():
+        async with c:
+            s = (await c.get("/settings")).json()
+            assert s["region_color"] == "" and s["hit_color"] == ""  # the theme's
+            assert 'id="node-colors"' not in (await c.get("/")).text
+            for bad in ({"region_color": "green"}, {"hit_color": "#12345"}, {"hit_color": "#12345g"}):
+                assert (await c.put("/settings", json=bad)).status_code == 400, bad
+            r = await c.put("/settings", json={"email": "zoeken@vught.example", "region_color": "#1A2B3C"})
+            assert r.status_code == 200 and r.json()["region_color"] == "#1a2b3c" and r.json()["hit_color"] == ""
+            # every page carries them, after the stylesheet so they win over the theme's; the contact page too
+            for path in ("/", "/contact"):
+                html = (await c.get(path)).text
+                assert '<style id="node-colors">:root{--region:#1a2b3c}</style>' in html
+                assert html.index("/static/app.css") < html.index('id="node-colors"') < html.index("</head>")
+            await c.put("/settings", json={"region_color": "#1a2b3c", "hit_color": "#ff0000"})
+            assert ":root{--region:#1a2b3c;--hit:#ff0000}" in (await c.get("/")).text
+            # not part of the contact details
+            assert "region_color" not in (await c.get("/federation/status")).json()["contact"]
+            # back to the theme's
+            await c.put("/settings", json={})
+            assert 'id="node-colors"' not in (await c.get("/")).text
+        assert Node(Config()).settings.colors_css() == ""
+
+    asyncio.run(go())
+
+
+def test_the_map_colours_are_plain_colours() -> None:
+    """MapLibre wants a colour for fill-color and the like; a list of colour strings it refuses
+    (the bug: the per-region palette as ["at", …, ["literal", [...]]])."""
+    js = (ROOT / "geofed" / "static" / "app.js").read_text(encoding="utf-8")
+    assert '["literal"' not in js and "PALETTE" not in js
+    css = (ROOT / "geofed" / "static" / "app.css").read_text(encoding="utf-8")
+    assert "--region:" in css and "--hit:" in css and "#map-colors" in css
