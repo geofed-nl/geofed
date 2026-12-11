@@ -134,7 +134,7 @@ The method is recorded as a `geo:*` tag.
 - `noindex` and `nofollow` are respected.
 - Size and page limits apply, and social media hosts are skipped.
 
-**The crawl list:** every crawl node holds one list of websites to crawl (in its node database, see above) and crawls them itself, with the `crawl` settings from `GEOFED_CRAWL_CONFIG`. Open the crawl node in the browser (Vught: http://127.0.0.1:8004) and go to the **Sites** tab. A node only manages and crawls its own list: an aggregator has none, and links from its status page lead to each crawl node's own Sites page.
+**The crawl list:** every crawl node holds one list of websites to crawl (in its node database, see above) and crawls them itself, with the `crawl` settings from `GEOFED_CRAWL_CONFIG`. Open the crawl node in the browser (Vught: http://127.0.0.1:8004) and go to the **Sites** tab. **Website toevoegen** and **Bewerken** open the same form, in a modal; only the address can't be changed when editing (remove the entry and add the other address). A node only manages and crawls its own list: an aggregator has none, and links from its status page lead to each crawl node's own Sites page.
 
 Every entry is the same kind of thing, however it got into the list:
 - added on the Sites tab;
@@ -240,9 +240,9 @@ A website in the crawl list is described the way [OpenStreetMap](https://www.ope
 - **`osm`**: its OSM object, e.g. `node/123` (an openstreetmap.org link works too).
 - **`tags`**: its OSM tags (at most 100), e.g. `amenity=doctors`, `healthcare=doctor` for a huisarts. The API takes them as an object or as text: one per line (a `;` then belongs to the value), or on one line separated by `;` (`"amenity=doctors; healthcare=doctor"`).
 
-Discovery through Overpass and the OSM import fill in both, with all of the object's tags, as in OSM. **Toevoegen…** on an OSM suggestion copies them into the add form: with one place, its tags and its object; with several, the tags they share.
+Discovery through Overpass and the OSM import fill in both, with all of the object's tags, as in OSM. **Toevoegen…** on an OSM suggestion opens the form with them filled in: with one place, its tags and its object; with several, the tags they share.
 
-**Editing tags** (the add form and **Bewerken**) works like OpenStreetMap's editor:
+**Editing tags** (in the form for adding and editing a website) works like OpenStreetMap's editor:
 - **As a list:** a key and a value per row, with a delete button per row. An empty row at the end adds a tag.
 - **As text:** **Als tekst bewerken** shows one `key=value` per line. A `;` stays part of the value, as in OSM (`cuisine=french;wine_bar`).
 - **Badges:** they show the main tags, plus a "+N" badge listing the rest when you hover over it.
@@ -287,7 +287,7 @@ A new crawl node can start from OpenStreetMap:
 
 **Contact details:**
 - **From the website:** the crawl reads a local website's phone, e-mail, address and opening hours from its first page and its contact pages. It uses schema.org data (`telephone`, `email`, `openingHours`, `openingHoursSpecification`) and, failing that, the first `tel:` and `mailto:` links. Opening hours are written the way OSM writes them (`Mo-Fr 08:00-17:00; Sa 09:00-12:00`), so the two can be compared. Each crawl updates what it finds again and keeps the rest.
-- **Edit form:** **Bewerken** shows the contact details and opening hours in the crawl list.
+- **Edit form:** **Bewerken** shows the contact details and opening hours next to the settings.
 - **Precedence:** what the website itself says wins. OpenStreetMap fills the gaps.
 - **Differences:** where the two differ, both are shown, so OSM can be corrected. The same value written differently doesn't count as a difference, for example `+31 73 123 4567` and `073-1234567`.
 - **Public list:** the crawl list (`GET …/sites`) carries them as `contact: {phone, email, address, opening_hours}`. Each field holds `{value, source: crawl|osm, osm?}`, plus `osm_places`.

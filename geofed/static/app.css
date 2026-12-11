@@ -127,7 +127,6 @@ input[type=text], input[type=number], input[type=email], input[type=url], input[
 input[type=text]:focus, input[type=number]:focus, input[type=email]:focus, input[type=url]:focus, input[type=tel]:focus, input[type=password]:focus, select:focus {
        border-color:var(--accent) }
 input::placeholder { color:var(--mute); opacity:1 }
-#s-form { display:grid; gap:8px; max-width:520px } #s-form .row { display:flex; gap:6px }
 .btn { padding:8px 14px; border:0; border-radius:6px; background:var(--accent); color:var(--on-accent); font:inherit; font-weight:600; cursor:pointer }
 .btn:disabled { opacity:.5; cursor:default }
 .sec { background:none; border:1px solid var(--line); color:var(--ink); padding:3px 9px; font:inherit; font-size:12px; border-radius:6px; cursor:pointer }
@@ -138,9 +137,7 @@ input::placeholder { color:var(--mute); opacity:1 }
 .srow { padding:12px 0; border-top:1px solid var(--line) } .srow .acts { display:flex; gap:6px; margin-top:6px }
 .srow .t { font-weight:600 }
 .chk { font-size:13px; color:var(--mute); display:flex; gap:6px; align-items:center }
-.s-layout { display:grid; grid-template-columns:330px minmax(0, 1fr); gap:36px; align-items:start; margin-top:6px }
-.s-layout:has(#s-form[hidden]) { grid-template-columns:minmax(0, 1fr) }
-body.locked .admin { display:none!important } body.locked .s-layout { grid-template-columns:minmax(0, 1fr) }
+body.locked .admin { display:none!important }
 .lock-note { margin:4px 0 14px }
 .setup { margin:0; padding:10px 28px; background:var(--warn-bg); border-bottom:1px solid var(--warn-line); color:var(--warn) }
 .setup a { color:var(--warn-link); text-decoration:underline }
@@ -157,8 +154,6 @@ body.locked #s-tabs .manage { display:none !important }  /* visitors see the cra
 .req { display:flex; gap:10px; align-items:center; padding:8px 0; border-top:1px solid var(--line) } .req .sbody { flex:1 } body:not(.locked) .lock-note { display:none }
 #login-modal { border:1px solid var(--line); border-radius:10px; background:var(--bg); color:inherit; padding:22px; width:min(380px, 92vw) }
 #login-modal::backdrop { background:rgba(0,0,0,.55) } #login-modal h3 { margin:0 0 6px } #login-modal input { width:100%; margin:12px 0 8px; display:block }
-.s-side { position:sticky; top:14px } #s-form h3 { font-size:15px; margin:0 0 2px }
-@media (max-width: 1000px) { .s-layout { grid-template-columns:minmax(0, 1fr) } .s-side { position:static } }
 /* phones: search and read only. No map, and nothing to manage the node with: that is done on a larger
    screen (body.mobile is set by the script, with the same width as this query) */
 @media (max-width: 820px) {
@@ -166,9 +161,8 @@ body.locked #s-tabs .manage { display:none !important }  /* visitors see the cra
   .top { padding-left:16px; padding-right:16px } .nav { flex-wrap:wrap }
   body.home .nav { position:static; justify-content:center }
   #s-tabs, .side, .onmap, .admin, .manage, .lock-note, .setup, #nav-settings, #nav-login { display:none !important }
-  .s-layout { grid-template-columns:minmax(0, 1fr) }
 }
-.s-main { container-type:inline-size; min-width:0 }
+.s-main { container-type:inline-size; min-width:0; margin-top:6px } #s-msg:empty { display:none } #s-msg { margin:0 0 8px }
 .slist-head { display:flex; align-items:center; gap:10px; margin:0 0 6px; flex-wrap:wrap } .slist-head h3 { margin:0; font-size:15px }
 #s-filter { margin-left:auto; flex:0 1 260px; padding:6px 10px; border-radius:6px; border:1px solid var(--line);
             background:var(--panel); color:var(--ink); font:inherit; font-size:13px; outline:none } #s-filter:focus { border-color:var(--accent) }
@@ -190,7 +184,15 @@ body.locked #s-tabs .manage { display:none !important }  /* visitors see the cra
 .srow.site .full { grid-column:1 / -1 } .srow.site .full.err { color:var(--bad); font-size:12.5px }
 .srow.site .full.also { color:var(--mute); font-size:12.5px }
 .srow.site .full.same { color:var(--warn); font-size:12.5px } .srow.site .full.same a { color:inherit; text-decoration:underline; cursor:pointer }
-.srow.site .sedit { max-width:920px; margin:8px 0 6px; display:grid; gap:10px }
+/* adding and editing a website: one form, in a modal */
+#site-modal { width:min(920px, 94vw); max-height:92vh; padding:0; border:1px solid var(--line); border-radius:10px; background:var(--bg); color:var(--ink) }
+#site-modal::backdrop { background:rgba(0,0,0,.55) }
+#site-form { display:grid; gap:12px; padding:16px 18px; max-width:none; margin:0; container-type:inline-size }
+#site-form .lm-head { display:flex; align-items:baseline; gap:10px } #site-form .lm-head h3 { margin:0; font-size:16px }
+#site-form > .acts { display:flex; gap:8px; justify-content:flex-end; align-items:center; position:sticky; bottom:-16px;
+  margin:0 -18px -16px; padding:10px 18px 16px; background:var(--bg); border-top:1px solid var(--line) }
+#sm-msg { margin:0 auto 0 0 }
+.sedit-col { display:grid; gap:14px; align-content:start; min-width:0 } .sedit fieldset .acts { display:flex; gap:6px; flex-wrap:wrap }
 .sedit-grid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:14px }
 .sedit fieldset { border:1px solid var(--line); border-radius:8px; padding:10px 12px 12px; margin:0; display:grid; gap:8px; align-content:start; min-width:0 }
 .sedit legend { font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--mute); padding:0 4px }
@@ -217,7 +219,7 @@ body.locked #s-tabs .manage { display:none !important }  /* visitors see the cra
   .srow.site { grid-template-columns:minmax(0, 1fr) max-content; column-gap:16px }
   .srow.site .c-when, .srow.site .c-set { grid-column:1 / -1 } .srow.site .acts { grid-column:1 / -1; justify-content:flex-start; margin-top:4px }
 }
-.sedit { display:grid; gap:6px; margin-top:8px; max-width:520px } .sedit .row { display:flex; gap:6px }
+.sedit .row { display:flex; gap:6px }
 .sgroup { font-size:14px; margin:22px 0 2px; font-weight:600 } .sgroup .n { color:var(--mute); font-weight:400; margin-left:4px }
 .sgroup + .hint { margin-bottom:6px } .f { font-size:12px; color:var(--mute); margin-top:2px } .f a { color:var(--mute) } .f.err { color:var(--bad) }
 .state { font-size:10.5px; padding:1px 6px; border-radius:4px; border:1px solid var(--line); text-transform:uppercase; letter-spacing:.04em; font-weight:500 }

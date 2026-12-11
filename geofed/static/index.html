@@ -173,36 +173,6 @@
       <p class="lead" id="s-lead">{{sites.lead}}</p>
       <div id="s-elsewhere" class="f" hidden></div>
       <p class="f lock-note">{{sites.lock_note}}</p>
-      <div class="s-layout">
-      <div class="s-side admin">
-      <form id="s-form">
-        <h3>{{sites.add.title}}</h3>
-        <input type="text" id="s-url" placeholder="{{sites.url.placeholder}}" autocomplete="off" required>
-        <input type="text" id="s-name" placeholder="{{sites.name.placeholder}}" autocomplete="off">
-        <div class="fld">{{sites.tags.placeholder}}<div id="s-tags"></div></div>
-        <div class="lbl">{{sites.profiles.title}}</div>
-        <div class="tpick" id="s-types"></div>
-        <div class="hint">{{sites.profiles.hint}}</div>
-        <div class="lbl">{{sites.kind.title}}</div>
-        <div class="tpick" id="s-kind">
-          <label class="tchip"><input type="radio" name="s-kind" value="local" checked>{{sites.kind.local}}</label>
-          <label class="tchip"><input type="radio" name="s-kind" value="general">{{sites.kind.general}}</label>
-        </div>
-        <div class="hint" id="s-kind-hint"></div>
-        <div id="s-loc">
-          <div class="lbl">{{sites.pin.title}}</div>
-          <div class="pin"><b id="s-pin">{{sites.pin.none}}</b> <button type="button" class="sec" id="s-pick">{{sites.pin.choose}}</button>
-            <button type="button" class="sec" id="s-pin-clear" hidden>{{sites.pin.clear}}</button></div>
-          <div class="hint">{{sites.pin.hint}}</div>
-        </div>
-        <div class="row">
-          <input type="number" id="s-max" min="1" max="5000" placeholder="{{sites.max_pages.placeholder}}">
-          <input type="text" id="s-scope" placeholder="{{sites.scope.placeholder}}" autocomplete="off">
-        </div>
-        <div><button class="btn" id="s-add">{{sites.add}}</button></div>
-      </form>
-      <div class="meta" id="s-msg" style="margin-top:12px"></div>
-      </div>
       <div class="s-main">
         <form id="voorstellen" class="visitor" hidden>
           <h3>{{sites.propose.title}}</h3>
@@ -217,14 +187,15 @@
         <nav class="types stabs" id="s-tabs" hidden><a data-tab="sites" class="on">{{sites.title}} <span class="n" id="t-sites"></span></a><a data-tab="sugg" class="manage">{{sites.tab.suggested}} <span class="n" id="t-sugg"></span></a><a data-tab="dis" class="manage">{{sites.tab.dismissed}} <span class="n" id="t-dis"></span></a><a data-tab="ex" class="manage">{{sites.tab.excluded}} <span class="n" id="t-ex"></span></a></nav>
         <div class="slist-head" id="s-head" hidden>
           <h3 id="s-count"></h3>
+          <button class="btn admin" id="s-new">{{sites.add.title}}</button>
           <button class="sec admin" id="s-all">{{sites.crawl_all}}</button>
           <button class="sec admin" id="s-osm" title="{{sites.osm_import.title}}">{{sites.osm_import}}</button>
           <span class="f admin" id="s-osm-last"></span>
           <span class="f" id="s-busy"></span>
           <input type="search" id="s-filter" placeholder="{{sites.filter.placeholder}}" autocomplete="off">
         </div>
+        <div class="meta" id="s-msg"></div>
         <div id="s-list"></div>
-      </div>
       </div>
     </section>
   </div>
@@ -246,6 +217,9 @@
     <div class="acts"><button class="btn" id="login-go">{{login.submit}}</button>
       <button type="button" class="sec" id="login-cancel">{{login.cancel}}</button></div>
   </form>
+</dialog>
+<dialog id="site-modal">
+  <form id="site-form" class="sedit"></form>
 </dialog>
 <dialog id="loc-modal">
   <form method="dialog" class="lm">
