@@ -100,7 +100,18 @@ async def places(client: httpx.AsyncClient, user_agent: str, region: Region,
             r = await client.post(url, data={"data": query}, headers={"User-Agent": user_agent},
                                   timeout=OVERPASS_TIMEOUT + 30)
             r.raise_for_status()
-            data = r.json()  # some instances answer an error with a 200 and an HTML page
+            # some instances answer an error with a 200: an HTML page, or JSON with "error"
+            # (a ban) or a "remark" saying the query failed (a timeout: the elements are partial)
+            if "json" not in r.headers.get("content-type", ""):  # its HTML page says what went wrong
+                said = re.search(r"Error: ([^<]+)", r.text)
+                raise ValueError(said.group(1).strip()[:200] if said else "not JSON")
+            found: Any = r.json()
+            answer: dict[str, Any] = found if isinstance(found, dict) else {}  # pyright: ignore[reportUnknownVariableType]
+            if "elements" not in answer or "error" in answer:
+                raise ValueError(str(answer.get("error", "no elements"))[:200])
+            if "error" in str(answer.get("remark", "")).lower():
+                raise ValueError(str(answer["remark"])[:200])
+            data = answer
             break
         except (httpx.HTTPError, ValueError) as exc:
             errors.append(f"{url}: {exc.__class__.__name__}: {str(exc).splitlines()[0][:120] if str(exc) else ''}")

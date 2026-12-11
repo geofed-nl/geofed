@@ -68,22 +68,26 @@ def overpass(answers: list[httpx.Response], asked: list[str]) -> httpx.AsyncClie
 def test_only_the_places_inside_the_region_and_the_next_instance_when_one_fails() -> None:
     asked: list[str] = []
     answers = [httpx.Response(504), httpx.Response(200, text="<html>busy</html>"),
+               httpx.Response(200, json={"error": "Your queries are permanently banned"}),          # a ban, as a 200
+               httpx.Response(200, json={"elements": [], "remark": "runtime error: Query timed out"}),  # partial
                httpx.Response(200, json={"elements": ELEMENTS})]
 
     async def go() -> tuple[list[osm.Place], int]:
         async with overpass(answers, asked) as c:
-            return await osm.places(c, "geofed-test", REGION, ["https://a.example/api", "https://b.example/api",
-                                                               "https://c.example/api"])
+            return await osm.places(c, "geofed-test", REGION, [f"https://{x}.example/api" for x in "abcde"])
     found, outside = asyncio.run(go())
     assert [p["osm"] for p in found] == ["node/1", "way/2", "node/3"] and outside == 1
-    assert len(asked) == 3                            # an error and an HTML page: the next one
+    assert len(asked) == 5                  # an error, an HTML page, a ban, a timeout: the next one
     assert "website|contact:website|url" in osm.overpass_query(REGION)
 
-    async def down() -> None:
-        async with overpass([httpx.Response(503)], []) as c:
-            await osm.places(c, "geofed-test", REGION, ["https://a.example/api"])
-    with pytest.raises(osm.OsmError):
-        asyncio.run(down())
+    async def banned() -> None:
+        page = "<html><body><p>Error: runtime error: open64: 2 No such file or directory</p></body></html>"
+        async with overpass([httpx.Response(200, json={"error": "banned"}),
+                             httpx.Response(200, text=page, headers={"content-type": "text/html"})], []) as c:
+            await osm.places(c, "geofed-test", REGION, ["https://a.example/api", "https://b.example/api"])
+    # every instance failed: said, not "0 places", with what each said
+    with pytest.raises(osm.OsmError, match="banned.*open64: 2 No such file"):
+        asyncio.run(banned())
 
 
 class FakeGeocoder:
