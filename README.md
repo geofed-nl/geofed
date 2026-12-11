@@ -245,26 +245,25 @@ Discovery through Overpass and the OSM import fill in both, with all of the obje
 **Editing tags** (in the form for adding and editing a website) works like OpenStreetMap's editor:
 - **As a list:** a key and a value per row, with a delete button per row. An empty row at the end adds a tag.
 - **As text:** **Als tekst bewerken** shows one `key=value` per line. A `;` stays part of the value, as in OSM (`cuisine=french;wine_bar`).
-- **Badges:** they show the main tags, plus a "+N" badge listing the rest when you hover over it.
+- **Badges:** everyone sees what the place is, in words: the main tags translated (`shop=bakery` → "Bakker", `amenity=fire_station` → "Brandweer"), from `geofed/locales/<lang>/osm.json`. A value without a name of its own gets its key's word ("Winkel: fishing tackle"). The operator also sees the raw tags: hover over a badge, or over "+N" for the rest.
 
-How a website is crawled is its **crawl profile**. Without one set by hand, the profile follows from the tags. Search results carry both: `site_profiles` and `site_tags` in `/search`.
+How a website is crawled is its **crawl type** (`profiles` in the API). What the place is decides it: the tags, from OpenStreetMap or set by hand. The operator can tick a crawl type by hand, and that wins. Crawl types are the operator's: visitors don't see them. The crawl list leaves `profiles`, `crawl_profiles`, `tag_profiles` and `contact_changes` out for visitors, and search results carry only `site_tags` (no `site_profiles`).
 
-| Profile | Pages | Link depth | Visited first | Crawled again | Follows from the tags |
+| Crawl type | Pages | Link depth | Visited first | Crawled again | Follows from the tags |
 |---|---|---|---|---|---|
-| `government` | 500 | 4 | news, agenda | every week | `amenity=townhall`, `courthouse`, `police`, `fire_station`; `office=government` |
-| `business` | 30 | 2 | – | every month | `shop=*`, `craft=*`, `healthcare=*`, `amenity=doctors`, …: any main tag below that no other rule takes |
-| `association` | 100 | 3 | news, agenda | every week | `club=*`, `sport=*`; `amenity=library`, `community_centre`, `school`, `place_of_worship`, …; `office=association`, `foundation`, `ngo`, … |
+| `website` | 200 | 3 | news, agenda | every two weeks | `amenity=townhall`, `fire_station`, `police`, `school`, `library`, `community_centre`, `place_of_worship`, …; `office=government`, `association`, `foundation`, …; `club=*`, `sport=*` |
+| `business` | 30 | 2 | contact and opening hours pages (all pages revisited weekly) | every week | `shop=*`, `craft=*`, `healthcare=*`, `amenity=restaurant`, `doctors`, …: any main tag that no other rule takes |
 | `news` | 300 | 3 | news (fresh articles revisited after 3 h) | every day | `office=newspaper` |
 | `events` | 200 | 3 | agenda (upcoming events revisited after 12 h) | every day | `amenity=theatre`, `cinema`, `arts_centre`, `events_venue`, …; `tourism=museum`, `gallery` |
-| `personal` | 20 | 2 | – | every month | – (set by hand) |
 
 - **Main tags:** `amenity`, `shop`, `craft`, `office`, `healthcare`, `tourism`, `leisure`, `club`, `sport`, `historic`, `emergency`. Other tags, such as `name` or `opening_hours`, are kept but don't decide the profile.
-- **Set by hand:** profiles set by hand win over the tags. Use this for a news site or a blog, which OSM has no object for.
-- **Several profiles:** the site gets the most generous value of each setting and the links of every profile first.
-- **No profile:** the node's defaults apply (50 pages, depth 3), and the site is only crawled when someone starts it.
-- **Page limit:** a `max_pages` set on the site wins over its profile.
+- **Set by hand:** a crawl type set by hand wins over the tags. Use this for a news site or an agenda, which OSM has no object for.
+- **Several crawl types:** the site gets the most generous value of each setting and the links of every profile first.
+- **No crawl type:** the node's defaults apply (50 pages, depth 3), and the site is only crawled when someone starts it.
+- **Page limit:** a `max_pages` set on the site wins over its crawl type.
 - **Re-crawling:** scheduled crawls are incremental: unchanged pages cost one cheap request, or none until their revisit time.
 - **Before OSM tags:** sites stored with `types` and Dutch keys (`overheid`, `bedrijf`, …) are converted to `profiles` once, when the node starts.
+- **Before the four crawl types:** `government`, `association` and `personal` (and their Dutch keys) are read as `website`.
 
 The profiles and rules are in [geofed/sitetypes.py](https://github.com/geofed-nl/geofed/blob/main/geofed/sitetypes.py).
 
@@ -289,6 +288,7 @@ A new crawl node can start from OpenStreetMap:
 - **From the website:** the crawl reads a local website's phone, e-mail, address and opening hours from its first page and its contact pages. It uses schema.org data (`telephone`, `email`, `openingHours`, `openingHoursSpecification`) and, failing that, the first `tel:` and `mailto:` links. Opening hours are written the way OSM writes them (`Mo-Fr 08:00-17:00; Sa 09:00-12:00`), so the two can be compared. Each crawl updates what it finds again and keeps the rest.
 - **Edit form:** **Bewerken** shows the contact details and opening hours next to the settings.
 - **Precedence:** what the website itself says wins. OpenStreetMap fills the gaps.
+- **Changes:** when a crawl finds a different phone, e-mail, address or opening hours than the last one, the new value wins and the change is kept: the field, the old and new value, and when (`contact_changes`, the newest 20). The same value written differently is no change. The operator sees "Openingstijden gewijzigd op de website" in the crawl list for 30 days, and in the form "gewijzigd op …, was: …" (`changed` and `was` on the field in `contact`). Businesses are crawled weekly, contact pages first, so a change shows up within a week.
 - **Differences:** where the two differ, both are shown, so OSM can be corrected. The same value written differently doesn't count as a difference, for example `+31 73 123 4567` and `073-1234567`.
 - **Public list:** the crawl list (`GET …/sites`) carries them as `contact: {phone, email, address, opening_hours}`. Each field holds `{value, source: crawl|osm, osm?}`, plus `osm_places`.
 

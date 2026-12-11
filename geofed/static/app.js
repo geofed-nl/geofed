@@ -526,7 +526,7 @@ async function search(ev, frame = !!ev) {
       ${ev ? dateTile(h) : ""}
       ${c ? `<a class="crumb" href="${esc(h.url)}" target="_blank" rel="noopener" tabindex="-1">
                <span class="fav">${esc(c.host[0]?.toUpperCase() || "?")}</span>
-               <span class="cw"><span class="site">${esc(c.host)}${typeBadges(h.site_profiles || h.site_types)}</span><span class="path">${esc(c.path)}</span></span></a>` : ""}
+               <span class="cw"><span class="site">${esc(c.host)}${kindBadges(h.site_tags)}</span><span class="path">${esc(c.path)}</span></span></a>` : ""}
       <h3>${title}</h3>
       ${ev ? `<div class="evmeta">${eventLine(h)}</div>` : ""}
       ${when}<div class="snip">${snippet(h.body, terms)}</div>
@@ -920,44 +920,70 @@ const sitePlace = s => s.pinned ? t("site.place.pin", { lat: s.lat.toFixed(4), l
   : s.lat != null ? t("site.place.address_coords", { lat: s.lat.toFixed(4), lon: s.lon.toFixed(4) }) : t("loc.whole_area");
 // crawl profiles (sitetypes.py): set by hand, else they follow from the site's OSM tags.
 // They steer the crawl and are shown with every result.
+// They are the operator's: visitors see what a place is (its OSM tags, in words), not how it is crawled.
 const PROFILES = {
-  government: [t("profile.government"), t("profile.government.help")],
+  website: [t("profile.website"), t("profile.website.help")],
   business: [t("profile.business"), t("profile.business.help")],
-  association: [t("profile.association"), t("profile.association.help")],
   news: [t("profile.news"), t("profile.news.help")],
   events: [t("profile.events"), t("profile.events.help")],
-  personal: [t("profile.personal"), t("profile.personal.help")],
 };
-// results from nodes older than OSM tags: site_types, with Dutch keys
-const OLD_PROFILES = { overheid: "government", bedrijf: "business", vereniging: "association",
-                       nieuws: "news", evenementen: "events", persoonlijk: "personal" };
-const profilesOf = list => (list || []).map(p => OLD_PROFILES[p] || p);
+// older keys: Dutch ones from before OSM tags, and those that became website
+const OLD_PROFILES = { overheid: "website", bedrijf: "business", vereniging: "website", nieuws: "news",
+                       evenementen: "events", persoonlijk: "website", government: "website", association: "website", personal: "website" };
+const profilesOf = list => [...new Set((list || []).map(p => OLD_PROFILES[p] || p))];
 const profileNames = list => profilesOf(list).map(p => PROFILES[p]?.[0] || p);
 const typeChips = (name, chosen = []) => Object.entries(PROFILES).map(([k, [label, help]]) =>
   `<label class="tchip" title="${esc(help)}"><input type="checkbox" name="${name}" value="${k}" ${chosen.includes(k) ? "checked" : ""}>${label}</label>`).join("");
-const typeBadges = types => profilesOf(types).map(p => `<span class="stype" title="${esc(PROFILES[p]?.[1] || "")}">${esc(PROFILES[p]?.[0] || p)}</span>`).join("");
+const typeBadges = types => profilesOf(types).map(p => `<span class="stype crawl admin" title="${t("site.crawl_type")}: ${esc(PROFILES[p]?.[1] || "")}">${esc(PROFILES[p]?.[0] || p)}</span>`).join("");
 // OSM tags as text ("amenity=doctors; healthcare=doctor"), and as small badges linking to the OSM object
 const tagText = tags => Object.entries(tags || {}).map(([k, v]) => `${k}=${v}`).join("; ");
 // the main tags (what the place is) as badges; the others as "+12", listed when hovered
 const MAIN_KEYS = ["amenity", "shop", "craft", "office", "healthcare", "tourism", "leisure", "club", "sport", "historic", "emergency"];
+// what a place is, in words, from its main OSM tags (locales/<lang>/osm.json): "shop=bakery" → "Bakker";
+// a value without a name gets its key's word ("Winkel: fishing"). At most two, each once.
+const OSM_NAMES = JSON.parse(document.getElementById("osm-names")?.textContent || "{}");
+function osmKinds(tags) {
+  const out = [];
+  for (const k of MAIN_KEYS) {
+    const raw = tags?.[k];
+    if (!raw || (k === "healthcare" && tags.amenity)) continue;  // a practice is tagged twice: amenity=doctors, healthcare=doctor
+    const v = raw.split(";")[0].trim();
+    const name = OSM_NAMES[`${k}=${v}`] || (OSM_NAMES[k] && (v === "yes" ? OSM_NAMES[k] : `${OSM_NAMES[k]}: ${v.replace(/_/g, " ")}`));
+    if (name && !out.some(x => x.name === name)) out.push({ name, tag: `${k}=${raw}` });
+  }
+  return out.slice(0, 2);
+}
+const kindNames = tags => osmKinds(tags).map(x => x.name).join(" ");
+const kindBadges = tags => osmKinds(tags).map(x => `<span class="stype kind" title="${esc(x.tag)}">${esc(x.name)}</span>`).join("");
+// what the place is, in words, for everyone; the raw tags for the operator (the rest as "+12", listed when hovered)
 const tagBadges = s => {
   const all = Object.entries(s.tags || {}).map(([k, v]) => `${k}=${v}`);
   if (!all.length && !s.osm) return "";
-  let main = Object.entries(s.tags || {}).filter(([k]) => MAIN_KEYS.includes(k)).map(([k, v]) => `${k}=${v}`);
-  if (!main.length) main = all.slice(0, 2);
-  const rest = all.filter(x => !main.includes(x));
-  const badges = (all.length ? main : [s.osm]).map(x => `<span class="stype osm">${esc(x)}</span>`).join("") +
-    (rest.length ? `<span class="stype osm more" title="${esc(rest.join("\n"))}">+${rest.length}</span>` : "");
+  const kinds = osmKinds(s.tags), shown = kinds.map(x => x.tag);
+  const raw = kinds.length ? [] : all.length ? all.slice(0, 2) : [s.osm];
+  const rest = all.filter(x => !shown.includes(x) && !raw.includes(x));
+  const badges = kindBadges(s.tags) + raw.map(x => `<span class="stype osm admin">${esc(x)}</span>`).join("") +
+    (rest.length ? `<span class="stype osm more admin" title="${esc(rest.join("\n"))}">+${rest.length}</span>` : "");
   return s.osm ? `<a class="osmlink" href="https://www.openstreetmap.org/${esc(s.osm)}" target="_blank" rel="noopener" title="${t("site.osm.title")}">${badges}</a>` : badges;
 };
 // contact details and opening hours: the crawl's first (the website itself), OpenStreetMap's where it differs or fills a gap
+const contactLabel = () => ({ phone: t("site.contact.phone"), email: t("site.contact.email"), address: t("site.contact.address"),
+  opening_hours: t("site.contact.opening_hours") });
+const shortDate = at => new Date(at * 1000).toLocaleDateString(LOCALE, { dateStyle: "short" });
+// the website changed its contact details or opening hours lately (30 days): which, and when
+function recentChange(s) {
+  const last = (s.contact_changes || []).at(-1);
+  if (!last || Date.now() / 1000 - last.at > 30 * 86400) return "";
+  const label = contactLabel(), fields = [...new Set(s.contact_changes.filter(x => x.at === last.at).map(x => label[x.field]))];
+  return `<div class="full f admin changed">${t("site.contact.recent", { fields: fields.join(", "), when: shortDate(last.at) })}</div>`;
+}
 function contactBlock(s) {
-  const label = { phone: t("site.contact.phone"), email: t("site.contact.email"), address: t("site.contact.address"),
-    opening_hours: t("site.contact.opening_hours") };
+  const label = contactLabel();
   const rows = Object.keys(label).filter(f => s.contact?.[f]).map(f => {
     const c = s.contact[f];
     return `<div class="crow"><span class="ck">${label[f]}</span><span>${esc(c.value)}
       <span class="f">${c.source === "crawl" ? t("site.contact.crawl") : t("site.contact.osm")}</span>
+      ${c.changed ? `<div class="f changed">${t("site.contact.changed", { when: shortDate(c.changed), was: esc(c.was) })}</div>` : ""}
       ${c.osm ? `<div class="f">${t("site.contact.differs", { value: esc(c.osm) })}</div>` : ""}</span></div>`;
   }).join("");
   const places = s.osm_places || [];
@@ -1013,7 +1039,7 @@ function tagEditor(box, tags = {}) {
 const profileHint = s => Object.keys(s.tags || {}).length
   ? t("site.form.profiles.auto", { profiles: profileNames(s.tag_profiles).join(", ") || "–" }) : t("site.form.profiles.none");
 const checkedTypes = root => [...root.querySelectorAll('input[name="type"]:checked')].map(i => i.value);
-const everyNl = h => !h ? null : h <= 24 ? t("site.every.day") : h <= 24 * 7 ? t("site.every.week") : t("site.every.month");
+const everyNl = h => !h ? null : h <= 24 ? t("site.every.day") : h <= 24 * 7 ? t("site.every.week") : h <= 24 * 14 ? t("site.every.two_weeks") : t("site.every.month");
 // a source is local (the whole website belongs to the region) or general (nos.nl: only its articles about the region)
 const KIND_HINT = {
   local: t("sites.kind_hint.local"),
@@ -1070,6 +1096,7 @@ function siteRow(s) {
     ${s.notice && !s.error ? `<div class="full f">${esc(s.notice)}</div>` : ""}
     ${(s.same_as || []).map(o => `<div class="full same">${sameText(host, o)}</div>`).join("")}
     ${alsoAt(s)}
+    ${recentChange(s)}
   </div>`;
 }
 
@@ -1178,8 +1205,8 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   const q = $("s-filter").value.trim().toLowerCase();
   const match = text => !q || text.toLowerCase().includes(q);
   const lists = {
-    sites: sites.filter(s => match(`${s.name} ${s.url} ${profileNames(s.crawl_profiles).join(" ")} ${tagText(s.tags)} ${s.osm || ""}`)),
-    sugg: suggestions.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")} ${(x.osm || []).map(p => `${p.name} ${tagText(p.tags)}`).join(" ")}`)),
+    sites: sites.filter(s => match(`${s.name} ${s.url} ${profileNames(s.crawl_profiles).join(" ")} ${kindNames(s.tags)} ${tagText(s.tags)} ${s.osm || ""}`)),
+    sugg: suggestions.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")} ${(x.osm || []).map(p => `${p.name} ${kindNames(p.tags)} ${tagText(p.tags)}`).join(" ")}`)),
     dis: lastDismissed.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")}`)),
     ex: excluded.filter(e => match(`${e.name || ""} ${e.url}`)),
   };

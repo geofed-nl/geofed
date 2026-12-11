@@ -120,3 +120,55 @@ def test_the_crawl_finds_them_and_wins_over_openstreetmap(node: Node) -> None:
         PAGES["/contact"] = CONTACT
     crawled = node.sites.get(site["id"])["crawled"]
     assert crawled["phone"] == "0739999999" and crawled["email"] == "info@bakker.example"
+
+
+def test_a_change_on_the_website_is_remembered_and_shown_to_the_operator(node: Node) -> None:
+    """A business is crawled weekly to catch changes: a new value wins, and when it changed and
+    what it was are kept (only for the operator)."""
+    async def crawl(sid: str = "") -> str:
+        if not sid:
+            sid = str(node.sites.add(SiteIn(url="bakker.example", name="Bakker", tags="shop=bakery"))["id"])
+        else:
+            node.sites.start(sid, force=True)
+        await node.sites.tasks[sid]
+        return sid
+
+    async def go() -> None:
+        node.http = httpx.AsyncClient()
+        sid = await crawl()
+        first = node.sites.public(node.sites.get(sid))
+        assert first["crawl_profiles"] == ["business"] and first["profile"]["every_h"] == 7 * 24
+        assert "contact_changes" not in first and "changed" not in first["contact"]["opening_hours"]
+        PAGES["/contact"] = ('<html><body><h1>Contact</h1><p>Markt 1, 5261 AA Vught</p>' +  # open on Saturdays now
+                             ld({"@type": "Bakery", "email": "Info@Bakker.example", "telephone": "073 111 1111",
+                                 "openingHoursSpecification": [{"dayOfWeek": d, "opens": "08:00", "closes": "18:00"} for d in
+                                                               ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+                                                                "Saturday")]}) + '</body></html>')
+        try:
+            await crawl(sid)
+        finally:
+            PAGES["/contact"] = CONTACT
+        s = node.sites.public(node.sites.get(sid))
+        # the opening hours changed; the e-mail is only written differently: no change
+        assert [(x["field"], x["old"], x["new"]) for x in s["contact_changes"]] == [
+            ("opening_hours", "Mo-Fr 08:00-18:00", "Mo-Sa 08:00-18:00")]
+        oh = s["contact"]["opening_hours"]
+        assert oh["value"] == "Mo-Sa 08:00-18:00" and oh["was"] == "Mo-Fr 08:00-18:00" and oh["changed"] > 0
+        # visitors see the opening hours, not their history or how the site is crawled
+        seen = next(x for x in node.sites.list(operator=False) if x["id"] == sid)
+        assert seen["contact"]["opening_hours"]["value"] == "Mo-Sa 08:00-18:00"
+        assert "contact_changes" not in seen and "crawl_profiles" not in seen
+
+    asyncio.run(go())
+
+
+def test_only_the_newest_changes_are_kept() -> None:
+    from geofed.sites import MAX_CHANGES, contact_changed
+    s: dict[str, Any] = {"crawled": {"phone": "0730000000"}}
+    for i in range(MAX_CHANGES + 5):
+        new = f"07300000{i + 10:02d}"
+        contact_changed(s, {"phone": new}, now=float(i + 1))
+        s["crawled"]["phone"] = new
+    assert len(s["contact_changes"]) == MAX_CHANGES and s["contact_changes"][-1]["at"] == MAX_CHANGES + 5
+    contact_changed(s := {"crawled": {}}, {"phone": "0731234567"})  # given for the first time: no change
+    assert "contact_changes" not in s

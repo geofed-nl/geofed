@@ -300,4 +300,4 @@ html.dark .maplibregl-ctrl-attrib-button { filter:invert(1) }
 .tagedit .tdel:hover { color:var(--ink); border-color:var(--line-strong) }
 .tagedit .trow:last-child .tdel { visibility:hidden }   /* the empty row for a new tag */
 .tagedit .tmode { justify-self:start; font-size:12px; padding:3px 9px }
-.stype.osm.more { cursor:help }
+.stype.osm.more { cursor:help } .stype.kind { color:var(--ink) } .stype.crawl { border-style:dashed } .changed { color:var(--warn) }

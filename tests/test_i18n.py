@@ -33,7 +33,7 @@ def test_the_script_texts_and_the_keys_app_js_asks_for_match() -> None:
 
 def test_other_languages_only_have_dutch_keys() -> None:
     for lang in i18n.available():
-        for part in ("page", "app"):
+        for part in ("page", "app", "osm"):
             extra = set(i18n._load(lang, part)) - set(i18n._load("nl", part))
             assert not extra, (lang, part, sorted(extra))
 
@@ -43,6 +43,8 @@ def test_the_dutch_page_is_complete() -> None:
     assert '<html lang="nl">' in html and "{{" not in html
     data = re.search(r'<script type="application/json" id="i18n">(.*?)</script>', html, re.S)
     assert data is not None and json.loads(data.group(1)) == i18n.texts("nl", "app")
+    names = re.search(r'<script type="application/json" id="osm-names">(.*?)</script>', html, re.S)
+    assert names is not None and json.loads(names.group(1)) == i18n.texts("nl", "osm")
     assert 'class="langs"' not in html  # one language: no switch
 
 
@@ -113,3 +115,19 @@ def test_build_writes_a_page_per_language(two_languages: Path, tmp_path: Path) -
     assert '<html lang="en">' in (tmp_path / "out" / "index.en.html").read_text(encoding="utf-8")
     assert '<html lang="nl">' in (tmp_path / "out" / "index.nl.html").read_text(encoding="utf-8")
     i18n._compiled.cache_clear()
+
+
+def test_osm_names_are_for_the_main_keys_that_say_what_a_place_is() -> None:
+    """locales/<lang>/osm.json: "key=value" → what the place is, and per key a word for a value
+    it has no name for. Only the main keys (sitetypes.MAIN_KEYS), each with its own word."""
+    from geofed.sitetypes import MAIN_KEYS, RULES, TAG_KEY
+    names = i18n.texts("nl", "osm")
+    assert set(MAIN_KEYS) <= set(names)  # a word for every main key
+    for k, v in names.items():
+        key, _, value = k.partition("=")
+        assert key in MAIN_KEYS and v.strip() == v and v, k
+        assert not value or TAG_KEY.fullmatch(key) and value == value.strip(), k
+    # every value a crawl rule names has a name of its own
+    for key, values, _ in RULES:
+        assert all(f"{key}={v}" in names for v in values or ()), key
+    assert names["shop=bakery"] == "Bakker" and names["amenity=fire_station"] == "Brandweer"

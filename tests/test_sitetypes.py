@@ -14,7 +14,8 @@ from geofed.crawler import discover
 from geofed.crawler.discover import SiteSeed, merge_seeds
 from geofed.node import Config, InternalQuery, Node
 from geofed.sites import SiteEdit, SiteError, SiteIn, SiteManager
-from geofed.sitetypes import PROFILES, TypeError_, clean, clean_osm, clean_tags, crawl_profiles, from_tags, profile
+from geofed.sitetypes import (PROFILES, TypeError_, clean, clean_osm, clean_tags, crawl_profiles, from_tags, known,
+                              profile)
 
 
 class AskedNode(Node):
@@ -28,16 +29,23 @@ DEFAULTS = {"max_pages_per_site": 50, "max_depth": 3}
 def test_combined_profiles_take_the_most_generous_setting() -> None:
     p = profile(["business", "news"], DEFAULTS)
     assert p["max_pages"] == 300 and p["max_depth"] == 3 and p["every_h"] == 24
-    assert p["revisit"]["news_fresh"] == 3 and p["revisit"]["page"] == 30 * 24
-    assert p["focus"].search("https://x.nl/nieuws/2026/kerst") and not p["focus"].search("https://x.nl/contact")
-    assert profile(["government", "personal"], DEFAULTS)["revisit"]["page"] == 14 * 24
+    assert p["revisit"]["news_fresh"] == 3 and p["revisit"]["page"] == 7 * 24
+    assert p["focus"].search("https://x.nl/nieuws/2026/kerst") and p["focus"].search("https://x.nl/openingstijden")
+    assert not p["focus"].search("https://x.nl/producten/fietsen")
+    website = profile(["website"], DEFAULTS)
+    assert website["revisit"]["page"] == 14 * 24 and website["every_h"] == 14 * 24
+    assert website["focus"].search("https://x.nl/agenda") and not website["focus"].search("https://x.nl/contact")
+    business = profile(["business"], DEFAULTS)  # a few pages, its contact pages first, every week
+    assert business["max_pages"] == 30 and business["every_h"] == 7 * 24 and business["focus"].search("https://x.nl/contact")
     none = profile([], DEFAULTS)
     assert none["every_h"] is None and none["max_pages"] == 50 and none["focus"] is None
-    assert clean(["news", "government", "news"]) == ["government", "news"]  # fixed order, once
-    assert clean(["nieuws", "vereniging"]) == ["association", "news"]       # the old Dutch keys
+    assert clean(["news", "website", "news"]) == ["website", "news"]  # fixed order, once
+    assert clean(["nieuws", "vereniging"]) == ["website", "news"]     # the old Dutch keys
+    assert clean(["government", "association", "personal"]) == ["website"]  # the profiles that became website
+    assert known(["overheid", "winkel", "events"]) == ["website", "events"]  # leniently: unknown left out
     with pytest.raises(ValueError):
         clean(["winkel"])
-    assert set(PROFILES) == {"government", "business", "association", "news", "events", "personal"}
+    assert set(PROFILES) == {"website", "business", "news", "events"}
 
 
 def test_osm_tags_and_objects_are_read_as_osm_writes_them() -> None:
@@ -61,16 +69,20 @@ def test_osm_tags_and_objects_are_read_as_osm_writes_them() -> None:
 
 def test_crawl_profiles_follow_from_the_tags_unless_set_by_hand() -> None:
     assert from_tags({"amenity": "doctors", "healthcare": "doctor"}) == ["business"]  # a huisarts
-    assert from_tags({"amenity": "townhall"}) == ["government"]
-    assert from_tags({"club": "sport", "sport": "tennis"}) == ["association"]
+    assert from_tags({"amenity": "townhall"}) == ["website"]
+    assert from_tags({"amenity": "fire_station"}) == ["website"]
+    assert from_tags({"amenity": "school"}) == ["website"]
+    assert from_tags({"club": "sport", "sport": "tennis"}) == ["website"]
+    assert from_tags({"amenity": "restaurant", "cuisine": "french"}) == ["business"]
     assert from_tags({"amenity": "theatre"}) == ["events"]
     assert from_tags({"tourism": "museum"}) == ["events"]
     assert from_tags({"office": "newspaper"}) == ["news"]
-    assert from_tags({"amenity": "library"}) == ["association"]
+    assert from_tags({"amenity": "library"}) == ["website"]
     assert from_tags({"shop": "bakery"}) == ["business"]
     assert from_tags({"name": "Bakkerij Jansen", "opening_hours": "Mo-Sa"}) == []  # no main tag: no profile
     assert crawl_profiles({"tags": {"shop": "bakery"}}) == ["business"]
     assert crawl_profiles({"tags": {"shop": "bakery"}, "profiles": ["news"]}) == ["news"]
+    assert crawl_profiles({"tags": {"shop": "bakery"}, "profiles": ["association"]}) == ["website"]  # an older key
 
 
 PAGES = {"/": '<html><head><title>Vereniging</title></head><body><p>Welkom</p>'
@@ -108,21 +120,24 @@ def test_profiles_and_tags_steer_the_crawl_and_show_with_results(node: AskedNode
             node.sites.add(SiteIn(url="club.example", profiles=["winkel"]))
         with pytest.raises(SiteError):
             node.sites.add(SiteIn(url="club.example", tags="amenity"))
-        # a community centre (OSM) with an agenda: an association, at most 2 pages, the agenda first
+        # a community centre (OSM) with an agenda: a regular website, at most 2 pages, the agenda first
         s = node.sites.add(SiteIn(url="club.example", tags="amenity=community_centre", osm="node/42", max_pages=2))
-        assert s["profiles"] == [] and s["crawl_profiles"] == ["association"] and s["profile"]["every_h"] == 7 * 24
+        assert s["profiles"] == [] and s["crawl_profiles"] == ["website"] and s["profile"]["every_h"] == 14 * 24
         assert s["tags"] == {"amenity": "community_centre"} and s["osm"] == "node/42"
         await node.sites.tasks[s["id"]]
         assert [p for p in node.asked if p not in ("/robots.txt", "/sitemap.xml")] == ["/", "/agenda"]
-        # its results carry the profiles and the tags
+        # its results carry what the place is (the tags), not how it is crawled
         res = await node.tree_search(InternalQuery(terms=["activiteiten"], k=5))
-        assert res["hits"] and res["hits"][0]["site_profiles"] == ["association"]
-        assert res["hits"][0]["site_tags"] == {"amenity": "community_centre"}
+        assert res["hits"] and res["hits"][0]["site_tags"] == {"amenity": "community_centre"}
+        assert "site_profiles" not in res["hits"][0]
         # a profile set by hand wins over the tags, at once, without crawling again
-        node.sites.edit(s["id"], SiteEdit(profiles=["association", "events"]))
-        res = await node.tree_search(InternalQuery(terms=["activiteiten"], k=5))
-        assert res["hits"][0]["site_profiles"] == ["association", "events"]
-        assert node.sites.public(node.sites.get(s["id"]))["profile"]["every_h"] == 24
+        e = node.sites.edit(s["id"], SiteEdit(profiles=["website", "events"]))
+        assert e["crawl_profiles"] == ["website", "events"] and e["profile"]["every_h"] == 24
+        # visitors see the list without the crawl profiles
+        seen = next(x for x in node.sites.list(operator=False) if x["id"] == s["id"])
+        assert seen["tags"] == {"amenity": "community_centre"}
+        assert not {"profiles", "crawl_profiles", "tag_profiles"} & set(seen)
+        assert next(x for x in node.sites.list() if x["id"] == s["id"])["crawl_profiles"] == ["website", "events"]
         # new tags and object; tags left out stay, empty text clears them
         e = node.sites.edit(s["id"], SiteEdit(profiles=[], tags="amenity=theatre", osm="https://www.openstreetmap.org/way/7"))
         assert e["crawl_profiles"] == ["events"] and e["osm"] == "way/7"
@@ -179,12 +194,12 @@ def test_sites_stored_with_types_are_converted_once(node: AskedNode) -> None:
         db.execute("UPDATE excluded SET value = ?", (json.dumps(ex),))
     again = SiteManager(node, node.cfg.sites_file, {"per_host_delay_s": 0})
     site = again.public(again.get(s["id"]))
-    assert site["profiles"] == ["association", "news"] and site["tags"] == {} and "types" not in site
+    assert site["profiles"] == ["website", "news"] and site["tags"] == {} and "types" not in site
     assert again.excluded[0]["profiles"] == ["business"] and "types" not in again.excluded[0]
     again.db.flush()
     stored = again.stored()  # written back in the new shape
     assert all("types" not in x for x in stored["sites"]) and all("types" not in e for e in stored["excluded"])
-    assert next(x for x in stored["sites"] if x["id"] == s["id"])["profiles"] == ["association", "news"]
+    assert next(x for x in stored["sites"] if x["id"] == s["id"])["profiles"] == ["website", "news"]
 
 
 def test_discovery_keeps_the_osm_object_and_its_tags(monkeypatch: pytest.MonkeyPatch) -> None:

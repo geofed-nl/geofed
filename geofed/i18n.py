@@ -2,11 +2,13 @@
 
 static/index.html is the template: {{key}} marks a text, filled from locales/<lang>/page.json.
 The script's own texts (locales/<lang>/app.json) go into the page as <script id="i18n">, where
-app.js reads them with t("key"). Three names are filled by the compiler itself:
+app.js reads them with t("key"). Four names are filled by the compiler itself:
 
     {{lang}}        the language code, for <html lang>
     {{languages}}   links to the node's other languages (?lang=xx), only when it has more than one
     {{i18n}}        the script's texts, as JSON
+    {{osm}}         what OpenStreetMap's tags mean (locales/<lang>/osm.json, as JSON): "shop=bakery"
+                    → "Bakker", and per key a word for a value it doesn't know ("shop" → "Winkel")
 
 A text missing in a language is taken from Dutch, the language the page is written in; a key that
 no language has is an error, so a typo in the template stops the compile.
@@ -85,7 +87,8 @@ def compile_page(lang: str, langs: list[str], template: str | None = None) -> st
     """The page in one language."""
     page, app = texts(lang, "page"), texts(lang, "app")
     script = json.dumps(app, ensure_ascii=False, sort_keys=True).replace("</", "<\\/")
-    special = {"lang": lang, "languages": switch(lang, langs), "i18n": script}
+    osm = json.dumps(texts(lang, "osm"), ensure_ascii=False, sort_keys=True).replace("</", "<\\/")
+    special = {"lang": lang, "languages": switch(lang, langs), "i18n": script, "osm": osm}
 
     def fill(m: re.Match[str]) -> str:
         key = m.group(1)
@@ -99,7 +102,7 @@ def compile_page(lang: str, langs: list[str], template: str | None = None) -> st
 
 def used_keys(template: str | None = None) -> set[str]:
     text = TEMPLATE.read_text(encoding="utf-8") if template is None else template
-    return set(MARK.findall(text)) - {"lang", "languages", "i18n"}
+    return set(MARK.findall(text)) - {"lang", "languages", "i18n", "osm"}
 
 
 # ---------------------------------------------------------------- choosing a language per request
