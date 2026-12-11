@@ -1204,6 +1204,8 @@ class SiteManager:
                 found = next((x for x in crawler.sites.values() if x.seed is seeds[0]), None) if local else None
                 if found and found.address and not s.get("pinned"):  # its own postal address, looked up
                     s.update(lat=found.seed.lat, lon=found.seed.lon, address=found.address, located=True)
+                if found and found.contact:  # its phone, e-mail, address, opening hours: the new ones win,
+                    s["crawled"] = {**(s.get("crawled") or {}), **found.contact}  # unchanged pages keep the old
                 if not s.get("pinned"):  # the website's address, if its pages now give one
                     self._locate(s, await asyncio.to_thread(self._docs, list(s.get("doc_ids", []))))
                 self.running.pop(s["id"], None)
@@ -1289,6 +1291,19 @@ def primary_place(s: dict[str, Any]) -> dict[str, Any] | None:
     return places[0] if len(places) == 1 else None
 
 
+def same(field: str, a: object, b: object) -> bool:
+    """Two values that say the same, written differently: +31 73 123 4567 and 073-1234567,
+    Info@x.nl and info@x.nl, "Markt 1, 5261 AA Vught" and "Markt 1, 5261AA Vught"."""
+    def norm(v: object) -> str:
+        text = str(v or "").lower()
+        if field == "phone":
+            digits = re.sub(r"\D", "", text.replace("(0)", ""))
+            digits = digits.removeprefix("00")
+            return "31" + digits[1:] if digits.startswith("0") else digits
+        return re.sub(r"[\s,.;-]+", "", text)
+    return norm(a) == norm(b)
+
+
 def contact_of(s: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Contact details and opening hours, per field: {"value", "source": "crawl" or "osm"},
     and "osm" with OpenStreetMap's value where it differs from the crawl's. The crawl (what
@@ -1300,7 +1315,7 @@ def contact_of(s: dict[str, Any]) -> dict[str, dict[str, Any]]:
     for f in CONTACT_FIELDS:
         c, o = crawled.get(f), osm.get(f)
         if c:
-            out[f] = {"value": c, "source": "crawl", **({"osm": o} if o and o != c else {})}
+            out[f] = {"value": c, "source": "crawl", **({"osm": o} if o and not same(f, c, o) else {})}
         elif o:
             out[f] = {"value": o, "source": "osm"}
     return out
