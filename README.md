@@ -202,7 +202,7 @@ The boundary, OSM and Wikidata data are © OpenStreetMap contributors (ODbL) and
 | `GET /federation/status` | this node and, on an aggregator, every region below it, checked live: `up`, `down` (with the error), `unknown` (never seen, no address) |
 | `GET /children` | an aggregator's child regions; `POST` `{id, name?, url?}` adds or changes one, `DELETE /children/{id}` removes it (the child node and its data stay) |
 | `GET /federation/route?lat=&lon=` | which crawl node stores documents at a point (`null` if none) |
-| `GET /regions/{region}/sites` | the node's crawl list and the `excluded` sites. Only the node's own list (`{region}` must be the node itself; other regions get `403` with the right node's address). `POST` `{url, name?, types?, lat?, lon?, max_pages?, scope?, local?, crawl?}` adds an entry, `PATCH …/{id}` `{name?, types?, lat?, lon?, max_pages?, scope?, local?}` edits one, `POST …/{id}/crawl` crawls one, `POST …/sites/crawl` crawls them all, `DELETE …/{id}` removes one and its pages, `POST …/sites/include {url}` lifts an exclusion. Aggregators have no list. `suggestions`, `dismissed` and `excluded` (with how often visitors proposed each) only for the operator: visitors get the crawl list |
+| `GET /regions/{region}/sites` | the node's crawl list and the `excluded` sites. Only the node's own list (`{region}` must be the node itself; other regions get `403` with the right node's address). `POST` `{url, name?, osm?, tags?, profiles?, lat?, lon?, max_pages?, scope?, local?, crawl?}` adds an entry, `PATCH …/{id}` `{name?, osm?, tags?, profiles?, lat?, lon?, max_pages?, scope?, local?}` edits one (see Website types; `types` is still read as `profiles`), `POST …/{id}/crawl` crawls one, `POST …/sites/crawl` crawls them all, `DELETE …/{id}` removes one and its pages, `POST …/sites/include {url}` lifts an exclusion. Aggregators have no list. `suggestions`, `dismissed` and `excluded` (with how often visitors proposed each) only for the operator: visitors get the crawl list |
 | `GET /settings` / `PUT /settings` | the owner's contact details `{name, organisation, email, phone, website}` and the crawler's `user_agent` (empty: generated); `GET` also returns the `effective_user_agent` and where it comes from |
 | `GET /region` / `PUT /region` / `DELETE /region` | this node's own region: `{name, geojson, custom, vertices, polygons}`. `PUT {name?, geojson?}` renames and/or replaces the outline, checked first (polygons only, valid coordinates, at most 100 000 corners); `DELETE` returns to `GEOFED_REGION` |
 | `GET /contact` | public page: who runs this node, the User-Agent it crawls with, how to block it, and what the missed-search log counts |
@@ -229,23 +229,33 @@ curl 'localhost:8004/search?kind=event&upcoming=true&sort=soonest'  # Vught only
 
 ## Website types
 
-Each website in the crawl list can have one or more types. They decide how it is crawled, and they are shown with every search result from that site (`site_types` in `/search`).
+A website in the crawl list is described the way [OpenStreetMap](https://www.openstreetmap.org) describes the place:
 
-| Type | Pages | Link depth | Visited first | Crawled again |
-|---|---|---|---|---|
-| `overheid` | 500 | 4 | news, agenda | every week |
-| `bedrijf` | 30 | 2 | – | every month |
-| `vereniging` | 100 | 3 | news, agenda | every week |
-| `nieuws` | 300 | 3 | news (fresh articles revisited after 3 h) | every day |
-| `evenementen` | 200 | 3 | agenda (upcoming events revisited after 12 h) | every day |
-| `persoonlijk` | 20 | 2 | – | every month |
+- **`osm`**: its OSM object, e.g. `node/123` (an openstreetmap.org link works too).
+- **`tags`**: its OSM tags, e.g. `amenity=doctors`, `healthcare=doctor` for a huisarts. The API takes them as an object or as text (`"amenity=doctors; healthcare=doctor"`).
 
-- **Several types:** the site gets the most generous value of each setting and the links of every type first.
-- **No type:** the node's defaults apply (50 pages, depth 3), and the site is only crawled when someone starts it.
-- **Page limit:** a `max_pages` set on the site wins over its type.
+Discovery through Overpass fills in both. In the crawl list, **Bewerken** sets them, and the OSM badge links to the object.
+
+How a website is crawled is its **crawl profile**. Without one set by hand, the profile follows from the tags. Search results carry both: `site_profiles` and `site_tags` in `/search`.
+
+| Profile | Pages | Link depth | Visited first | Crawled again | Follows from the tags |
+|---|---|---|---|---|---|
+| `government` | 500 | 4 | news, agenda | every week | `amenity=townhall`, `courthouse`, `police`, `fire_station`; `office=government` |
+| `business` | 30 | 2 | – | every month | `shop=*`, `craft=*`, `healthcare=*`, `amenity=doctors`, …: any main tag below that no other rule takes |
+| `association` | 100 | 3 | news, agenda | every week | `club=*`, `sport=*`; `amenity=library`, `community_centre`, `school`, `place_of_worship`, …; `office=association`, `foundation`, `ngo`, … |
+| `news` | 300 | 3 | news (fresh articles revisited after 3 h) | every day | `office=newspaper` |
+| `events` | 200 | 3 | agenda (upcoming events revisited after 12 h) | every day | `amenity=theatre`, `cinema`, `arts_centre`, `events_venue`, …; `tourism=museum`, `gallery` |
+| `personal` | 20 | 2 | – | every month | – (set by hand) |
+
+- **Main tags:** `amenity`, `shop`, `craft`, `office`, `healthcare`, `tourism`, `leisure`, `club`, `sport`, `historic`, `emergency`. Other tags, such as `name` or `opening_hours`, are kept but don't decide the profile.
+- **Set by hand:** profiles set by hand win over the tags. Use this for a news site or a blog, which OSM has no object for.
+- **Several profiles:** the site gets the most generous value of each setting and the links of every profile first.
+- **No profile:** the node's defaults apply (50 pages, depth 3), and the site is only crawled when someone starts it.
+- **Page limit:** a `max_pages` set on the site wins over its profile.
 - **Re-crawling:** scheduled crawls are incremental: unchanged pages cost one cheap request, or none until their revisit time.
+- **Before OSM tags:** sites stored with `types` and Dutch keys (`overheid`, `bedrijf`, …) are converted to `profiles` once, when the node starts.
 
-The profiles are in [geofed/sitetypes.py](https://github.com/geofed-nl/geofed/blob/main/geofed/sitetypes.py).
+The profiles and rules are in [geofed/sitetypes.py](https://github.com/geofed-nl/geofed/blob/main/geofed/sitetypes.py).
 
 ## Running it for real
 

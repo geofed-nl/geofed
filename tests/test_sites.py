@@ -413,7 +413,7 @@ def test_every_event_on_a_calendar_page_gets_its_own_venue(node: Node) -> None:
 
     async def go() -> dict[str, Any]:
         node.http = httpx.AsyncClient()
-        s = node.sites.add(SiteIn(url="klender.example", types=["evenementen"]))
+        s = node.sites.add(SiteIn(url="klender.example", profiles=["events"]))
         await node.sites.tasks[s["id"]]
         return node.sites.get(s["id"])
 
