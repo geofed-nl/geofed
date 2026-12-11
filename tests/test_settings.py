@@ -252,3 +252,28 @@ def test_the_map_colours_are_plain_colours() -> None:
     assert '["literal"' not in js and "PALETTE" not in js
     css = (ROOT / "geofed" / "static" / "app.css").read_text(encoding="utf-8")
     assert "--region:" in css and "--hit:" in css and "#map-colors" in css
+
+
+def test_a_nodes_colours_travel_with_gossip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An aggregator draws each region and its results in the colours that region's own node
+    set: they go with gossip, as plain #rrggbb only (they end up in the page)."""
+    app, c = make(tmp_path, monkeypatch)
+    node: Node = app.state.node
+
+    async def go():
+        async with c:
+            me = next(p for p in (await c.get("/federation/peers?outlines=false")).json()["peers"] if p["id"] == "vught")
+            assert me["colors"] == {}  # the theme's
+            await c.put("/settings", json={"region_color": "#1A2B3C", "hit_color": "#ff0000"})
+            me = next(p for p in (await c.get("/federation/peers?outlines=false")).json()["peers"] if p["id"] == "vught")
+            assert me["colors"] == {"region": "#1a2b3c", "hit": "#ff0000"}
+            assert node.registry.snapshot()[0]["colors"] == {"region": "#1a2b3c", "hit": "#ff0000"}
+
+    asyncio.run(go())
+    # what another node says: only the two colours, only as #rrggbb
+    other = {"id": "boxtel", "url": "http://boxtel.example", "heartbeat": 1, "bbox": [5.2, 51.5, 5.4, 51.6],
+             "region_v": "x", "colors": {"region": "#00FF00", "hit": "red; background:url(x)", "extra": "#000000"}}
+    node.registry.merge([other])
+    assert node.registry.peers["boxtel"].colors == {"region": "#00ff00"}
+    node.registry.merge([{**other, "heartbeat": 2, "colors": "nonsense"}])
+    assert node.registry.peers["boxtel"].colors == {}

@@ -368,6 +368,7 @@ class Node:
             self.registry.me.index_v = (self._boot_ms, self.index.version)
             self.index.on_change = self._index_changed
         self.settings = NodeSettings(cfg.settings_file, cfg.url, crawl_settings()["user_agent"])
+        self.registry.me.colors = self.settings.colors()
         self.geocoder = ReverseGeocoder(self, os.path.join(cfg.data_dir, "geocache.json") if cfg.data_dir else None,
                                         os.environ.get("GEOFED_NOMINATIM", "https://nominatim.openstreetmap.org/reverse"),
                                         cfg.geocoder, os.environ.get("GEOFED_PDOK", PDOK),
@@ -413,6 +414,7 @@ class Node:
 
     # ---- gossip -------------------------------------------------------
     def _refresh_self(self) -> None:
+        self.registry.me.colors = self.settings.colors()  # an aggregator draws this region in them
         if self.is_leaf:
             self.registry.me.extent = self.index.extent(self.id)
             self.registry.me.doc_count = self.index.count({self.id})
@@ -1085,7 +1087,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.put("/settings", dependencies=ADMIN)
     def put_settings(body: SettingsIn):
         try:
-            return {**node.settings.update(body), "crawls": node.is_leaf, "node": node_info()}
+            out = {**node.settings.update(body), "crawls": node.is_leaf, "node": node_info()}
+            node.registry.me.colors = node.settings.colors()  # told with the next gossip
+            return out
         except SettingsError as exc:
             raise HTTPException(400, str(exc))
 
