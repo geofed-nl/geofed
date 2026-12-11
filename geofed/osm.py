@@ -15,6 +15,7 @@ the object.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 import re
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -56,11 +57,21 @@ class Place(TypedDict):
     contact: dict[str, str]     # phone, email, address
 
 
-def _address(t: dict[str, str]) -> str | None:
+def _address(t: Mapping[str, str]) -> str | None:
     """addr:* as one line: "Markt 1, 5261 AA Vught"."""
     street = " ".join(x for x in (t.get("addr:street") or t.get("addr:place"), t.get("addr:housenumber")) if x)
     town = " ".join(x for x in (t.get("addr:postcode"), t.get("addr:city")) if x)
     return ", ".join(x for x in (street, town) if x) or None
+
+
+def contact_of_tags(t: Mapping[str, str]) -> dict[str, str]:
+    """Phone, e-mail, address and opening hours as OSM tags give them (the first key set counts)."""
+    contact = {k: v for k, keys in CONTACT_KEYS.items() if (v := next((t[x] for x in keys if t.get(x)), ""))}
+    if address := _address(t):
+        contact["address"] = address
+    if t.get("opening_hours"):
+        contact["opening_hours"] = t["opening_hours"]
+    return contact
 
 
 def place_of(el: dict[str, Any]) -> Place | None:
@@ -73,9 +84,8 @@ def place_of(el: dict[str, Any]) -> Place | None:
     lat, lon = el.get("lat", center.get("lat")), el.get("lon", center.get("lon"))
     if not url or lat is None or lon is None or not el.get("type") or el.get("id") is None:
         return None
-    contact = {k: v for k, keys in CONTACT_KEYS.items() if (v := next((t[x] for x in keys if t.get(x)), ""))}
-    if address := _address(t):
-        contact["address"] = address
+    contact = contact_of_tags(t)
+    contact.pop("opening_hours", None)  # (kept as opening_hours of its own)
     return {"osm": f"{el['type']}/{el['id']}", "name": t.get("name", ""), "lat": round(float(lat), 6),
             "lon": round(float(lon), 6), "url": url, "tags": valid_tags(t),
             "opening_hours": t.get("opening_hours") or None, "contact": contact}

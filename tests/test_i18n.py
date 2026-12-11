@@ -119,15 +119,17 @@ def test_build_writes_a_page_per_language(two_languages: Path, tmp_path: Path) -
 
 def test_osm_names_are_for_the_main_keys_that_say_what_a_place_is() -> None:
     """locales/<lang>/osm.json: "key=value" → what the place is, and per key a word for a value
-    it has no name for. Only the main keys (sitetypes.MAIN_KEYS), each with its own word."""
+    it has no name for. The main keys (sitetypes.MAIN_KEYS), each with its own word, and the
+    cuisine a place card shows."""
     from geofed.sitetypes import MAIN_KEYS, RULES, TAG_KEY
     names = i18n.texts("nl", "osm")
     assert set(MAIN_KEYS) <= set(names)  # a word for every main key
     for k, v in names.items():
         key, _, value = k.partition("=")
-        assert key in MAIN_KEYS and v.strip() == v and v, k
+        assert (key in MAIN_KEYS or key == "cuisine") and v.strip() == v and v, k
         assert not value or TAG_KEY.fullmatch(key) and value == value.strip(), k
     # every value a crawl rule names has a name of its own
     for key, values, _ in RULES:
         assert all(f"{key}={v}" in names for v in values or ()), key
     assert names["shop=bakery"] == "Bakker" and names["amenity=fire_station"] == "Brandweer"
+    assert names["cuisine=french"] == "Frans"

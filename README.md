@@ -287,7 +287,14 @@ A new crawl node can start from OpenStreetMap:
 **Contact details:**
 - **From the website:** the crawl reads a local website's phone, e-mail, address and opening hours from its first page and its contact pages. It uses schema.org data (`telephone`, `email`, `openingHours`, `openingHoursSpecification`) and, failing that, the first `tel:` and `mailto:` links. Opening hours are written the way OSM writes them (`Mo-Fr 08:00-17:00; Sa 09:00-12:00`), so the two can be compared. Each crawl updates what it finds again and keeps the rest.
 - **Edit form:** **Bewerken** shows the contact details and opening hours next to the settings.
-- **Precedence:** what the website itself says wins. OpenStreetMap fills the gaps.
+- **Precedence:** what the website itself says wins. Then come the entry's own tags (`phone`, `contact:email`, `opening_hours`, `addr:*`), as the operator set them. OpenStreetMap's place fills the gaps. A tag that only repeats OpenStreetMap's value counts as OpenStreetMap's.
+- **Business results:** a search result from a website whose crawl type is `business` carries `site_place`: name, website, OSM object, position and contact details with opening hours. The page shows the first result of each business as the place itself:
+  - its address, phone and e-mail (as links), website and opening hours, with "Nu open · tot 18:00" or "Nu gesloten · opent morgen om 08:00" and the week when unfolded;
+  - what its tags say besides what it is: cuisine, wheelchair access, terrace, takeaway, delivery, reservations, vegetarian or vegan, wifi;
+  - a link to the OpenStreetMap object;
+  - the page that matched, under it.
+
+  Its other pages, and its news and events, show as usual. Opening hours are read for the usual forms (`Mo-Fr 08:00-18:00; Sa 09:00-12:00`, also with a comma between the rules, `24/7`, `off`, times past midnight). Public holidays aren't shown. Anything else is shown as written.
 - **Changes:** when a crawl finds a different phone, e-mail, address or opening hours than the last one, the new value wins and the change is kept: the field, the old and new value, and when (`contact_changes`, the newest 20). The same value written differently is no change. The operator sees "Openingstijden gewijzigd op de website" in the crawl list for 30 days, and in the form "gewijzigd op …, was: …" (`changed` and `was` on the field in `contact`). Businesses are crawled weekly, contact pages first, so a change shows up within a week.
 - **Differences:** where the two differ, both are shown, so OSM can be corrected. The same value written differently doesn't count as a difference, for example `+31 73 123 4567` and `073-1234567`.
 - **Public list:** the crawl list (`GET …/sites`) carries them as `contact: {phone, email, address, opening_hours}`. Each field holds `{value, source: crawl|osm, osm?}`, plus `osm_places`.

@@ -172,3 +172,38 @@ def test_only_the_newest_changes_are_kept() -> None:
     assert len(s["contact_changes"]) == MAX_CHANGES and s["contact_changes"][-1]["at"] == MAX_CHANGES + 5
     contact_changed(s := {"crawled": {}}, {"phone": "0731234567"})  # given for the first time: no change
     assert "contact_changes" not in s
+
+
+def test_a_business_result_carries_the_place(node: Node) -> None:
+    """A result from a business brings the place: name, website, OSM object and contact details
+    with opening hours, the website's own first, then the tags the operator set."""
+    from geofed.node import InternalQuery
+
+    async def go() -> dict[str, Any]:
+        node.http = httpx.AsyncClient()
+        s = node.sites.add(SiteIn(url="bakker.example", name="Bakker", osm="node/7",
+                                  tags="shop=bakery\nwheelchair=yes\nopening_hours=Mo-Sa 07:00-17:00\ncontact:email=winkel@bakker.example\n"))
+        await node.sites.tasks[s["id"]]
+        res = await node.tree_search(InternalQuery(terms=["brood"], k=5))
+        return res["hits"][0]
+
+    hit = asyncio.run(go())
+    place = hit["site_place"]
+    assert place["name"] == "Bakker" and place["url"] == "https://bakker.example/" and place["osm"] == "node/7"
+    # the website's own opening hours and e-mail win over the tags; the tags are shown with it
+    assert place["contact"]["opening_hours"] == "Mo-Fr 08:00-18:00" and place["contact"]["email"] == "info@bakker.example"
+    assert hit["site_tags"]["wheelchair"] == "yes"
+    assert "location" in place  # its address, found on the website
+
+
+def test_the_operators_tags_fill_what_the_website_does_not_say(node: Node) -> None:
+    from geofed.sites import contact_of, place_card
+    s = node.sites.add(SiteIn(url="raadhuis.example", name="Raadhuis", crawl=False,
+                              tags="amenity=townhall\nphone=073 123 4567\nopening_hours=Mo-Fr 09:00-12:00\n"))
+    c = contact_of(node.sites.get(s["id"]))
+    assert c["phone"] == {"value": "073 123 4567", "source": "tags"}
+    assert c["opening_hours"]["source"] == "tags"
+    assert place_card(node.sites.get(s["id"]))["contact"]["phone"] == "073 123 4567"
+    # not a business: its results don't carry the place
+    node.sites.doc_site["doc-1"] = s["id"]
+    assert node.sites.site_of_doc("doc-1") == {"site_tags": node.sites.get(s["id"])["tags"]}
