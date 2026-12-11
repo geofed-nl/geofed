@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 import httpx
 
-from .crawler.discover import OVERPASS
+from .crawler.discover import overpass_servers
 from .crawler.extract import normalize_url
 from .sitetypes import MAIN_KEYS
 
@@ -92,12 +92,16 @@ def overpass_query(region: Region) -> str:
 async def places(client: httpx.AsyncClient, user_agent: str, region: Region,
                  urls: list[str] | None = None) -> tuple[list[Place], int]:
     """The places inside the region that link to a website, and how many were found just
-    outside it (in its bounding box). Tries each Overpass instance in turn."""
+    outside it (in its bounding box). Tries each Overpass server in turn: GEOFED_OVERPASS with
+    its key, else the public instances (discover.overpass_servers)."""
     query, errors = overpass_query(region), list[str]()
+    servers, extra = overpass_servers()
+    if urls:
+        servers, extra = urls, {}
     data: dict[str, Any] | None = None
-    for url in urls or OVERPASS:
+    for url in servers:
         try:
-            r = await client.post(url, data={"data": query}, headers={"User-Agent": user_agent},
+            r = await client.post(url, data={"data": query}, headers={"User-Agent": user_agent, **extra},
                                   timeout=OVERPASS_TIMEOUT + 30)
             r.raise_for_status()
             # some instances answer an error with a 200: an HTML page, or JSON with "error"

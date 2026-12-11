@@ -220,3 +220,25 @@ def test_the_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert out["import"]["places"] == 3 and out["import"]["suggested_new"] == 3
     assert out["list"]["osm_import"]["places"] == 3
     assert {x["host"] for x in out["list"]["suggestions"]} >= {"bieb.example", "bakker.example"}
+
+
+def test_your_own_overpass_server_gets_the_key_the_public_ones_never(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, str | None]] = []
+
+    def handle(r: httpx.Request) -> httpx.Response:
+        seen.append((str(r.url), r.headers.get("authorization")))
+        return httpx.Response(200, json={"elements": ELEMENTS[:1]})
+
+    async def ask() -> list[osm.Place]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as c:
+            return (await osm.places(c, "geofed-test", REGION))[0]
+
+    monkeypatch.setenv("GEOFED_OVERPASS_KEY", "geheim")
+    assert len(asyncio.run(ask())) == 1        # no GEOFED_OVERPASS: the public instances, no key
+    assert seen[-1] == ("https://overpass-api.de/api/interpreter", None)
+    monkeypatch.setenv("GEOFED_OVERPASS", " https://overpass.geofed.example/api/interpreter , ")
+    asyncio.run(ask())
+    assert seen[-1] == ("https://overpass.geofed.example/api/interpreter", "Bearer geheim")
+    monkeypatch.delenv("GEOFED_OVERPASS_KEY")
+    asyncio.run(ask())
+    assert seen[-1] == ("https://overpass.geofed.example/api/interpreter", None)

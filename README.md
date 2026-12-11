@@ -268,7 +268,7 @@ The profiles and rules are in [geofed/sitetypes.py](https://github.com/geofed-nl
 A new crawl node can start from OpenStreetMap:
 
 1. **The region.** On **Instellingen → Gebied**, **Uit OpenStreetMap…** searches the administrative boundaries by name (Nominatim). The one picked becomes the node's region, and the region keeps its OSM relation.
-2. **The import.** On the **Index** page, **OpenStreetMap importeren** asks Overpass for every OSM object (node, way or relation) inside the region with a `website`, `contact:website` or `url` tag. For each object it keeps:
+2. **The import.** On the **Index** page, **OpenStreetMap importeren** asks Overpass (the public instances, or your own: `GEOFED_OVERPASS`) for every OSM object (node, way or relation) inside the region with a `website`, `contact:website` or `url` tag. For each object it keeps:
    - its name, position and main tags;
    - its `opening_hours`;
    - its contact details: phone (`phone`, `contact:phone`, `mobile`, …), e-mail (`email`, `contact:email`) and address (`addr:*`).
@@ -309,6 +309,8 @@ Set as environment variables; the ones with a `geofed serve` flag (in brackets) 
 | `GEOFED_GEOCODER` | `pdok` | addresses ↔ spots. `pdok`: in the Netherlands PDOK's Locatieserver (the BAG; no rate limit), with Nominatim for what it does not find and for anywhere else. `nominatim`: only Nominatim (one request per second) |
 | `GEOFED_PDOK` | `https://api.pdok.nl/bzk/locatieserver/search/v3_1` | the Locatieserver |
 | `GEOFED_NOMINATIM` | `https://nominatim.openstreetmap.org/reverse` | where Nominatim is asked (point it at your own Nominatim if you run one) |
+| `GEOFED_OVERPASS` | (the public instances) | your own Overpass server(s), comma separated, e.g. `https://overpass.geofed.nl/api/interpreter`; the OSM import and discovery then ask only these. [geofed-nl/overpass](https://github.com/geofed-nl/overpass) sets one up: the Netherlands, only the objects with a website |
+| `GEOFED_OVERPASS_KEY` | | the key for `GEOFED_OVERPASS`, sent as `Authorization: Bearer <key>`; never sent to the public instances |
 | `GEOFED_SETTINGS_FILE` | `<data dir>/settings.json` | the owner's contact details and the crawler's User-Agent |
 | `GEOFED_DOMAIN` (`--domain`) | – | the federation's domain, e.g. `geofed.nl`. Names then follow the tree (`vught.noord-brabant.geofed.nl`): `GEOFED_URL` must fit, parents call children at `<id>.<own name>`, foreign gossip is ignored, and every node needs a password. See [docs/DEPLOY.md](https://github.com/geofed-nl/geofed/blob/main/docs/DEPLOY.md) |
 | `GEOFED_ADMIN_PASSWORD` | – | the admin password (otherwise set with `geofed admin set-password --data <data dir>`) |
