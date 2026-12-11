@@ -565,7 +565,7 @@ $("more").onclick = () => { k = Math.min(100, k + PAGE); search(); };
 // ---------------------------------------------------------------- hand-picked sites
 // Each crawl node keeps its own crawl list and crawls it. A page gets a position only from
 // clear evidence (its own coordinates, the site's pin or address); otherwise it is about the whole region.
-let region = null, pin = null;
+let region = null;
 const msg = (text, cls = "") => { $("s-msg").textContent = text; $("s-msg").className = "meta " + cls; };
 // a visitor proposes a website: it joins the operator's suggestions; nothing is crawled until they add it
 const pmsg = (text, cls = "") => { $("p-msg").textContent = text; $("p-msg").className = "meta " + cls; };
@@ -591,7 +591,7 @@ function fillRegionSelect(self) {
   region = own ? self : null;
   if (first && view === "sites") loadSites();  // the page opened on Sites before this node knew its region
   $("nav-sites").hidden = !own;
-  $("s-form").hidden = !own;
+  $("s-new").hidden = !own;
   $("s-lead").hidden = !own;
   $("s-title").textContent = own ? t("sites.title.own", { name: regionName(peers[self]) }) : t("sites.title.none");
   const el = $("s-elsewhere");
@@ -735,19 +735,6 @@ addressSearch($("lm-addr"), $("lm-addr-go"), $("lm-addr-res"), loc => {
   lmSet(loc);
   lmMap?.flyTo({ center: [loc.lon, loc.lat], zoom: Math.max(lmMap.getZoom(), 16) });
 });
-
-function setAddPin(loc) {
-  pin = loc;
-  $("s-pin-clear").hidden = !pin;
-  checkLoc(pin, $("s-pin"));
-}
-$("s-pick").onclick = async () => {
-  const loc = await pickLocation(pin, $("s-url").value.trim() || t("sites.new_site"));
-  if (loc !== undefined) setAddPin(loc);
-};
-$("s-pin-clear").onclick = () => setAddPin(null);
-function setPin() { pin = null; $("s-pin").dataset.loc = ""; $("s-pin").textContent = t("loc.whole_area");
-  $("s-pin-clear").hidden = true; }
 
 let sitesTimer = null;
 async function loadSites() {
@@ -927,7 +914,6 @@ document.addEventListener("click", ev => {
 });
 
 // The crawl list of this crawl node: one list, every entry alike
-let editing = null;  // id of the entry whose edit form is open
 // where an entry is: its pin, its own address (found on its pages), or the whole region
 const sitePlace = s => s.pinned ? t("site.place.pin", { lat: s.lat.toFixed(4), lon: s.lon.toFixed(4) })
   : s.address && s.lat != null ? t("site.place.address", { address: s.address })
@@ -1024,26 +1010,15 @@ function tagEditor(box, tags = {}) {
   box.setTags(tags);
   return box;
 }
-tagEditor($("s-tags"));
 const profileHint = s => Object.keys(s.tags || {}).length
   ? t("site.form.profiles.auto", { profiles: profileNames(s.tag_profiles).join(", ") || "–" }) : t("site.form.profiles.none");
 const checkedTypes = root => [...root.querySelectorAll('input[name="type"]:checked')].map(i => i.value);
 const everyNl = h => !h ? null : h <= 24 ? t("site.every.day") : h <= 24 * 7 ? t("site.every.week") : t("site.every.month");
-$("s-types").innerHTML = typeChips("type");
 // a source is local (the whole website belongs to the region) or general (nos.nl: only its articles about the region)
 const KIND_HINT = {
   local: t("sites.kind_hint.local"),
   general: t("sites.kind_hint.general"),
 };
-const SCOPE_HINT = { local: t("sites.scope_hint.local"), general: t("sites.scope_hint.general") };
-function showKind() {
-  const k = document.querySelector('input[name="s-kind"]:checked').value;
-  $("s-kind-hint").textContent = KIND_HINT[k];
-  $("s-loc").hidden = k === "general";
-  $("s-scope").placeholder = SCOPE_HINT[k];
-}
-document.querySelectorAll('input[name="s-kind"]').forEach(r => r.onchange = showKind);
-showKind();
 
 // two entries in the list that are one website (one redirects to the other): said on both
 function sameText(host, o) {
@@ -1065,34 +1040,6 @@ function siteRow(s) {
   const st = s.stats || s.last_stats;
   const when = s.last_crawl ? new Date(s.last_crawl * 1000).toLocaleString(LOCALE, { dateStyle: "short", timeStyle: "short" }) : null;
   const running = s.state === "crawling" || s.state === "queued";
-  const form = editing === s.id ? `<form class="sedit">
-      <div class="sedit-grid">
-        <fieldset><legend>${t("site.form.general")}</legend>
-          <label class="fld">${t("site.form.name")}<input type="text" name="name" placeholder="${esc(host)}" value="${esc(s.name || "")}"></label>
-          <div class="fld">${t("site.form.tags")}<div class="tagbox"></div></div>
-          <label class="fld">${t("site.form.osm")}<input type="text" name="osm" placeholder="${t("site.form.osm.placeholder")}" value="${esc(s.osm || "")}"></label>
-          <div class="hint">${t("site.form.osm.hint")}</div>
-          <div class="fld">${t("site.form.profiles")}<div class="tpick">${typeChips("type", s.profiles)}</div></div>
-          <div class="hint">${profileHint(s)}</div>
-          <div class="row">
-            <label class="fld">${t("site.form.max_pages")}<input type="number" name="max_pages" min="1" max="5000" placeholder="${t("site.form.max_pages.placeholder", { n: s.profile?.max_pages || 50 })}" value="${s.max_pages || ""}"></label>
-            <label class="fld">${s.local === false ? t("site.form.scope.general") : t("site.form.scope.local")}<input type="text" name="scope" placeholder="${s.local === false ? t("site.form.scope.general.placeholder") : t("site.form.scope.local.placeholder")}" value="${esc(s.scope || "")}"></label>
-          </div>
-          <div class="fld">${t("site.form.source")}<div class="tpick">
-            <label class="tchip"><input type="radio" name="kind" value="local" ${s.local === false ? "" : "checked"}>${t("site.form.source.local")}</label>
-            <label class="tchip"><input type="radio" name="kind" value="general" ${s.local === false ? "checked" : ""}>${t("site.form.source.general")}</label></div></div>
-          <div class="hint">${t("site.form.source.hint")}</div>
-        </fieldset>
-        <fieldset><legend>${t("site.form.location")}</legend>
-          <div class="pin"><b class="where-out">${place}</b></div>
-          <div class="acts"><button type="button" class="sec" data-act="pick">${t("site.form.pick")}</button>
-            <button type="button" class="sec" data-act="nofix">${t("site.form.nofix")}</button></div>
-          <div class="hint">${t("site.form.nofix.hint")}</div>
-        </fieldset>
-        ${contactBlock(s)}
-      </div>
-      <div class="acts"><button class="btn">${t("common.save")}</button><button type="button" class="sec" data-act="cancel">${t("common.cancel")}</button></div>
-    </form>` : "";
   const pages = s.state === "crawling" && st ? `${st.indexed} <span class="c-mute">/ ${st.fetched}</span>` : `${s.doc_count}`;
   const settings = [
     s.local === false ? t("site.settings.general")
@@ -1114,23 +1061,21 @@ function siteRow(s) {
     <div class="c-num" title="${t("site.pages.title")}">${pages}</div>
     <div class="c-when c-mute">${when && s.state !== "crawling" ? when : s.state === "crawling" ? t("site.when.crawling") : t("site.when.never")}</div>
     <div class="c-set c-mute" title="${esc(where)}">${settings}</div>
-    ${form ? "<div></div>" : `<div class="acts admin">
+    <div class="acts admin">
       ${s.alias_of ? "" : `<button class="sec" data-act="crawl" ${running ? "disabled" : ""}>${s.last_crawl || s.doc_count ? t("site.reindex") : t("site.index")}</button>`}
       <button class="sec" data-act="edit">${t("site.edit")}</button>
       <button class="sec danger" data-act="remove">${t("common.remove")}</button>
-    </div>`}
+    </div>
     ${s.error ? `<div class="full err">${esc(s.error)}</div>` : ""}
     ${s.notice && !s.error ? `<div class="full f">${esc(s.notice)}</div>` : ""}
     ${(s.same_as || []).map(o => `<div class="full same">${sameText(host, o)}</div>`).join("")}
     ${alsoAt(s)}
-    ${form ? `<div class="full">${form}</div>` : ""}
   </div>`;
 }
 
 // three lists in tabs (the crawl list, suggested and excluded websites), each sorted by a column
 // and in pages; the filter works on all three. Page and sort survive the refreshes during a crawl.
 let lastSites = [], lastExcluded = [], lastSuggestions = [], lastDismissed = [], lastOsmImport = null, siteTab = "sites";
-let suggested = null;  // the suggestion the add form was filled from: {url, osm}
 const SIZE_KEY = { sites: "sitePageSize", sugg: "suggPageSize", dis: "disPageSize", ex: "exPageSize" };
 const LISTS = {
   sites: { page: 0, sort: "name", dir: 1 },
@@ -1162,9 +1107,9 @@ function inPages(name, items) {
   const from = L.page * L.size, slice = items.slice(from, from + L.size);
   return { slice, pager: pager(name, L.page, pages, from + 1, from + slice.length, items.length) };
 }
-$("s-filter").addEventListener("input", () => { for (const n in LISTS) LISTS[n].page = 0; editing = null; renderSites(lastSites, lastExcluded, true); });
+$("s-filter").addEventListener("input", () => { for (const n in LISTS) LISTS[n].page = 0; renderSites(lastSites, lastExcluded, true); });
 document.querySelectorAll("#s-tabs a").forEach(a => a.addEventListener("click", () => {
-  siteTab = a.dataset.tab; editing = null; renderSites(lastSites, lastExcluded, true);
+  siteTab = a.dataset.tab; renderSites(lastSites, lastExcluded, true);
 }));
 function pager(name, page, pages, from, to, total) {
   if (total <= 10) return "";
@@ -1229,7 +1174,6 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   const list = $("s-list");
   if (document.body.classList.contains("locked")) siteTab = "sites";  // the other tabs are the operator's
   lastSites = sites; lastExcluded = excluded; lastSuggestions = suggestions;
-  if (editing && !force && list.querySelector(".sedit")) return;  // don't wipe an open edit form
   const busy = sites.filter(s => s.state === "crawling" || s.state === "queued").length;
   const q = $("s-filter").value.trim().toLowerCase();
   const match = text => !q || text.toLowerCase().includes(q);
@@ -1275,19 +1219,16 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   list.querySelectorAll("[data-sort]").forEach(b => b.onclick = () => {
     const L = LISTS[b.dataset.list], key = b.dataset.sort;
     if (L.sort === key) L.dir = -L.dir; else { L.sort = key; L.dir = DESC_FIRST.has(key) ? -1 : 1; }
-    L.page = 0; editing = null; renderSites(lastSites, lastExcluded, true);
+    L.page = 0; renderSites(lastSites, lastExcluded, true);
   });
   list.querySelectorAll("[data-suggest]").forEach(b => b.onclick = () => {
-    $("s-url").value = b.dataset.suggest; $("s-name").value = b.dataset.name || "";
-    $("s-scope").value = b.dataset.scope || "";  // a page of a website: only it and what is under it
     // what OpenStreetMap says it is: one place, its tags and object; several, the tags they share
     const places = lastSuggestions.find(x => x.host === b.dataset.key)?.osm || [];
     const shared = places.length ? Object.fromEntries(Object.entries(places[0].tags || {})
       .filter(([k, v]) => places.every(p => p.tags?.[k] === v))) : {};
-    $("s-tags").setTags(shared);
-    suggested = places.length === 1 ? { url: b.dataset.suggest, osm: places[0].osm } : null;
-    $("s-form").scrollIntoView({ behavior: "smooth", block: "start" }); $("s-name").focus();
-    msg(t("sites.suggest_msg"), "");
+    openSite(null, { url: b.dataset.suggest, name: b.dataset.name || "",
+      scope: b.dataset.scope || "",  // a page of a website: only it and what is under it
+      tags: shared, osm: places.length === 1 ? places[0].osm : "" });
   });
   list.querySelectorAll("[data-same]").forEach(a => a.onclick = () => {  // show the other one
     $("s-filter").value = a.dataset.same; LISTS.sites.page = 0; renderSites(lastSites, lastExcluded, true);
@@ -1304,7 +1245,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     loadSites();
   });
   list.querySelectorAll("[data-page]").forEach(b => b.onclick = () => {
-    LISTS[b.dataset.list].page = +b.dataset.page; editing = null; renderSites(lastSites, lastExcluded, true);
+    LISTS[b.dataset.list].page = +b.dataset.page; renderSites(lastSites, lastExcluded, true);
     $("s-tabs").scrollIntoView({ block: "nearest" });
   });
   list.querySelectorAll(".psize").forEach(sel => sel.onchange = () => {
@@ -1334,44 +1275,11 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     const on = (act, fn) => { const b = el.querySelector(`[data-act="${act}"]`); if (b) b.onclick = fn; };
     on("crawl", () => siteAction(s, "crawl"));
     on("remove", () => siteAction(s, "remove"));
-    on("edit", () => { editing = s.id; renderSites(sites, excluded, true); });
-    on("cancel", () => { editing = null; renderSites(sites, excluded, true); });
-    const f = el.querySelector(".sedit");
-    if (f) tagEditor(f.querySelector(".tagbox"), s.tags);
-    let picked;  // undefined: location unchanged; null: no fixed spot; {lat, lon}: a pin
-    if (s.address && !s.pinned && s.lat != null) {  // the address the crawl found on the website itself
-      const set = el.querySelector(".c-set");
-      if (set) set.title = t("site.place.address", { address: s.address });
-    } else if (s.lat != null) {
-      const loc = { lat: s.lat, lon: s.lon }, out = el.querySelector(".where-out"), set = el.querySelector(".c-set");
-      if (out) { out.dataset.loc = addrKey(loc); showAddress(loc, out, s.pinned ? t("site.prefix.pin") : t("site.prefix.address")); }
-      addressOf(loc).then(a => { if (a && set) set.title = s.pinned ? t("site.title.pin", { address: a }) : t("site.place.address", { address: a }); });
-    }
-    const choose = loc => {
-      picked = loc;
-      const out = f.querySelector(".where-out");
-      if (loc) checkLoc(loc, out);
-      else { out.dataset.loc = ""; out.textContent = t("site.nofix"); }
-    };
-    on("pick", async () => {
-      const loc = await pickLocation(picked !== undefined ? picked : s.lat != null ? { lat: s.lat, lon: s.lon } : null, s.name || s.url);  // its pin or its address
-      if (loc !== undefined) choose(loc);
-    });
-    on("nofix", () => choose(null));
-    if (f) f.onsubmit = async ev => {
-      ev.preventDefault();
-      const body = { name: f.name.value.trim(), max_pages: f.max_pages.value ? +f.max_pages.value : null,
-                     scope: f.scope.value.trim() || null, local: f.kind.value === "local", profiles: checkedTypes(f),
-                     tags: f.querySelector(".tagbox").getTags(), osm: f.osm.value.trim() || null };
-      if (picked !== undefined) Object.assign(body, picked || { lat: null, lon: null });  // only a changed location is sent
-      const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/${encodeURIComponent(s.id)}`, {
-        method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-      const r = await res.json();
-      if (!res.ok) { msg(errText(r), "err"); return; }
-      editing = null;
-      msg(t("site.saved", { url: s.url }), "ok");
-      loadSites();
-    };
+    on("edit", () => openSite(s));
+    const set = el.querySelector(".c-set");  // where it is, as an address when hovered
+    if (s.address && !s.pinned && s.lat != null) set.title = t("site.place.address", { address: s.address });  // found on the website itself
+    else if (s.lat != null) addressOf({ lat: s.lat, lon: s.lon })
+      .then(a => { if (a) set.title = s.pinned ? t("site.title.pin", { address: a }) : t("site.place.address", { address: a }); });
   });
   list.querySelectorAll("[data-include]").forEach(b => b.onclick = async () => {
     const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/include`, {
@@ -1407,30 +1315,109 @@ async function siteAction(s, act) {
   loadSites();
 }
 
-$("s-form").addEventListener("submit", async ev => {
-  ev.preventDefault();
-  const body = { url: $("s-url").value.trim(), name: $("s-name").value.trim(),
-                 max_pages: $("s-max").value ? +$("s-max").value : null, scope: $("s-scope").value.trim() || null,
-                 local: document.querySelector('input[name="s-kind"]:checked').value === "local",
-                 profiles: checkedTypes($("s-types")), tags: $("s-tags").getTags(), crawl: true };
-  if (suggested && suggested.url === body.url) body.osm = suggested.osm;  // added from an OSM suggestion
-  if (pin && body.local) Object.assign(body, pin);
-  $("s-add").disabled = true;
-  try {
-    const res = await fetch(`/regions/${encodeURIComponent(region)}/sites`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const r = await res.json();
-    if (!res.ok) { msg(errText(r), "err"); return; }
-    msg(t("sites.added", { url: r.url, region: regionName(peers[region]) || region }), "ok");
-    ["s-url", "s-name", "s-max", "s-scope"].forEach(id => $(id).value = "");
-    $("s-tags").setTags({}); suggested = null;
-    document.querySelector('input[name="s-kind"][value="local"]').checked = true; showKind();
-    $("s-types").innerHTML = typeChips("type");
-    setPin(null);
-    loadSites();
-  } catch (e) { msg(t("error.unreachable"), "err"); }
-  finally { $("s-add").disabled = false; }
-});
+// One form, in a modal, to add a website (empty, or filled in from a suggestion) and to edit one.
+// The address of a website in the list can't be changed: remove it and add the other one.
+const siteForm = $("site-form");
+function openSite(s = null, pre = {}) {
+  const add = !s;
+  const v = s || { url: "", name: "", scope: "", tags: {}, osm: "", local: true, profiles: [], ...pre };
+  const host = v.url.replace(/^https?:\/\//, "").replace(/\/$/, "");
+  siteForm.innerHTML = `
+    <div class="lm-head"><h3>${add ? t("site.form.title.add") : t("site.form.title.edit")}</h3>
+      ${add ? "" : `<a class="f" href="${esc(v.url)}" target="_blank" rel="noopener">${esc(host)}</a>`}</div>
+    <div class="sedit-grid">
+      <fieldset><legend>${t("site.form.general")}</legend>
+        ${add ? `<label class="fld">${t("site.form.url")}<input type="text" name="url" placeholder="${t("site.form.url.placeholder")}" value="${esc(v.url)}" autocomplete="off" required></label>` : ""}
+        <label class="fld">${t("site.form.name")}<input type="text" name="name" placeholder="${add ? t("site.form.name.placeholder") : esc(host)}" value="${esc(v.name || "")}" autocomplete="off"></label>
+        <div class="fld">${t("site.form.tags")}<div class="tagbox"></div></div>
+        <label class="fld">${t("site.form.osm")}<input type="text" name="osm" placeholder="${t("site.form.osm.placeholder")}" value="${esc(v.osm || "")}" autocomplete="off"></label>
+        <div class="hint">${t("site.form.osm.hint")}</div>
+        <div class="fld">${t("site.form.profiles")}<div class="tpick">${typeChips("type", v.profiles || [])}</div></div>
+        <div class="hint">${add ? t("site.form.profiles.hint") : profileHint(s)}</div>
+      </fieldset>
+      <div class="sedit-col">
+        <fieldset><legend>${t("site.form.source")}</legend>
+          <div class="tpick">
+            <label class="tchip"><input type="radio" name="kind" value="local" ${v.local === false ? "" : "checked"}>${t("site.form.source.local")}</label>
+            <label class="tchip"><input type="radio" name="kind" value="general" ${v.local === false ? "checked" : ""}>${t("site.form.source.general")}</label></div>
+          <div class="hint kind-hint"></div>
+          <div class="row">
+            <label class="fld"><span class="scope-lbl"></span><input type="text" name="scope" value="${esc(v.scope || "")}" autocomplete="off"></label>
+            <label class="fld">${t("site.form.max_pages")}<input type="number" name="max_pages" min="1" max="5000" placeholder="${t("site.form.max_pages.placeholder", { n: s?.profile?.max_pages || 50 })}" value="${v.max_pages || ""}"></label>
+          </div>
+        </fieldset>
+        <fieldset class="where"><legend>${t("site.form.location")}</legend>
+          <div class="pin"><b class="where-out"></b></div>
+          <div class="acts"><button type="button" class="sec" data-act="pick">${t("site.form.pick")}</button>
+            <button type="button" class="sec" data-act="nofix">${t("site.form.nofix")}</button></div>
+          <div class="hint">${t("site.form.nofix.hint")}</div>
+        </fieldset>
+        ${add ? "" : contactBlock(s)}
+      </div>
+    </div>
+    <div class="acts"><span class="meta" id="sm-msg"></span><button class="btn" id="sm-save">${add ? t("site.form.add") : t("common.save")}</button>
+      <button type="button" class="sec" data-act="close">${t("common.cancel")}</button></div>`;
+  const e = siteForm.elements;
+  const field = name => /** @type {HTMLInputElement} */ (e.namedItem(name));
+  const smsg = (text, cls = "") => { $("sm-msg").textContent = text; $("sm-msg").className = "meta " + cls; };
+  const box = tagEditor(siteForm.querySelector(".tagbox"), v.tags || {});
+  const act = (name, fn) => { siteForm.querySelector(`[data-act="${name}"]`).onclick = fn; };
+  // local: the whole website belongs to the region, at a spot; general (nos.nl): only its articles about the region
+  const showKind = () => {
+    const local = siteForm.querySelector('input[name="kind"]:checked').value === "local";
+    siteForm.querySelector(".kind-hint").textContent = KIND_HINT[local ? "local" : "general"];
+    siteForm.querySelector(".where").hidden = !local;
+    siteForm.querySelector(".scope-lbl").textContent = local ? t("site.form.scope.local") : t("site.form.scope.general");
+    field("scope").placeholder = local ? t("site.form.scope.local.placeholder") : t("site.form.scope.general.placeholder");
+  };
+  siteForm.querySelectorAll('input[name="kind"]').forEach(r => r.onchange = showKind);
+  showKind();
+  // where it is: its pin, the address the crawl found on the website, or no fixed spot
+  let picked;  // undefined: unchanged; null: no fixed spot; {lat, lon}: a pin
+  const out = siteForm.querySelector(".where-out");
+  if (s?.lat != null) {
+    const loc = { lat: s.lat, lon: s.lon };
+    out.dataset.loc = addrKey(loc);
+    showAddress(loc, out, s.pinned ? t("site.prefix.pin") : t("site.prefix.address"));
+  } else out.textContent = add ? t("site.nofix") : sitePlace(s);
+  const choose = loc => {
+    picked = loc;
+    if (loc) checkLoc(loc, out);
+    else { out.dataset.loc = ""; out.textContent = t("site.nofix"); }
+  };
+  act("pick", async () => {
+    const here = picked !== undefined ? picked : s?.lat != null ? { lat: s.lat, lon: s.lon } : null;  // its pin or its address
+    const loc = await pickLocation(here, s ? s.name || s.url : field("url").value.trim() || t("sites.new_site"));
+    if (loc !== undefined) choose(loc);
+  });
+  act("nofix", () => choose(null));
+  act("close", () => $("site-modal").close());
+  siteForm.onsubmit = async ev => {
+    ev.preventDefault();
+    const body = { name: field("name").value.trim(), max_pages: field("max_pages").value ? +field("max_pages").value : null,
+                   scope: field("scope").value.trim() || null, local: field("kind").value === "local",
+                   profiles: checkedTypes(siteForm), tags: box.getTags(), osm: field("osm").value.trim() || null };
+    if (add) {
+      Object.assign(body, { url: field("url").value.trim(), crawl: true });
+      if (picked && body.local) Object.assign(body, picked);
+    } else if (picked !== undefined) Object.assign(body, picked || { lat: null, lon: null });  // only a changed location is sent
+    const base = `/regions/${encodeURIComponent(region)}/sites`;
+    $("sm-save").disabled = true;
+    try {
+      const res = await fetch(add ? base : `${base}/${encodeURIComponent(s.id)}`, {
+        method: add ? "POST" : "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      const r = await res.json();
+      if (!res.ok) { smsg(errText(r), "err"); return; }
+      $("site-modal").close();
+      msg(add ? t("sites.added", { url: r.url, region: regionName(peers[region]) || region }) : t("site.saved", { url: s.url }), "ok");
+      loadSites();
+    } catch { smsg(t("error.unreachable"), "err"); }
+    finally { $("sm-save").disabled = false; }
+  };
+  $("site-modal").showModal();
+  (add && !v.url ? field("url") : field("name")).focus();
+}
+$("s-new").onclick = () => openSite();
 
 // ---------------------------------------------------------------- contact: who runs this node (the User-Agent links here)
 async function loadContact() {
