@@ -275,6 +275,8 @@ A new crawl node can start from OpenStreetMap:
 3. **Grouped by website.**
    - **A website in the crawl list** gets its places, at most 20. With exactly one place, the entry also gets the OSM object, the tags and the name, unless those were set by hand. Without a pin, its position comes from the place.
    - **A website not in the list** becomes a suggestion carrying its places, unless it was dismissed or removed before. Suggestions show the name, tags, opening hours and phone.
+   - **A link to a page** of a website, such as a chain's branch page (`ah.nl/winkel/8648`), stands for that page, not the whole website. It becomes a suggestion of its own, one per page. **Toevoegen…** fills in **Alleen pad** with the page's path, so only that page and what is under it are crawled. Paths like `/`, `/index.html`, `/home` or `/nl/` still mean the whole website.
+   - **Which entry gets a place:** the entry whose path covers the link, the longest first. A page of a website that is in the list as a whole goes to that entry.
    - **Add** a suggestion and its places come along.
 4. **Run it again** whenever you like. Places no longer in OSM are dropped. A suggestion that only OSM made disappears with them.
 

@@ -631,7 +631,7 @@ class SiteManager:
         profiles, tags, osm = self._profiles(body.profiles), self._tags(body.tags), self._osm(body.osm)
         s = self._new_site(url, body.name.strip(), body.local, body.lat, body.lon,
                            _scope(body.scope), body.max_pages, profiles=profiles, tags=tags, osm=osm)
-        sugg = self.suggestions.get(host_of(url))
+        sugg = self.suggestions.get(suggestion_key(url)) or self.suggestions.get(host_of(url))
         if sugg and sugg.get("osm"):  # suggested by OpenStreetMap: what it knows comes along
             self._attach_osm(s, sugg["osm"], sugg.get("osm_at") or time.time())
         if self.alias_of(s):  # an address another entry is known to be reachable at: not indexed
@@ -776,6 +776,16 @@ class SiteManager:
                 or any(e["host"] == host for e in self.excluded)
                 or host in self.dismissed or any(host == h or host.endswith("." + h) for h in NOT_SUGGESTED))
 
+    def _known_key(self, key: str) -> bool:
+        """A suggestion that isn't one: its website (or its page, for a page key) is in the list,
+        removed, dismissed or never suggested."""
+        if "/" not in key:
+            return self._known_host(key)
+        host, url = key.split("/", 1)[0], f"https://{key}"
+        return (key in self.dismissed or host in self.dismissed or self._match(url) is not None
+                or self.is_excluded(url) or any(host == h or host.endswith("." + h) for h in NOT_SUGGESTED)
+                or any(host in x.get("redirected_from", []) and not x.get("scope") for x in self.sites.values()))
+
     def _collect(self, s: dict[str, Any], found: dict[str, dict[str, Any]]) -> None:
         for host, f in found.items():
             # a dismissed website is not suggested, but which sites link to it is still kept up
@@ -792,7 +802,7 @@ class SiteManager:
         visitvught.nl) is that entry under another name: one HEAD request per suggestion, once,
         and it becomes a remembered alias of the entry instead of a suggestion."""
         todo = [h for h, e in sorted(self.suggestions.items(), key=lambda kv: -kv[1].get("n", 0))
-                if not e.get("probed") and not self._known_host(h)][:limit]
+                if "/" not in h and not e.get("probed") and not self._known_host(h)][:limit]
         if not todo:
             return
         client = self.client_factory() if self.client_factory else httpx.AsyncClient(
@@ -822,6 +832,8 @@ class SiteManager:
             out["visitor"] = e["visitor"]
         if e.get("osm"):  # in OpenStreetMap: the places that link to it
             out["osm"] = e["osm"]
+        if e.get("scope"):  # a page of a website: added, only it and what is under it is crawled
+            out["scope"] = e["scope"]
         return out
 
     # ---- OpenStreetMap: the places in the region that link to a website (osm.py)
@@ -841,44 +853,52 @@ class SiteManager:
             self._locate(s)
 
     def import_osm(self, places: list[Place], outside: int = 0) -> dict[str, Any]:
-        """Places from OpenStreetMap, grouped by website: an entry in the list gets its places;
-        a website not in the list becomes (or stays) a suggestion carrying them, unless it was
-        dismissed or removed. Places gone from OSM since the last import are dropped."""
+        """Places from OpenStreetMap, grouped by what they link to: a website, or a page of one
+        (a chain's branch page, ah.nl/winkel/8648). The entry in the list that covers the link
+        (the longest matching scope) gets its places; anything else becomes (or stays) a
+        suggestion carrying them, unless it was dismissed or removed: a page as a suggestion of
+        its own, added with its path as scope. Places gone from OSM since the last import are
+        dropped."""
         self._crawl_node_only()
         now = time.time()
-        by_host: dict[str, list[Place]] = {}
+        by_key: dict[str, list[Place]] = {}
         for p in places:
-            by_host.setdefault(host_of(p["url"]), []).append(p)
+            by_key.setdefault(suggestion_key(p["url"]), []).append(p)
         counts: Counter[str] = Counter()
-        attached: set[str] = set()
-        for host, ps in by_host.items():
+        targets: dict[str, list[Place]] = {}
+        for key, ps in by_key.items():
             ps = sorted(ps, key=lambda p: (not p["name"], p["name"], p["osm"]))[:MAX_PLACES]
-            entries = [x for x in self.sites.values() if x["host"] == host or host in x.get("redirected_from", [])]
-            if entries:
-                for x in entries:
-                    self._attach_osm(x, ps, now)
-                    attached.add(x["id"])
+            url, host = ps[0]["url"], host_of(ps[0]["url"])
+            entry = self._match(url) or next(
+                (x for x in self.sites.values() if host in x.get("redirected_from", []) and not x.get("scope")), None)
+            if entry:
+                targets.setdefault(entry["id"], []).extend(ps)
                 counts["sites"] += 1
-            elif self._known_host(host):  # dismissed, removed, or a website never suggested (facebook.com)
+            elif self._known_key(key):  # dismissed, removed, or a website never suggested (facebook.com)
                 counts["skipped"] += 1
             else:
-                e = self.suggestions.get(host)
+                e = self.suggestions.get(key)
                 counts["suggested_new" if e is None else "suggested"] += 1
                 if e is None:
-                    e = self.suggestions[host] = {"url": ps[0]["url"], "n": 0, "from": [], "at": now}
+                    e = self.suggestions[key] = {"url": url, "n": 0, "from": [], "at": now}
+                if "/" in key:
+                    e["scope"] = page_scope(url)
                 e["osm"], e["osm_at"] = [dict(p) for p in ps], now
+        for sid, ps in targets.items():  # an entry covering several links (a website and its pages)
+            unique = list({p["osm"]: p for p in ps}.values())
+            self._attach_osm(self.sites[sid], sorted(unique, key=lambda p: (not p["name"], p["name"], p["osm"]))[:MAX_PLACES], now)
         for x in self.sites.values():  # no longer in OSM (or no longer linking to it)
-            if x.get("osm_places") and x["id"] not in attached:
+            if x.get("osm_places") and x["id"] not in targets:
                 x.pop("osm_places")
                 counts["gone"] += 1
         for h, e in list(self.suggestions.items()):
-            if e.get("osm") and h not in by_host:
+            if e.get("osm") and h not in by_key:
                 e.pop("osm")
                 e.pop("osm_at", None)
                 counts["gone"] += 1
                 if not e.get("n") and not e.get("from") and not e.get("visitor"):  # nothing else suggests it
                     del self.suggestions[h]
-        self.osm_import = {"at": now, "places": len(places), "websites": len(by_host), "outside": outside,
+        self.osm_import = {"at": now, "places": len(places), "websites": len(by_key), "outside": outside,
                            "sites": counts["sites"], "suggested_new": counts["suggested_new"],
                            "suggested": counts["suggested"] + counts["suggested_new"],
                            "skipped": counts["skipped"], "gone": counts["gone"]}
@@ -888,7 +908,7 @@ class SiteManager:
     def suggestion_list(self) -> list[dict[str, Any]]:
         """Every suggestion (the page shows them in pages, so its count is the real one); the
         ones visitors proposed first."""
-        out = [self._suggestion(h, e) for h, e in self.suggestions.items() if not self._known_host(h)]
+        out = [self._suggestion(h, e) for h, e in self.suggestions.items() if not self._known_key(h)]
         return sorted(out, key=lambda x: (-("visitor" in x), -len(x["from"]), -x["links"], x["host"]))
 
     def propose(self, body: ProposalIn) -> dict[str, Any]:
@@ -954,14 +974,14 @@ class SiteManager:
 
     def dismiss(self, host: str) -> dict[str, Any]:
         """No longer suggested. What was found about it is kept, for "Terugzetten"."""
-        host = host.strip().lower()
+        host = _key(host)
         self.dismissed.add(host)
         self._save()
         return {"dismissed": host}
 
     def undismiss(self, host: str) -> dict[str, Any]:
         """A dismissed suggestion back among the suggestions."""
-        host = host.strip().lower()
+        host = _key(host)
         if host not in self.dismissed:
             raise KeyError(host)
         self.dismissed.discard(host)
@@ -1235,6 +1255,28 @@ def _scope(scope: str | None) -> str | None:
 
 MAX_PLACES = 20  # OSM places kept per website (osm.MAX_PLACES)
 CONTACT_FIELDS = ("phone", "email", "address", "opening_hours")
+# paths an OSM link may have that still mean the whole website, not one page of it
+WHOLE_SITE = re.compile(r"/?((index|default|home|start|welkom)(\.[a-z]+)?|nl|nl-nl|nl_nl|en)?/?", re.I)
+
+
+def page_scope(url: str) -> str | None:
+    """The page an OSM link points to, as a path (ah.nl/winkel/8648 → /winkel/8648), when it is
+    a page of a website rather than the website itself: the place's own part of a chain's site."""
+    path = urlsplit(url).path or "/"
+    return None if WHOLE_SITE.fullmatch(path) else path
+
+
+def suggestion_key(url: str) -> str:
+    """What a suggestion is known by: its host, or for a page of a website its host and path
+    ("ah.nl/winkel/8648"), so each branch page of a chain is a suggestion of its own."""
+    scope = page_scope(url)
+    return host_of(url) + scope if scope else host_of(url)
+
+
+def _key(key: str) -> str:
+    """A suggestion key as given (dismiss, undismiss): the host in lower case, the path as is."""
+    host, slash, path = key.strip().partition("/")
+    return host.lower() + slash + path
 
 
 def primary_place(s: dict[str, Any]) -> dict[str, Any] | None:

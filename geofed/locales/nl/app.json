@@ -372,6 +372,7 @@
   "sugg.hours": "Open: {hours}",
   "sugg.osm.places.one": "OpenStreetMap",
   "sugg.osm.places.other": "OpenStreetMap ({n} plekken)",
+  "sugg.page": "Alleen deze pagina en wat eronder valt: {scope}",
   "sugg.wanted.one": "{n} keer voorgesteld door bezoekers",
   "sugg.wanted.other": "{n} keer voorgesteld door bezoekers",
   "sys.cache": "Cache",

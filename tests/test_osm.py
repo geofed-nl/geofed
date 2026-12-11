@@ -152,7 +152,9 @@ def test_an_import_attaches_places_to_the_list_and_suggests_the_rest(node: Node)
     assert [p["osm"] for p in s["osm_places"]] == ["node/1"]
     assert sm.public(s)["contact"]["opening_hours"] == {"value": "Mo-Fr 08:00-17:00", "source": "osm"}
     sugg = {x["host"]: x for x in sm.suggestion_list()}
-    assert set(sugg) == {"bieb.example"} and sugg["bieb.example"]["osm"][0]["name"] == "Bibliotheek"
+    # the library links to a page of its website: a suggestion of its own, to add with that path
+    assert set(sugg) == {"bieb.example/vught"} and sugg["bieb.example/vught"]["osm"][0]["name"] == "Bibliotheek"
+    assert sugg["bieb.example/vught"]["scope"] == "/vught"
     assert sm.osm_import and sm.osm_import["at"] == r["at"]
 
     # a name set by hand stays; a re-import without the library drops it from the suggestions
@@ -219,7 +221,7 @@ def test_the_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # the region is the square now: the places in it, and the ones in Den Bosch outside
     assert out["import"]["places"] == 3 and out["import"]["suggested_new"] == 3
     assert out["list"]["osm_import"]["places"] == 3
-    assert {x["host"] for x in out["list"]["suggestions"]} >= {"bieb.example", "bakker.example"}
+    assert {x["host"] for x in out["list"]["suggestions"]} >= {"bieb.example/vught", "bakker.example"}
 
 
 def test_your_own_overpass_server_gets_the_key_the_public_ones_never(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -242,3 +244,49 @@ def test_your_own_overpass_server_gets_the_key_the_public_ones_never(monkeypatch
     monkeypatch.delenv("GEOFED_OVERPASS_KEY")
     asyncio.run(ask())
     assert seen[-1] == ("https://overpass.geofed.example/api/interpreter", None)
+
+
+def test_a_link_to_a_page_is_that_page_not_the_whole_website(node: Node) -> None:
+    from geofed.sites import page_scope, suggestion_key
+    # the paths that still mean the whole website
+    for url in ("https://ah.example/", "https://ah.example", "https://ah.example/index.html",
+                "https://ah.example/nl/", "https://ah.example/Home"):
+        assert page_scope(url) is None and suggestion_key(url) == "ah.example"
+    assert page_scope("https://www.ah.example/winkel/8648") == "/winkel/8648"
+    assert suggestion_key("https://www.ah.example/winkel/8648") == "ah.example/winkel/8648"
+
+    def place(i: int, name: str, url: str) -> osm.Place:
+        p = osm.place_of(element(i, IN, name=name, shop="supermarket", website=url))
+        assert p
+        return p
+    ah1, ah2 = place(1, "AH Markt", "https://www.ah.example/winkel/8648"), place(2, "AH Oost", "https://www.ah.example/winkel/1234")
+    hema = place(3, "HEMA", "https://www.hema.example/winkels/Vught/")
+    hema_site = place(4, "HEMA kantoor", "https://www.hema.example/")
+    sm = node.sites
+    whole = sm.add(SiteIn(url="hema.example", crawl=False))     # HEMA's whole website is in the list
+    r = sm.import_osm([ah1, ah2, hema, hema_site])
+    assert (r["websites"], r["sites"], r["suggested_new"]) == (4, 2, 2)
+    sugg = {x["host"]: x for x in sm.suggestion_list()}
+    # each AH branch page its own suggestion, with its own place and its path
+    assert set(sugg) == {"ah.example/winkel/8648", "ah.example/winkel/1234"}
+    assert sugg["ah.example/winkel/8648"]["scope"] == "/winkel/8648"
+    assert [p["name"] for p in sugg["ah.example/winkel/8648"]["osm"]] == ["AH Markt"]
+    # the whole website in the list covers its page too: both places on the one entry
+    assert sorted(p["name"] for p in sm.get(whole["id"])["osm_places"]) == ["HEMA", "HEMA kantoor"]
+
+    # added with its path (as Toevoegen… does): only that page and below, with its place
+    added = sm.add(SiteIn(url="https://www.ah.example/winkel/8648", scope="/winkel/8648", crawl=False))
+    s = sm.get(added["id"])
+    assert s["scope"] == "/winkel/8648" and s["name"] == "AH Markt" and [p["osm"] for p in s["osm_places"]] == ["node/1"]
+    assert set(x["host"] for x in sm.suggestion_list()) == {"ah.example/winkel/1234"}  # the other branch stays
+    # the next import: the page goes to its entry, not to a suggestion
+    r = sm.import_osm([ah1, ah2, hema, hema_site])
+    assert r["sites"] == 3 and r["suggested_new"] == 0 and sm.get(added["id"])["osm_places"][0]["name"] == "AH Markt"
+
+    # dismissing a page keeps its path as written; that page only
+    sm.import_osm([ah1, ah2, place(5, "Jumbo", "https://jumbo.example/Winkel/Vught")])
+    sm.dismiss("Jumbo.example/Winkel/Vught")
+    assert "jumbo.example/Winkel/Vught" in sm.dismissed
+    assert set(x["host"] for x in sm.suggestion_list()) == {"ah.example/winkel/1234"}
+    sm.undismiss("jumbo.example/Winkel/Vught")
+    assert "jumbo.example/Winkel/Vught" in {x["host"] for x in sm.suggestion_list()}
