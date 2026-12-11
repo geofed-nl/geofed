@@ -79,6 +79,7 @@
         <div class="acts admin" id="rg-acts">
           <button type="button" class="sec" id="rg-edit">{{settings.region.edit}}</button>
           <button type="button" class="sec" id="rg-upload">{{settings.region.upload}}</button>
+          <button type="button" class="sec" id="rg-osm-open">{{settings.region.osm}}</button>
           <button type="button" class="sec danger" id="rg-reset" hidden>{{settings.region.reset}}</button>
           <input type="file" id="rg-file" accept=".geojson,.json,application/geo+json,application/json" hidden>
         </div>
@@ -86,6 +87,13 @@
           <div class="hint" id="rg-choose-why"></div>
           <div class="addr"><select id="rg-feature"></select><button type="button" class="btn" id="rg-use">{{settings.region.use}}</button>
             <button type="button" class="sec" id="rg-choose-cancel">{{settings.cancel}}</button></div>
+        </div>
+        <div id="rg-osm" hidden>
+          <div class="hint">{{settings.region.osm.hint}}</div>
+          <div class="addr"><input type="search" id="rg-osm-q" placeholder="{{settings.region.osm.placeholder}}" autocomplete="off">
+            <button type="button" class="btn" id="rg-osm-find">{{settings.region.osm.find}}</button>
+            <button type="button" class="sec" id="rg-osm-cancel">{{settings.cancel}}</button></div>
+          <div class="osm-picks" id="rg-osm-list"></div>
         </div>
         <div id="rg-editing" hidden>
           <div class="hint">{{settings.region.editing_hint}}</div>
@@ -210,6 +218,8 @@
         <div class="slist-head" id="s-head" hidden>
           <h3 id="s-count"></h3>
           <button class="sec admin" id="s-all">{{sites.crawl_all}}</button>
+          <button class="sec admin" id="s-osm" title="{{sites.osm_import.title}}">{{sites.osm_import}}</button>
+          <span class="f admin" id="s-osm-last"></span>
           <span class="f" id="s-busy"></span>
           <input type="search" id="s-filter" placeholder="{{sites.filter.placeholder}}" autocomplete="off">
         </div>

@@ -217,6 +217,8 @@ The boundary, OSM and Wikidata data are © OpenStreetMap contributors (ODbL) and
 | `DELETE /regions/{region}/sites/excluded?url=` | forget a removed site: it is no longer listed nor blocked (`POST …/sites/include {url}` puts it back in the list instead) |
 | `GET /places` / `PUT /places` | the place names of the node's region `{names: [{name, strength: strong\|weak\|off, source}], postcodes}`; `POST /places/fetch {code?}` fills them from CBS and BAG at PDOK |
 | `POST /regions/{region}/sites/proposals` | public: a visitor proposes a website `{url, name?, note?}`. It joins the suggestions, marked as proposed by visitors and listed first, for the operator to add or turn down; nothing is fetched on a visitor's word. Answers `status`: `received` (new), `again` (proposed before: counted once more), `known` (turned down or removed before: it stays there, but the proposal is counted, with its note, and shown in Genegeerd or Uitgesloten), or `listed` (in the crawl list already, also as an alias of an entry). At most 30 new proposals an hour and 200 waiting (`429` beyond that); a filled-in hidden field (`website`) is thanked and dropped. Nothing about the visitor is kept |
+| `GET /region/osm?q=` / `PUT /region/osm` | for the operator: the OSM administrative boundaries matching a name (`{boundaries: [{osm, name, description, rank}]}`, via Nominatim), and `PUT {osm: "relation/…"}` makes one the node's region (see OpenStreetMap import) |
+| `POST /regions/{region}/sites/osm-import` | for the operator: the OSM import (see OpenStreetMap import). Answers `{at, places, websites, outside, sites, suggested_new, suggested, skipped, gone}`; the last one is also `osm_import` in `GET …/sites`. `502` when Overpass can't be reached |
 | `POST /regions/{region}/sites/suggestions/dismiss` | `{host}`: a suggested website that doesn't belong in the list |
 | `GET /federation/parent` | the aggregator this node hangs under, and the state: `none`, `setup` (region not set yet), `waiting`, `requested` or `member`. `PUT {url}` asks to join (only an aggregator is accepted), `DELETE` leaves. Under a domain the parent follows from the name |
 | `GET /children` → `requests` | nodes that asked to join this aggregator; `POST /children {id}` admits one, `POST /children/{id}/decline` turns it down |
@@ -260,6 +262,27 @@ How a website is crawled is its **crawl profile**. Without one set by hand, the 
 - **Before OSM tags:** sites stored with `types` and Dutch keys (`overheid`, `bedrijf`, …) are converted to `profiles` once, when the node starts.
 
 The profiles and rules are in [geofed/sitetypes.py](https://github.com/geofed-nl/geofed/blob/main/geofed/sitetypes.py).
+
+## OpenStreetMap import
+
+A new crawl node can start from OpenStreetMap:
+
+1. **The region.** On **Instellingen → Gebied**, **Uit OpenStreetMap…** searches the administrative boundaries by name (Nominatim). The one picked becomes the node's region, and the region keeps its OSM relation.
+2. **The import.** On the **Index** page, **OpenStreetMap importeren** asks Overpass for every OSM object (node, way or relation) inside the region with a `website`, `contact:website` or `url` tag. For each object it keeps:
+   - its name, position and main tags;
+   - its `opening_hours`;
+   - its contact details: phone (`phone`, `contact:phone`, `mobile`, …), e-mail (`email`, `contact:email`) and address (`addr:*`).
+3. **Grouped by website.**
+   - **A website in the crawl list** gets its places, at most 20. With exactly one place, the entry also gets the OSM object, the tags and the name, unless those were set by hand. Without a pin, its position comes from the place.
+   - **A website not in the list** becomes a suggestion carrying its places, unless it was dismissed or removed before. Suggestions show the name, tags, opening hours and phone.
+   - **Add** a suggestion and its places come along.
+4. **Run it again** whenever you like. Places no longer in OSM are dropped. A suggestion that only OSM made disappears with them.
+
+**Contact details:**
+- **Edit form:** **Bewerken** shows the contact details and opening hours in the crawl list.
+- **Precedence:** what the website itself says wins. OpenStreetMap fills the gaps.
+- **Differences:** where the two differ, both are shown, so OSM can be corrected.
+- **Public list:** the crawl list (`GET …/sites`) carries them as `contact: {phone, email, address, opening_hours}`. Each field holds `{value, source: crawl|osm, osm?}`, plus `osm_places`.
 
 ## Running it for real
 

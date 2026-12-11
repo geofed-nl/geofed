@@ -762,6 +762,7 @@ async function loadSites() {
     if (!res.ok) { $("s-list").innerHTML = `<div class="f err">${esc(errText(r))}</div>`; return; }
     busy = r.sites.some(s => s.state === "crawling" || s.state === "queued");
     lastDismissed = r.dismissed || [];
+    lastOsmImport = r.osm_import || null;
     renderSites(r.sites, r.excluded || [], false, r.suggestions || []);
     const firstShow = $("voorstellen").hidden;
     $("voorstellen").hidden = false;  // a crawl node: visitors can propose a website
@@ -957,6 +958,23 @@ const tagBadges = s => {
   const badges = (tags.length ? tags : [s.osm]).map(x => `<span class="stype osm">${esc(x)}</span>`).join("");
   return s.osm ? `<a class="osmlink" href="https://www.openstreetmap.org/${esc(s.osm)}" target="_blank" rel="noopener" title="${t("site.osm.title")}">${badges}</a>` : badges;
 };
+// contact details and opening hours: the crawl's first (the website itself), OpenStreetMap's where it differs or fills a gap
+function contactBlock(s) {
+  const label = { phone: t("site.contact.phone"), email: t("site.contact.email"), address: t("site.contact.address"),
+    opening_hours: t("site.contact.opening_hours") };
+  const rows = Object.keys(label).filter(f => s.contact?.[f]).map(f => {
+    const c = s.contact[f];
+    return `<div class="crow"><span class="ck">${label[f]}</span><span>${esc(c.value)}
+      <span class="f">${c.source === "crawl" ? t("site.contact.crawl") : t("site.contact.osm")}</span>
+      ${c.osm ? `<div class="f">${t("site.contact.differs", { value: esc(c.osm) })}</div>` : ""}</span></div>`;
+  }).join("");
+  const places = s.osm_places || [];
+  return `<fieldset><legend>${t("site.contact.title")}</legend>
+    ${rows ? `<div class="contact">${rows}</div>` : `<div class="hint">${t("site.contact.none")}</div>`}
+    ${places.length ? `<div class="hint">${tn("site.osm_places", places.length)}</div>
+      <div class="badges">${places.map(p => `<a class="osmlink" href="https://www.openstreetmap.org/${esc(p.osm)}" target="_blank" rel="noopener"><span class="stype osm">${esc(p.name || p.osm)}</span></a>`).join("")}</div>` : ""}
+  </fieldset>`;
+}
 const profileHint = s => Object.keys(s.tags || {}).length
   ? t("site.form.profiles.auto", { profiles: profileNames(s.tag_profiles).join(", ") || "–" }) : t("site.form.profiles.none");
 const checkedTypes = root => [...root.querySelectorAll('input[name="type"]:checked')].map(i => i.value);
@@ -1021,6 +1039,7 @@ function siteRow(s) {
             <button type="button" class="sec" data-act="nofix">${t("site.form.nofix")}</button></div>
           <div class="hint">${t("site.form.nofix.hint")}</div>
         </fieldset>
+        ${contactBlock(s)}
       </div>
       <div class="acts"><button class="btn">${t("common.save")}</button><button type="button" class="sec" data-act="cancel">${t("common.cancel")}</button></div>
     </form>` : "";
@@ -1060,7 +1079,7 @@ function siteRow(s) {
 
 // three lists in tabs (the crawl list, suggested and excluded websites), each sorted by a column
 // and in pages; the filter works on all three. Page and sort survive the refreshes during a crawl.
-let lastSites = [], lastExcluded = [], lastSuggestions = [], lastDismissed = [], siteTab = "sites";
+let lastSites = [], lastExcluded = [], lastSuggestions = [], lastDismissed = [], lastOsmImport = null, siteTab = "sites";
 const SIZE_KEY = { sites: "sitePageSize", sugg: "suggPageSize", dis: "disPageSize", ex: "exPageSize" };
 const LISTS = {
   sites: { page: 0, sort: "name", dir: 1 },
@@ -1073,7 +1092,7 @@ const SORT_KEYS = {
   sites: { name: s => (s.name || s.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), state: s => STATE_NL[s.state] || s.state,
            pages: s => s.doc_count || 0, crawled: s => s.last_crawl || 0,
            settings: s => `${s.local === false ? 1 : 0} ${(s.crawl_profiles || []).join(",")}` },
-  sugg: { host: x => x.host, from: x => (x.visitor ? 1e6 + 1e3 * x.visitor.times : 0) + x.from.length * 1e2 + Math.min(x.links, 99), links: x => x.links },
+  sugg: { host: x => x.host, from: x => (x.visitor ? 1e6 + 1e3 * x.visitor.times : 0) + (x.osm ? 5e5 : 0) + x.from.length * 1e2 + Math.min(x.links, 99), links: x => x.links },
   dis: { host: x => x.host, from: x => x.from.length, links: x => x.links },
   ex: { name: e => (e.name || e.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), url: e => e.url, at: e => e.at || 0 },
 };
@@ -1111,16 +1130,22 @@ function pager(name, page, pages, from, to, total) {
     <label class="f">${t("pager.per_page")} <select class="psize" data-list="${name}">${[10, 20, 50, 100].map(n => `<option ${n === LISTS[name].size ? "selected" : ""}>${n}</option>`).join("")}</select></label>
   </div>`;
 }
+// the OpenStreetMap objects that link to a website: name, tags, opening hours and phone of the first
+const osmName = x => x.osm?.find(p => p.name)?.name || "";
+const osmNote = p => [p.opening_hours ? t("sugg.hours", { hours: esc(p.opening_hours) }) : "", esc(p.contact?.phone || "")].filter(Boolean).join(" · ");
 function suggRow(x) {
-  const v = x.visitor;
-  const from = [v ? (v.times > 1 ? t("sugg.from.visitors", { n: v.times }) : t("sugg.from.visitor")) : "", ...x.from].filter(Boolean).join(", ");
+  const v = x.visitor, place = x.osm?.[0];
+  const name = v?.name || osmName(x);
+  const from = [v ? (v.times > 1 ? t("sugg.from.visitors", { n: v.times }) : t("sugg.from.visitor")) : "",
+    x.osm?.length ? (x.osm.length > 1 ? tn("sugg.osm.places", x.osm.length) : t("sugg.from.osm")) : "", ...x.from].filter(Boolean).join(", ");
   const notes = (v?.notes || []).map(n => `<div class="vnote">“${esc(n)}”</div>`).join("");
+  const osm = place ? `<div class="badges">${tagBadges(place)}</div>${osmNote(place) ? `<div class="vnote">${osmNote(place)}</div>` : ""}` : "";
   return `<div class="srow site">
-    <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(v?.name || x.host)}</a></div>
-      ${v?.name ? `<div class="vnote">${esc(x.host)}</div>` : ""}${notes}</div>
+    <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(name || x.host)}</a></div>
+      ${name ? `<div class="vnote">${esc(x.host)}</div>` : ""}${osm}${notes}</div>
     <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
     <div class="c-num">${x.links}</div>
-    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}" data-name="${esc(v?.name || "")}">${t("sugg.add")}</button>
+    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}" data-name="${esc(name)}">${t("sugg.add")}</button>
       <button class="sec" data-dismiss="${esc(x.host)}">${t("sugg.dismiss")}</button></div>
   </div>`;
 }
@@ -1158,7 +1183,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   const match = text => !q || text.toLowerCase().includes(q);
   const lists = {
     sites: sites.filter(s => match(`${s.name} ${s.url} ${profileNames(s.crawl_profiles).join(" ")} ${tagText(s.tags)} ${s.osm || ""}`)),
-    sugg: suggestions.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")}`)),
+    sugg: suggestions.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")} ${(x.osm || []).map(p => `${p.name} ${tagText(p.tags)}`).join(" ")}`)),
     dis: lastDismissed.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")}`)),
     ex: excluded.filter(e => match(`${e.name || ""} ${e.url}`)),
   };
@@ -1171,6 +1196,8 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   const count = totals[siteTab];
   $("s-count").textContent = q ? t(`sites.filtered.${siteTab}`, { shown: shown.length, total: count }) : tn(`sites.count.${siteTab}`, count);
   $("s-all").hidden = siteTab !== "sites" || !sites.length; $("s-all").disabled = busy === sites.length;
+  $("s-osm").hidden = siteTab !== "sites" && siteTab !== "sugg";
+  $("s-osm-last").textContent = lastOsmImport?.at && !$("s-osm").hidden ? t("sites.osm.last", { when: new Date(lastOsmImport.at * 1000).toLocaleString(LOCALE, { dateStyle: "short", timeStyle: "short" }) }) : "";
   $("s-busy").textContent = siteTab === "sites" && busy ? t("sites.busy", { n: busy }) : "";
   const { slice, pager: pg } = inPages(siteTab, sortList(siteTab, shown));
   const empty = !count ? `<div class="f">${t(`sites.empty.${siteTab}`)}</div>`
@@ -1226,6 +1253,17 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     L.size = +sel.value; localStorage.setItem(SIZE_KEY[sel.dataset.list], L.size);
     L.page = 0; renderSites(lastSites, lastExcluded, true);
   });
+  $("s-osm").onclick = async () => {
+    const b = $("s-osm");
+    b.disabled = true; msg(t("sites.osm.busy"));
+    try {
+      const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/osm-import`, { method: "POST" });
+      const r = await res.json();
+      if (!res.ok) msg(errText(r), "err");
+      else msg(t("sites.osm.done", { places: r.places, websites: r.websites, sites: r.sites, new: r.suggested_new }), "ok");
+    } catch { msg(t("error.unreachable"), "err"); }
+    finally { b.disabled = false; loadSites(); }
+  };
   $("s-all").onclick = async () => {
     const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/crawl`, { method: "POST" });
     const r = await res.json();
@@ -1494,8 +1532,9 @@ function showRegion(r) {
   if (was !== nodeReady) { loadPeers(); if (view === "settings") loadParent(); }
   $("set-nodename").value = r.name;
   $("set-nodename-reset").hidden = !r.custom || !r.original_name || r.original_name === r.name;
-  $("rg-info").textContent = `${t("region.vertices", { n: r.vertices })} · ${tn("region.polygons", r.polygons)} · ` +
-    (r.custom ? t("region.source.custom") : t("region.source.file"));
+  $("rg-info").innerHTML = `${t("region.vertices", { n: r.vertices })} · ${tn("region.polygons", r.polygons)} · ` +
+    (r.osm ? `${t("region.source.osm")} (<a href="https://www.openstreetmap.org/${esc(r.osm)}" target="_blank" rel="noopener">${esc(r.osm)}</a>)`
+      : r.custom ? t("region.source.custom") : t("region.source.file"));
   $("rg-reset").hidden = !r.custom;
 }
 async function loadRegion() {
@@ -1616,6 +1655,39 @@ $("rg-file").onchange = async () => {
 };
 $("rg-choose-cancel").onclick = () => { $("rg-choose").hidden = true; $("rg-acts").hidden = false; rmsg(t("region.not_uploaded")); };
 $("rg-cancel").onclick = () => { stopEdit(); rmsg(t("region.not_saved")); };
+// the region from an OpenStreetMap boundary: search a name, pick one of the boundaries found
+const osmPick = open => { $("rg-osm").hidden = !open; $("rg-acts").hidden = open; if (open) $("rg-osm-q").focus(); };
+$("rg-osm-open").onclick = () => { stopEdit(); osmPick(true); $("rg-osm-q").value ||= regionInfo?.name || ""; };
+$("rg-osm-cancel").onclick = () => { osmPick(false); $("rg-osm-list").innerHTML = ""; rmsg(""); };
+async function findOsmBoundaries() {
+  const q = $("rg-osm-q").value.trim();
+  if (q.length < 2) return;
+  rmsg(t("region.osm.searching"));
+  $("rg-osm-find").disabled = true;
+  try {
+    const res = await fetch(`/region/osm?q=${encodeURIComponent(q)}`);
+    const r = await res.json();
+    if (!res.ok) { rmsg(errText(r), "err"); return; }
+    rmsg(r.boundaries.length ? "" : t("region.osm.none", { q }), r.boundaries.length ? "" : "err");
+    $("rg-osm-list").innerHTML = r.boundaries.map(b => `<button type="button" class="sec osm-pick" data-osm="${esc(b.osm)}" data-name="${esc(b.name)}">
+      <b>${esc(b.name)}</b> <span class="f">${esc(b.description)}</span></button>`).join("");
+    $("rg-osm-list").querySelectorAll("[data-osm]").forEach(b => b.onclick = () => useOsmBoundary(b.dataset.osm, b.dataset.name));
+  } catch { rmsg(t("error.unreachable"), "err"); }
+  finally { $("rg-osm-find").disabled = false; }
+}
+async function useOsmBoundary(ref, name) {
+  rmsg(t("region.osm.saving"));
+  try {
+    const res = await fetch("/region/osm", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ osm: ref }) });
+    const r = await res.json();
+    if (!res.ok) { rmsg(errText(r), "err"); return; }
+    osmPick(false); $("rg-osm-list").innerHTML = "";
+    showRegion(r); loadPeers();
+    rmsg(t("region.osm.saved", { name }), "ok");
+  } catch { rmsg(t("error.unreachable"), "err"); }
+}
+$("rg-osm-find").onclick = findOsmBoundaries;
+$("rg-osm-q").addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); findOsmBoundaries(); } });
 $("rg-save").onclick = async () => {
   if (!edit) return;
   $("rg-save").disabled = true;
