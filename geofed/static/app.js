@@ -952,10 +952,16 @@ const typeChips = (name, chosen = []) => Object.entries(PROFILES).map(([k, [labe
 const typeBadges = types => profilesOf(types).map(p => `<span class="stype" title="${esc(PROFILES[p]?.[1] || "")}">${esc(PROFILES[p]?.[0] || p)}</span>`).join("");
 // OSM tags as text ("amenity=doctors; healthcare=doctor"), and as small badges linking to the OSM object
 const tagText = tags => Object.entries(tags || {}).map(([k, v]) => `${k}=${v}`).join("; ");
+// the main tags (what the place is) as badges; the others as "+12", listed when hovered
+const MAIN_KEYS = ["amenity", "shop", "craft", "office", "healthcare", "tourism", "leisure", "club", "sport", "historic", "emergency"];
 const tagBadges = s => {
-  const tags = Object.entries(s.tags || {}).map(([k, v]) => `${k}=${v}`);
-  if (!tags.length && !s.osm) return "";
-  const badges = (tags.length ? tags : [s.osm]).map(x => `<span class="stype osm">${esc(x)}</span>`).join("");
+  const all = Object.entries(s.tags || {}).map(([k, v]) => `${k}=${v}`);
+  if (!all.length && !s.osm) return "";
+  let main = Object.entries(s.tags || {}).filter(([k]) => MAIN_KEYS.includes(k)).map(([k, v]) => `${k}=${v}`);
+  if (!main.length) main = all.slice(0, 2);
+  const rest = all.filter(x => !main.includes(x));
+  const badges = (all.length ? main : [s.osm]).map(x => `<span class="stype osm">${esc(x)}</span>`).join("") +
+    (rest.length ? `<span class="stype osm more" title="${esc(rest.join("\n"))}">+${rest.length}</span>` : "");
   return s.osm ? `<a class="osmlink" href="https://www.openstreetmap.org/${esc(s.osm)}" target="_blank" rel="noopener" title="${t("site.osm.title")}">${badges}</a>` : badges;
 };
 // contact details and opening hours: the crawl's first (the website itself), OpenStreetMap's where it differs or fills a gap
@@ -975,6 +981,50 @@ function contactBlock(s) {
       <div class="badges">${places.map(p => `<a class="osmlink" href="https://www.openstreetmap.org/${esc(p.osm)}" target="_blank" rel="noopener"><span class="stype osm">${esc(p.name || p.osm)}</span></a>`).join("")}</div>` : ""}
   </fieldset>`;
 }
+// OSM tags, edited as in OpenStreetMap's editor: a key and a value per row, an empty row at the
+// end for a new one, or all of them as text (key=value per line). box.getTags(), box.setTags(tags)
+const COMMON_KEYS = [...MAIN_KEYS, "name", "cuisine", "opening_hours", "phone", "email", "website", "wheelchair",
+  "addr:street", "addr:housenumber", "addr:postcode", "addr:city", "operator", "brand", "description", "outdoor_seating",
+  "takeaway", "delivery", "diet:vegetarian", "level", "check_date"];
+document.body.insertAdjacentHTML("beforeend", `<datalist id="tag-keys">${COMMON_KEYS.map(k => `<option value="${k}">`).join("")}</datalist>`);
+function tagEditor(box, tags = {}) {
+  box.classList.add("tagedit");
+  box.innerHTML = `<div class="trows"></div>
+    <textarea class="ttext" rows="6" spellcheck="false" placeholder="${t("tags.text.hint")}" hidden></textarea>
+    <button type="button" class="sec tmode">${t("tags.as_text")}</button>`;
+  const rows = box.querySelector(".trows"), text = box.querySelector(".ttext"), mode = box.querySelector(".tmode");
+  const fill = () => {  // always one empty row at the end, for a new tag
+    const last = rows.lastElementChild;
+    if (!last || last.querySelector(".tk").value || last.querySelector(".tv").value) addRow();
+  };
+  const addRow = (k = "", v = "") => {
+    const r = document.createElement("div");
+    r.className = "trow";
+    r.innerHTML = `<input class="tk" list="tag-keys" placeholder="${t("tags.key")}" value="${esc(k)}" autocomplete="off" spellcheck="false">` +
+      `<input class="tv" placeholder="${t("tags.value")}" value="${esc(v)}" autocomplete="off">` +
+      `<button type="button" class="tdel" title="${t("tags.remove")}" aria-label="${t("tags.remove")}">×</button>`;
+    r.querySelector(".tdel").onclick = () => { r.remove(); fill(); };
+    r.querySelectorAll("input").forEach(i => i.addEventListener("input", fill));
+    rows.append(r);
+  };
+  const fromRows = () => Object.fromEntries([...rows.children]
+    .map(r => [r.querySelector(".tk").value.trim().toLowerCase(), r.querySelector(".tv").value.trim()]).filter(([k, v]) => k && v));
+  const lines = tags => Object.entries(tags).map(([k, v]) => `${k}=${v}`).join("\n");
+  const fromText = () => Object.fromEntries(text.value.split("\n").map(l => l.split("="))
+    .filter(p => p.length > 1).map(([k, ...v]) => [k.trim().toLowerCase(), v.join("=").trim()]).filter(([k, v]) => k && v));
+  box.setTags = tags => { rows.innerHTML = ""; Object.entries(tags || {}).forEach(([k, v]) => addRow(k, v)); fill(); text.value = lines(tags || {}); };
+  // as text, what was typed goes to the server as it is, one tag per line (a ";" belongs to the
+  // value, as in OSM): it says which line isn't a tag
+  box.getTags = () => text.hidden ? fromRows() : text.value + "\n";
+  mode.onclick = () => {
+    if (text.hidden) { text.value = lines(fromRows()); } else { box.setTags(fromText()); }
+    text.hidden = !text.hidden; rows.hidden = !text.hidden;
+    mode.textContent = text.hidden ? t("tags.as_text") : t("tags.as_list");
+  };
+  box.setTags(tags);
+  return box;
+}
+tagEditor($("s-tags"));
 const profileHint = s => Object.keys(s.tags || {}).length
   ? t("site.form.profiles.auto", { profiles: profileNames(s.tag_profiles).join(", ") || "–" }) : t("site.form.profiles.none");
 const checkedTypes = root => [...root.querySelectorAll('input[name="type"]:checked')].map(i => i.value);
@@ -1019,7 +1069,7 @@ function siteRow(s) {
       <div class="sedit-grid">
         <fieldset><legend>${t("site.form.general")}</legend>
           <label class="fld">${t("site.form.name")}<input type="text" name="name" placeholder="${esc(host)}" value="${esc(s.name || "")}"></label>
-          <label class="fld">${t("site.form.tags")}<input type="text" name="tags" placeholder="${t("site.form.tags.placeholder")}" value="${esc(tagText(s.tags))}"></label>
+          <div class="fld">${t("site.form.tags")}<div class="tagbox"></div></div>
           <label class="fld">${t("site.form.osm")}<input type="text" name="osm" placeholder="${t("site.form.osm.placeholder")}" value="${esc(s.osm || "")}"></label>
           <div class="hint">${t("site.form.osm.hint")}</div>
           <div class="fld">${t("site.form.profiles")}<div class="tpick">${typeChips("type", s.profiles)}</div></div>
@@ -1080,6 +1130,7 @@ function siteRow(s) {
 // three lists in tabs (the crawl list, suggested and excluded websites), each sorted by a column
 // and in pages; the filter works on all three. Page and sort survive the refreshes during a crawl.
 let lastSites = [], lastExcluded = [], lastSuggestions = [], lastDismissed = [], lastOsmImport = null, siteTab = "sites";
+let suggested = null;  // the suggestion the add form was filled from: {url, osm}
 const SIZE_KEY = { sites: "sitePageSize", sugg: "suggPageSize", dis: "disPageSize", ex: "exPageSize" };
 const LISTS = {
   sites: { page: 0, sort: "name", dir: 1 },
@@ -1146,7 +1197,7 @@ function suggRow(x) {
       ${name ? `<div class="vnote">${esc(x.host)}</div>` : ""}${osm}${notes}</div>
     <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
     <div class="c-num">${x.links}</div>
-    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}" data-name="${esc(name)}" data-scope="${esc(x.scope || "")}">${t("sugg.add")}</button>
+    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}" data-key="${esc(x.host)}" data-name="${esc(name)}" data-scope="${esc(x.scope || "")}">${t("sugg.add")}</button>
       <button class="sec" data-dismiss="${esc(x.host)}">${t("sugg.dismiss")}</button></div>
   </div>`;
 }
@@ -1229,6 +1280,12 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   list.querySelectorAll("[data-suggest]").forEach(b => b.onclick = () => {
     $("s-url").value = b.dataset.suggest; $("s-name").value = b.dataset.name || "";
     $("s-scope").value = b.dataset.scope || "";  // a page of a website: only it and what is under it
+    // what OpenStreetMap says it is: one place, its tags and object; several, the tags they share
+    const places = lastSuggestions.find(x => x.host === b.dataset.key)?.osm || [];
+    const shared = places.length ? Object.fromEntries(Object.entries(places[0].tags || {})
+      .filter(([k, v]) => places.every(p => p.tags?.[k] === v))) : {};
+    $("s-tags").setTags(shared);
+    suggested = places.length === 1 ? { url: b.dataset.suggest, osm: places[0].osm } : null;
     $("s-form").scrollIntoView({ behavior: "smooth", block: "start" }); $("s-name").focus();
     msg(t("sites.suggest_msg"), "");
   });
@@ -1280,6 +1337,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     on("edit", () => { editing = s.id; renderSites(sites, excluded, true); });
     on("cancel", () => { editing = null; renderSites(sites, excluded, true); });
     const f = el.querySelector(".sedit");
+    if (f) tagEditor(f.querySelector(".tagbox"), s.tags);
     let picked;  // undefined: location unchanged; null: no fixed spot; {lat, lon}: a pin
     if (s.address && !s.pinned && s.lat != null) {  // the address the crawl found on the website itself
       const set = el.querySelector(".c-set");
@@ -1304,7 +1362,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
       ev.preventDefault();
       const body = { name: f.name.value.trim(), max_pages: f.max_pages.value ? +f.max_pages.value : null,
                      scope: f.scope.value.trim() || null, local: f.kind.value === "local", profiles: checkedTypes(f),
-                     tags: f.tags.value, osm: f.osm.value.trim() || null };
+                     tags: f.querySelector(".tagbox").getTags(), osm: f.osm.value.trim() || null };
       if (picked !== undefined) Object.assign(body, picked || { lat: null, lon: null });  // only a changed location is sent
       const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/${encodeURIComponent(s.id)}`, {
         method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -1354,7 +1412,8 @@ $("s-form").addEventListener("submit", async ev => {
   const body = { url: $("s-url").value.trim(), name: $("s-name").value.trim(),
                  max_pages: $("s-max").value ? +$("s-max").value : null, scope: $("s-scope").value.trim() || null,
                  local: document.querySelector('input[name="s-kind"]:checked').value === "local",
-                 profiles: checkedTypes($("s-types")), tags: $("s-tags").value, crawl: true };
+                 profiles: checkedTypes($("s-types")), tags: $("s-tags").getTags(), crawl: true };
+  if (suggested && suggested.url === body.url) body.osm = suggested.osm;  // added from an OSM suggestion
   if (pin && body.local) Object.assign(body, pin);
   $("s-add").disabled = true;
   try {
@@ -1363,7 +1422,8 @@ $("s-form").addEventListener("submit", async ev => {
     const r = await res.json();
     if (!res.ok) { msg(errText(r), "err"); return; }
     msg(t("sites.added", { url: r.url, region: regionName(peers[region]) || region }), "ok");
-    ["s-url", "s-name", "s-tags", "s-max", "s-scope"].forEach(id => $(id).value = "");
+    ["s-url", "s-name", "s-max", "s-scope"].forEach(id => $(id).value = "");
+    $("s-tags").setTags({}); suggested = null;
     document.querySelector('input[name="s-kind"][value="local"]').checked = true; showKind();
     $("s-types").innerHTML = typeChips("type");
     setPin(null);

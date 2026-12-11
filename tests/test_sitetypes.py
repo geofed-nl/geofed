@@ -208,3 +208,14 @@ def test_discovery_keeps_the_osm_object_and_its_tags(monkeypatch: pytest.MonkeyP
     merged = merge_seeds([SiteSeed("https://tc.example/", tags={"club": "sport"}, osm="way/9"),
                           SiteSeed("https://tc.example/", tags={"leisure": "pitch"}, osm="node/1")])
     assert len(merged) == 1 and merged[0].osm == "way/9" and merged[0].tags == {"club": "sport", "leisure": "pitch"}
+
+
+def test_tags_one_per_line_keep_the_semicolons_of_their_values() -> None:
+    from geofed.sitetypes import clean_tags
+    assert clean_tags("amenity=doctors; healthcare=doctor") == {"amenity": "doctors", "healthcare": "doctor"}
+    # one per line (the tag editor's text): ";" separates values within a tag, as in OSM
+    assert clean_tags("amenity=restaurant\ncuisine=french;wine_bar\nopening_hours=Mo-Fr 09:00-17:00; Sa 10:00-12:00\n") == {
+        "amenity": "restaurant", "cuisine": "french;wine_bar", "opening_hours": "Mo-Fr 09:00-17:00; Sa 10:00-12:00"}
+    assert clean_tags("cuisine=french;wine_bar\n") == {"cuisine": "french;wine_bar"}
+    with pytest.raises(TypeError_):
+        clean_tags("amenity=restaurant\nkapotte regel\n")

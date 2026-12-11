@@ -23,7 +23,7 @@ import httpx
 
 from .crawler.discover import overpass_servers
 from .crawler.extract import normalize_url
-from .sitetypes import MAIN_KEYS
+from .sitetypes import valid_tags
 
 if TYPE_CHECKING:
     from .geo import Region
@@ -51,7 +51,7 @@ class Place(TypedDict):
     lat: float
     lon: float
     url: str                    # the website, normalised
-    tags: dict[str, str]        # the main tags: what the place is
+    tags: dict[str, str]        # its OSM tags, all of them (sitetypes.valid_tags), the main ones first
     opening_hours: str | None   # OSM's opening_hours, as written there
     contact: dict[str, str]     # phone, email, address
 
@@ -77,7 +77,7 @@ def place_of(el: dict[str, Any]) -> Place | None:
     if address := _address(t):
         contact["address"] = address
     return {"osm": f"{el['type']}/{el['id']}", "name": t.get("name", ""), "lat": round(float(lat), 6),
-            "lon": round(float(lon), 6), "url": url, "tags": {k: t[k] for k in MAIN_KEYS if k in t},
+            "lon": round(float(lon), 6), "url": url, "tags": valid_tags(t),
             "opening_hours": t.get("opening_hours") or None, "contact": contact}
 
 

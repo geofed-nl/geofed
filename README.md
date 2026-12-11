@@ -238,9 +238,14 @@ curl 'localhost:8004/search?kind=event&upcoming=true&sort=soonest'  # Vught only
 A website in the crawl list is described the way [OpenStreetMap](https://www.openstreetmap.org) describes the place:
 
 - **`osm`**: its OSM object, e.g. `node/123` (an openstreetmap.org link works too).
-- **`tags`**: its OSM tags, e.g. `amenity=doctors`, `healthcare=doctor` for a huisarts. The API takes them as an object or as text (`"amenity=doctors; healthcare=doctor"`).
+- **`tags`**: its OSM tags (at most 100), e.g. `amenity=doctors`, `healthcare=doctor` for a huisarts. The API takes them as an object or as text: one per line (a `;` then belongs to the value), or on one line separated by `;` (`"amenity=doctors; healthcare=doctor"`).
 
-Discovery through Overpass fills in both. In the crawl list, **Bewerken** sets them, and the OSM badge links to the object.
+Discovery through Overpass and the OSM import fill in both, with all of the object's tags, as in OSM. **Toevoegen…** on an OSM suggestion copies them into the add form: with one place, its tags and its object; with several, the tags they share.
+
+**Editing tags** (the add form and **Bewerken**) works like OpenStreetMap's editor:
+- **As a list:** a key and a value per row, with a delete button per row. An empty row at the end adds a tag.
+- **As text:** **Als tekst bewerken** shows one `key=value` per line. A `;` stays part of the value, as in OSM (`cuisine=french;wine_bar`).
+- **Badges:** they show the main tags, plus a "+N" badge listing the rest when you hover over it.
 
 How a website is crawled is its **crawl profile**. Without one set by hand, the profile follows from the tags. Search results carry both: `site_profiles` and `site_tags` in `/search`.
 

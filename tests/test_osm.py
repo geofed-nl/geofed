@@ -47,7 +47,11 @@ def test_a_place_is_read_from_its_osm_tags() -> None:
     assert p is not None
     assert p["osm"] == "node/1" and p["name"] == "Huisartsenpraktijk Vught"
     assert p["url"].startswith("https://www.huisarts-vught.example")
-    assert p["tags"] == {"amenity": "doctors", "healthcare": "doctor"}
+    # all its tags, as in OSM, the main ones first
+    assert list(p["tags"])[:2] == ["amenity", "healthcare"] and p["tags"]["opening_hours"] == "Mo-Fr 08:00-17:00"
+    assert p["tags"]["addr:street"] == "Markt" and p["tags"]["name"] == "Huisartsenpraktijk Vught"
+    odd = osm.place_of(element(9, IN, website="https://x.example/", **{"my key": "x", "note": "y" * 300, "shop": "bakery"}))
+    assert odd and odd["tags"] == {"shop": "bakery", "website": "https://x.example/"}  # what can't be kept: left out
     assert p["opening_hours"] == "Mo-Fr 08:00-17:00"
     assert p["contact"] == {"phone": "+31 73 123 4567", "address": "Markt 1, 5261 AA Vught"}
     lib = osm.place_of(ELEMENTS[1])
@@ -147,7 +151,8 @@ def test_an_import_attaches_places_to_the_list_and_suggests_the_rest(node: Node)
     assert (r["places"], r["websites"], r["outside"], r["sites"], r["suggested_new"], r["skipped"]) == (3, 3, 1, 1, 1, 1)
     s = sm.get(doc["id"])
     # one place and nothing set by hand: its object, tags and name, and its position (no pin)
-    assert s["osm"] == "node/1" and s["tags"] == {"amenity": "doctors", "healthcare": "doctor"}
+    assert s["osm"] == "node/1" and s["tags"]["amenity"] == "doctors" and s["tags"]["healthcare"] == "doctor"
+    assert s["tags"]["phone"] == "+31 73 123 4567"                     # all of the object's tags
     assert s["name"] == "Huisartsenpraktijk Vught" and (s["lat"], s["lon"]) == IN
     assert [p["osm"] for p in s["osm_places"]] == ["node/1"]
     assert sm.public(s)["contact"]["opening_hours"] == {"value": "Mo-Fr 08:00-17:00", "source": "osm"}
