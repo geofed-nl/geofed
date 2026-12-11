@@ -207,6 +207,8 @@
   "search.meta.slow.other": "{n} nodes antwoordden te laat",
   "search.spelling": "Inclusief resultaten voor {q}",
   "search.unreachable": "De zoeknode is niet bereikbaar.",
+  "settings.colors.own": "eigen kleur",
+  "settings.colors.theme": "van het thema",
   "settings.ua.placeholder": "bijv. geofed-crawler/0.1 (+https://www.vught.nl/zoeken; zoeken@vught.nl)",
   "settings.ua.source.config": "(uit de crawlconfiguratie: vul een website of e-mailadres in, zodat websitebeheerders weten wie crawlt)",
   "settings.ua.source.contact": "(uit de contactgegevens)",

@@ -144,13 +144,16 @@ def version_of(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()[:12]
 
 
-def page(pages: Pages, lang: str) -> str:
+def page(pages: Pages, lang: str, colors: str = "") -> str:
     """The page in a language (compiled from index.html, see i18n.py), with each asset's address
-    carrying its content hash. The assets are read on every request, so an edit shows without a
-    restart; the files are small."""
+    carrying its content hash, and the colours the operator set (settings.py), after the
+    stylesheet so they win over the theme's. The assets are read on every request, so an edit
+    shows without a restart; the files are small."""
     html = pages.get(lang)
     for name in ASSETS:
         html = html.replace(f'"/static/{name}"', f'"/static/{name}?v={version_of((STATIC / name).read_bytes())}"')
+    if colors:
+        html = html.replace("</head>", f'<style id="node-colors">{colors}</style>\n</head>', 1)
     return html
 
 
@@ -1042,7 +1045,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         """The page, in the language this visitor asked for (?lang=), chose before (cookie) or
         prefers (Accept-Language), else the node's own."""
         chosen = choose_lang(cfg.langs, lang, request.cookies.get(LANG_COOKIE), request.headers.get("accept-language"))
-        response = HTMLResponse(page(pages, chosen), headers={
+        response = HTMLResponse(page(pages, chosen, node.settings.colors_css()), headers={
             "Cache-Control": "no-cache", "Content-Language": chosen, "Vary": "Accept-Language, Cookie"})
         if lang and lang.lower() == chosen and len(cfg.langs) > 1:  # a choice: remembered
             response.set_cookie(LANG_COOKIE, chosen, max_age=365 * 24 * 3600, path="/", samesite="lax",

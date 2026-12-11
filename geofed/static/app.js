@@ -6,14 +6,6 @@ const t = (key, vars = {}) => (I18N[key] ?? key).replace(/\{(\w+)\}/g, (m, k) =>
 const tn = (key, n, vars = {}) => t(`${key}.${n === 1 ? "one" : "other"}`, { n, ...vars });
 // light, dark or the system's (theme.js); a stand-in that keeps the page working if it did not load
 const theme = window.geofedTheme ?? { choice: () => "system", isDark: () => true, set() {}, onChange() {} };
-// Each region gets one of six colours, in the order the page meets them. The page uses them as CSS
-// variables (--c0 to --c5 in app.css, so they follow the theme); the map, which cannot read those,
-// gets the same colours from PALETTE.
-const PALETTE = { dark: ["#5fd3a6", "#f2b25c", "#7aa7ff", "#e57ab4", "#c3e66d", "#ff8a65"],
-                  light: ["#11815b", "#b86e00", "#3566d1", "#bd3d86", "#5a8712", "#cf4f28"] };
-const colorOf = {}; let ci = 0;
-const colorIndex = id => colorOf[id] ??= ci++ % PALETTE.dark.length;
-const color = id => `var(--c${colorIndex(id)})`;
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
 const errText = r => typeof r?.detail === "string" ? r.detail
@@ -27,13 +19,26 @@ const decimal = s => String(s).replace(".", t("format.decimal"));
 // in the light theme. Other styles: liberty, bright, fiord. Search still works if MapLibre can't load
 // (offline, blocked CDN).
 const mapStyle = () => `https://tiles.openfreemap.org/styles/${theme.isDark() ? "dark" : "positron"}`;
-// the colours of what geofed draws on the map, per theme (the page's --bg and --accent)
-const mapColors = () => theme.isDark() ? { bg: "#0f1418", accent: "#5fd3a6" } : { bg: "#ffffff", accent: "#11815b" };
+// The colours of what geofed draws on the map: the page's --bg and --accent per theme, and the
+// regions' and the results' colours (--region, --hit: the theme's, or the ones the operator set).
+// The map cannot read CSS variables, so it reads them from hidden elements (app.css: #map-colors),
+// resolved for the theme that is showing.
+function mapColors() {
+  let probe = $("map-colors");
+  if (!probe) {
+    probe = document.createElement("div");
+    probe.id = "map-colors"; probe.innerHTML = '<i class="c-region"></i><i class="c-hit"></i>';
+    document.body.append(probe);
+  }
+  const css = sel => getComputedStyle(probe.querySelector(sel)).color;
+  return { ...(theme.isDark() ? { bg: "#0f1418", accent: "#5fd3a6" } : { bg: "#ffffff", accent: "#11815b" }),
+           region: css(".c-region"), hit: css(".c-hit") };
+}
 function mapPaint(m) {
-  const pal = ["at", ["get", "ci"], ["literal", PALETTE[theme.isDark() ? "dark" : "light"]]], { bg, accent } = mapColors();
+  const { bg, accent, region, hit } = mapColors();
   const set = (layer, prop, v) => { if (m.getLayer(layer)) m.setPaintProperty(layer, prop, v); };
-  set("region-fill", "fill-color", pal); set("region-line", "line-color", pal); set("region-line-down", "line-color", pal);
-  set("hit-circle", "circle-color", pal); set("hit-circle", "circle-stroke-color", bg);
+  set("region-fill", "fill-color", region); set("region-line", "line-color", region); set("region-line-down", "line-color", region);
+  set("hit-circle", "circle-color", hit); set("hit-circle", "circle-stroke-color", bg);
   set("edit-fill", "fill-color", accent); set("edit-line", "line-color", accent);
   set("edit-mid", "circle-color", bg); set("edit-mid", "circle-stroke-color", accent);
   set("edit-vert", "circle-color", accent); set("edit-vert", "circle-stroke-color", bg);
@@ -321,7 +326,6 @@ function showSelf(p) {
   const n = isCrawlNode(p.id) ? 0 : leavesUnder(p.id).length;
   here.title = n ? t("here.title.aggregator", { name: selfName }) : t("here.title.crawl", { name: selfName });
   crawlOnly = !n && isCrawlNode(p.id); statusNav();
-  here.style.setProperty("--rc", color(selfId));
   here.hidden = false;
   const online = leavesUnder(p.id).filter(id => peers[id]?.alive).length;
   $("tagline").textContent = n ? t("tagline.aggregator", { name: selfName, online, n }) : t("tagline.crawl", { name: selfName });
@@ -347,7 +351,7 @@ async function loadPeers() {
     for (const p of r.peers.sort((a, b) => a.id.localeCompare(b.id))) {
       p.region = outlines[p.id]?.v === p.region_v && outlines[p.id].region ? outlines[p.id].region
         : outlines[p.id]?.region || (p.bbox ? boxOf(p.bbox) : null);
-      peers[p.id] = p; color(p.id);
+      peers[p.id] = p;
     }
     // a crawl node is about itself only: no count of other regions under its map
     $("who").hidden = isCrawlNode(r.self);
@@ -358,7 +362,7 @@ async function loadPeers() {
       if (p.id === r.self && !nodeReady) continue;  // not set up: its "region" is the whole world
       for (const f of featuresOf(p.region))
         features.push({ type: "Feature", geometry: f.geometry,
-          properties: { id: p.id, alive: p.alive, doc_count: p.doc_count, ci: colorIndex(p.id), self: p.id === r.self } });
+          properties: { id: p.id, alive: p.alive, doc_count: p.doc_count, self: p.id === r.self } });
     }
     if (peers[r.self]) showSelf(peers[r.self]);
     fillRegionSelect(r.self);
@@ -442,7 +446,7 @@ function eventLine(h) {
 
 // the crawl node a result comes from, as a link to it with the same search (?q=…&type=…)
 function nodeLink(id) {
-  const name = `<span class="dot" style="background:${color(id)}"></span>${esc(regionName(peers[id]) || id)}`;
+  const name = `<span class="dot hit-dot"></span>${esc(regionName(peers[id]) || id)}`;
   const url = peers[id]?.url;
   if (!url || id === selfId) return `<span>${name}</span>`;
   return `<a class="node" href="${esc(url.replace(/\/$/, "") + "/" + location.search)}" title="${t("hit.node_link", { name: esc(regionName(peers[id]) || id) })}">${name}</a>`;
@@ -537,7 +541,7 @@ async function search(ev, frame = !!ev) {
     if (!h.location) return;
     const lngLat = [h.location.lon, h.location.lat];
     hitFeatures.push({ type: "Feature", geometry: { type: "Point", coordinates: lngLat },
-      properties: { idx: i, title: h.title, url: h.url || "", owner: h.owner, ci: colorIndex(h.owner) } });
+      properties: { idx: i, title: h.title, url: h.url || "", owner: h.owner } });
     const btn = list.querySelector(`button[data-i="${i}"]`);
     if (btn) btn.onclick = () => {
       map.flyTo({ center: lngLat, zoom: Math.max(map.getZoom(), 12) });
@@ -1354,6 +1358,38 @@ async function loadContact() {
 // ---------------------------------------------------------------- settings: the node's owner and its crawler
 const smsg = (text, cls) => { $("set-msg").textContent = text; $("set-msg").className = "meta " + cls; };
 const SET_FIELDS = ["name", "organisation", "email", "phone", "website"];
+// The map's colours: a colour field per setting. A colour field is never empty, so data-set says
+// whether the operator chose it; not chosen, the node uses the theme's (sent as "").
+const COLOR_FIELDS = { region_color: ["set-region-color", "region"], hit_color: ["set-hit-color", "hit"] };
+const toHex = rgb => "#" + (rgb.match(/\d+/g) || [0, 0, 0]).slice(0, 3).map(n => (+n).toString(16).padStart(2, "0")).join("");
+// the theme's colours: what the page shows without the operator's (<style id="node-colors">)
+function themeColors() {
+  const own = $("node-colors");
+  if (own) own.disabled = true;
+  try { return mapColors(); } finally { if (own) own.disabled = false; }
+}
+function colorField(id, chosen, value) {
+  $(id).dataset.set = chosen ? "1" : "";
+  if (value) $(id).value = value;
+  $(id + "-why").textContent = chosen ? t("settings.colors.own") : t("settings.colors.theme");
+}
+function showColors(s) {
+  const defaults = themeColors();
+  for (const [k, [id, which]] of Object.entries(COLOR_FIELDS)) colorField(id, !!s[k], s[k] || toHex(defaults[which]));
+}
+// the colours just saved: on this page at once, the map included
+function applyColors(s) {
+  let own = $("node-colors");
+  if (!own) { own = document.createElement("style"); own.id = "node-colors"; document.head.append(own); }
+  const decls = [["--region", s.region_color], ["--hit", s.hit_color]].filter(([, v]) => v).map(([k, v]) => `${k}:${v}`);
+  own.textContent = decls.length ? `:root{${decls.join(";")}}` : "";
+  for (const m of [map, lmMap]) if (m) mapPaint(m);
+}
+for (const [id] of Object.values(COLOR_FIELDS)) $(id).addEventListener("input", () => colorField(id, true));
+document.querySelectorAll("[data-color-reset]").forEach(b => b.addEventListener("click", () => {
+  const id = b.dataset.colorReset, which = Object.values(COLOR_FIELDS).find(([i]) => i === id)[1];
+  colorField(id, false, toHex(themeColors()[which]));
+}));
 function showSettings(s) {
   $("set-ua").placeholder = s.generated_user_agent || t("settings.ua.placeholder");
   $("set-ua-now").textContent = s.effective_user_agent;
@@ -1417,6 +1453,7 @@ async function loadSettings() {
     const s = await (await fetch("/settings")).json();
     SET_FIELDS.forEach(k => $("set-" + k).value = s[k] || "");
     $("set-ua").value = s.user_agent || "";
+    showColors(s);
     showSettings(s);
   } catch { smsg(t("error.unreachable"), "err"); }
 }
@@ -1424,6 +1461,7 @@ $("set-form").addEventListener("submit", async ev => {
   ev.preventDefault();
   const body = Object.fromEntries(SET_FIELDS.map(k => [k, $("set-" + k).value.trim()]));
   body.user_agent = $("set-ua").value.trim();
+  for (const [k, [id]] of Object.entries(COLOR_FIELDS)) body[k] = $(id).dataset.set ? $(id).value : "";
   $("set-save").disabled = true;
   try {
     const name = $("set-nodename").value.trim();
@@ -1437,6 +1475,7 @@ $("set-form").addEventListener("submit", async ev => {
     const r = await res.json();
     if (!res.ok) { smsg(errText(r), "err"); return; }
     showSettings(r);
+    applyColors(r); showColors(r);
     smsg(t("common.saved"), "ok");
   } catch { smsg(t("error.unreachable"), "err"); }
   finally { $("set-save").disabled = false; }
