@@ -478,10 +478,10 @@ async function search(ev, frame = !!ev) {
   document.title = `${q || label}${q && label ? " · " + label : ""} — geofed${selfName ? " " + selfName : ""}`;
   const params = new URLSearchParams({ q, k: q ? k : PAGE });
   if (type) params.set("kind", type);
-  // events: upcoming, soonest first. News: newest first when browsing, by relevance (with a
-  // freshness boost) when searching. All: relevance, with fresh news and near events boosted.
+  // events: upcoming, the next one first; news: the most recent first, also when searching (the
+  // words only choose which). All: relevance, with fresh news and near events boosted.
   if (type === "event") { params.set("upcoming", "true"); params.set("sort", "soonest"); }
-  if (type === "news" && !q) params.set("sort", "newest");
+  if (type === "news") params.set("sort", "newest");
   if (q && lastMiss && lastMiss.q !== q && Date.now() - lastMiss.t < FOLLOW_MS) params.set("prev", lastMiss.q);
   let res, r;
   try { res = await fetch("/search?" + params); r = await res.json(); }
