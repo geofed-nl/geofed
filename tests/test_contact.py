@@ -204,6 +204,14 @@ def test_the_operators_tags_fill_what_the_website_does_not_say(node: Node) -> No
     assert c["phone"] == {"value": "073 123 4567", "source": "tags"}
     assert c["opening_hours"]["source"] == "tags"
     assert place_card(node.sites.get(s["id"]))["contact"]["phone"] == "073 123 4567"
-    # not a business: its results don't carry the place
+    # a town hall is a place too: its results carry it, with what its tags say
     node.sites.doc_site["doc-1"] = s["id"]
-    assert node.sites.site_of_doc("doc-1") == {"site_tags": node.sites.get(s["id"])["tags"]}
+    assert node.sites.site_of_doc("doc-1")["site_place"]["contact"]["opening_hours"] == "Mo-Fr 09:00-12:00"
+    # a news site without a place, and a general website, don't
+    news = node.sites.add(SiteIn(url="nieuws.example", profiles=["news"], crawl=False))
+    general = node.sites.add(SiteIn(url="landelijk.example", local=False, tags="office=newspaper", crawl=False))
+    node.sites.doc_site.update({"doc-2": news["id"], "doc-3": general["id"]})
+    assert "site_place" not in node.sites.site_of_doc("doc-2") and "site_place" not in node.sites.site_of_doc("doc-3")
+    library = node.sites.add(SiteIn(url="bieb.example", osm="way/5", crawl=False))  # an OSM object, no tags yet
+    node.sites.doc_site["doc-4"] = library["id"]
+    assert node.sites.site_of_doc("doc-4")["site_place"]["osm"] == "way/5"
