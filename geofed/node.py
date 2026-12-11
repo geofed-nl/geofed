@@ -785,7 +785,7 @@ class Node:
             area_in=self._area_meets(q), explain=not two_phase)
         for h in hits:
             h["served_by"] = self.id
-            h["site_types"] = self.sites.types_of_doc(h.get("id", ""))  # overheid, nieuws, …
+            h.update(self.sites.site_of_doc(h.get("id", "")))  # site_profiles, site_tags (OSM)
             if not h.get("location"):
                 h["area"] = self.id  # about the node's whole region
         out: dict[str, Any] = {"hits": merge_hits(hits, q.sort, q.k if two_phase else q.k * OVERSAMPLE),

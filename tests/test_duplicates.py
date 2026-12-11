@@ -70,9 +70,9 @@ def node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Node:
 def test_a_website_listed_under_two_names_gives_each_event_once(node: Node) -> None:
     async def go() -> None:
         node.http = httpx.AsyncClient()
-        a = node.sites.add(SiteIn(url="visit.example", types=["evenementen"]))
+        a = node.sites.add(SiteIn(url="visit.example", profiles=["events"]))
         await node.sites.tasks[a["id"]]
-        b = node.sites.add(SiteIn(url="bezoek.example", types=["evenementen"]))
+        b = node.sites.add(SiteIn(url="bezoek.example", profiles=["events"]))
         await node.sites.tasks[b["id"]]
 
     asyncio.run(go())
@@ -112,9 +112,9 @@ def test_a_website_that_redirects_to_another_in_the_list_is_an_alias_and_not_ind
 
     async def go() -> tuple[dict[str, Any], dict[str, Any], str]:
         node.http = httpx.AsyncClient()
-        a = node.sites.add(SiteIn(url="visit.example", name="Visit", types=["evenementen"]))
+        a = node.sites.add(SiteIn(url="visit.example", name="Visit", profiles=["events"]))
         await node.sites.tasks[a["id"]]
-        b = node.sites.add(SiteIn(url="bezoek.example", types=["evenementen"], crawl=False))
+        b = node.sites.add(SiteIn(url="bezoek.example", profiles=["events"], crawl=False))
         # what an earlier crawl of it (before it was known as an alias) left attached to it
         held = node.sites.get(a["id"])["doc_ids"][0]
         node.sites._attach(node.sites.get(b["id"]), held)
@@ -161,7 +161,7 @@ def test_a_subdomain_with_its_own_entry_is_crawled(node: Node) -> None:
     async def go() -> dict[str, Any]:
         node.http = httpx.AsyncClient()
         node.sites.add(SiteIn(url="helvoirt.example", crawl=False))
-        k = node.sites.add(SiteIn(url="klender.helvoirt.example", types=["evenementen"]))
+        k = node.sites.add(SiteIn(url="klender.helvoirt.example", profiles=["events"]))
         await node.sites.tasks[k["id"]]
         return node.sites.get(k["id"])
 
@@ -174,7 +174,7 @@ def test_a_website_under_an_excluded_domain_says_why_it_is_not_crawled(node: Nod
         node.http = httpx.AsyncClient()
         h = node.sites.add(SiteIn(url="helvoirt.example", crawl=False))
         await node.sites.remove(h["id"])                     # excluded, with its subdomains
-        k = node.sites.add(SiteIn(url="klender.helvoirt.example", types=["evenementen"]))
+        k = node.sites.add(SiteIn(url="klender.helvoirt.example", profiles=["events"]))
         await node.sites.tasks[k["id"]]
         return node.sites.get(k["id"])
 

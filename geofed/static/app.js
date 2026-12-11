@@ -522,7 +522,7 @@ async function search(ev, frame = !!ev) {
       ${ev ? dateTile(h) : ""}
       ${c ? `<a class="crumb" href="${esc(h.url)}" target="_blank" rel="noopener" tabindex="-1">
                <span class="fav">${esc(c.host[0]?.toUpperCase() || "?")}</span>
-               <span class="cw"><span class="site">${esc(c.host)}${typeBadges(h.site_types)}</span><span class="path">${esc(c.path)}</span></span></a>` : ""}
+               <span class="cw"><span class="site">${esc(c.host)}${typeBadges(h.site_profiles || h.site_types)}</span><span class="path">${esc(c.path)}</span></span></a>` : ""}
       <h3>${title}</h3>
       ${ev ? `<div class="evmeta">${eventLine(h)}</div>` : ""}
       ${when}<div class="snip">${snippet(h.body, terms)}</div>
@@ -927,18 +927,34 @@ let editing = null;  // id of the entry whose edit form is open
 const sitePlace = s => s.pinned ? t("site.place.pin", { lat: s.lat.toFixed(4), lon: s.lon.toFixed(4) })
   : s.address && s.lat != null ? t("site.place.address", { address: s.address })
   : s.lat != null ? t("site.place.address_coords", { lat: s.lat.toFixed(4), lon: s.lon.toFixed(4) }) : t("loc.whole_area");
-// website types (sitetypes.py): they steer the crawl and are shown with every result
-const SITE_TYPES = {
-  overheid: [t("sitetype.overheid"), t("sitetype.overheid.help")],
-  bedrijf: [t("sitetype.bedrijf"), t("sitetype.bedrijf.help")],
-  vereniging: [t("sitetype.vereniging"), t("sitetype.vereniging.help")],
-  nieuws: [t("sitetype.nieuws"), t("sitetype.nieuws.help")],
-  evenementen: [t("sitetype.evenementen"), t("sitetype.evenementen.help")],
-  persoonlijk: [t("sitetype.persoonlijk"), t("sitetype.persoonlijk.help")],
+// crawl profiles (sitetypes.py): set by hand, else they follow from the site's OSM tags.
+// They steer the crawl and are shown with every result.
+const PROFILES = {
+  government: [t("profile.government"), t("profile.government.help")],
+  business: [t("profile.business"), t("profile.business.help")],
+  association: [t("profile.association"), t("profile.association.help")],
+  news: [t("profile.news"), t("profile.news.help")],
+  events: [t("profile.events"), t("profile.events.help")],
+  personal: [t("profile.personal"), t("profile.personal.help")],
 };
-const typeChips = (name, chosen = []) => Object.entries(SITE_TYPES).map(([k, [label, help]]) =>
+// results from nodes older than OSM tags: site_types, with Dutch keys
+const OLD_PROFILES = { overheid: "government", bedrijf: "business", vereniging: "association",
+                       nieuws: "news", evenementen: "events", persoonlijk: "personal" };
+const profilesOf = list => (list || []).map(p => OLD_PROFILES[p] || p);
+const profileNames = list => profilesOf(list).map(p => PROFILES[p]?.[0] || p);
+const typeChips = (name, chosen = []) => Object.entries(PROFILES).map(([k, [label, help]]) =>
   `<label class="tchip" title="${esc(help)}"><input type="checkbox" name="${name}" value="${k}" ${chosen.includes(k) ? "checked" : ""}>${label}</label>`).join("");
-const typeBadges = types => (types || []).map(t => `<span class="stype" title="${esc(SITE_TYPES[t]?.[1] || "")}">${esc(SITE_TYPES[t]?.[0] || t)}</span>`).join("");
+const typeBadges = types => profilesOf(types).map(p => `<span class="stype" title="${esc(PROFILES[p]?.[1] || "")}">${esc(PROFILES[p]?.[0] || p)}</span>`).join("");
+// OSM tags as text ("amenity=doctors; healthcare=doctor"), and as small badges linking to the OSM object
+const tagText = tags => Object.entries(tags || {}).map(([k, v]) => `${k}=${v}`).join("; ");
+const tagBadges = s => {
+  const tags = Object.entries(s.tags || {}).map(([k, v]) => `${k}=${v}`);
+  if (!tags.length && !s.osm) return "";
+  const badges = (tags.length ? tags : [s.osm]).map(x => `<span class="stype osm">${esc(x)}</span>`).join("");
+  return s.osm ? `<a class="osmlink" href="https://www.openstreetmap.org/${esc(s.osm)}" target="_blank" rel="noopener" title="${t("site.osm.title")}">${badges}</a>` : badges;
+};
+const profileHint = s => Object.keys(s.tags || {}).length
+  ? t("site.form.profiles.auto", { profiles: profileNames(s.tag_profiles).join(", ") || "–" }) : t("site.form.profiles.none");
 const checkedTypes = root => [...root.querySelectorAll('input[name="type"]:checked')].map(i => i.value);
 const everyNl = h => !h ? null : h <= 24 ? t("site.every.day") : h <= 24 * 7 ? t("site.every.week") : t("site.every.month");
 $("s-types").innerHTML = typeChips("type");
@@ -981,7 +997,11 @@ function siteRow(s) {
       <div class="sedit-grid">
         <fieldset><legend>${t("site.form.general")}</legend>
           <label class="fld">${t("site.form.name")}<input type="text" name="name" placeholder="${esc(host)}" value="${esc(s.name || "")}"></label>
-          <div class="fld">${t("site.form.types")}<div class="tpick">${typeChips("type", s.types)}</div></div>
+          <label class="fld">${t("site.form.tags")}<input type="text" name="tags" placeholder="${t("site.form.tags.placeholder")}" value="${esc(tagText(s.tags))}"></label>
+          <label class="fld">${t("site.form.osm")}<input type="text" name="osm" placeholder="${t("site.form.osm.placeholder")}" value="${esc(s.osm || "")}"></label>
+          <div class="hint">${t("site.form.osm.hint")}</div>
+          <div class="fld">${t("site.form.profiles")}<div class="tpick">${typeChips("type", s.profiles)}</div></div>
+          <div class="hint">${profileHint(s)}</div>
           <div class="row">
             <label class="fld">${t("site.form.max_pages")}<input type="number" name="max_pages" min="1" max="5000" placeholder="${t("site.form.max_pages.placeholder", { n: s.profile?.max_pages || 50 })}" value="${s.max_pages || ""}"></label>
             <label class="fld">${s.local === false ? t("site.form.scope.general") : t("site.form.scope.local")}<input type="text" name="scope" placeholder="${s.local === false ? t("site.form.scope.general.placeholder") : t("site.form.scope.local.placeholder")}" value="${esc(s.scope || "")}"></label>
@@ -1016,7 +1036,7 @@ function siteRow(s) {
   return `<div class="srow site" data-id="${esc(s.id)}">
     <div class="c-name"><div class="t" title="${esc(s.name || host)}">${esc(s.name || host)}</div>
       <div class="u"><a href="${esc(s.url)}" target="_blank" rel="noopener" title="${esc(s.url)}">${esc(host)}</a></div>
-      ${s.types?.length ? `<div>${typeBadges(s.types)}</div>` : ""}</div>
+      ${s.crawl_profiles?.length || s.osm || tagText(s.tags) ? `<div class="badges">${typeBadges(s.crawl_profiles)}${tagBadges(s)}</div>` : ""}</div>
     <div><span class="state ${esc(s.state)}">${esc(STATE_NL[s.state] || s.state)}</span></div>
     <div class="c-num" title="${t("site.pages.title")}">${pages}</div>
     <div class="c-when c-mute">${when && s.state !== "crawling" ? when : s.state === "crawling" ? t("site.when.crawling") : t("site.when.never")}</div>
@@ -1048,7 +1068,7 @@ for (const n in LISTS) LISTS[n].size = +(localStorage.getItem(SIZE_KEY[n]) || 10
 const SORT_KEYS = {
   sites: { name: s => (s.name || s.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), state: s => STATE_NL[s.state] || s.state,
            pages: s => s.doc_count || 0, crawled: s => s.last_crawl || 0,
-           settings: s => `${s.local === false ? 1 : 0} ${(s.types || []).join(",")}` },
+           settings: s => `${s.local === false ? 1 : 0} ${(s.crawl_profiles || []).join(",")}` },
   sugg: { host: x => x.host, from: x => (x.visitor ? 1e6 + 1e3 * x.visitor.times : 0) + x.from.length * 1e2 + Math.min(x.links, 99), links: x => x.links },
   dis: { host: x => x.host, from: x => x.from.length, links: x => x.links },
   ex: { name: e => (e.name || e.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), url: e => e.url, at: e => e.at || 0 },
@@ -1133,7 +1153,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   const q = $("s-filter").value.trim().toLowerCase();
   const match = text => !q || text.toLowerCase().includes(q);
   const lists = {
-    sites: sites.filter(s => match(`${s.name} ${s.url} ${(s.types || []).map(t => SITE_TYPES[t]?.[0] || t).join(" ")}`)),
+    sites: sites.filter(s => match(`${s.name} ${s.url} ${profileNames(s.crawl_profiles).join(" ")} ${tagText(s.tags)} ${s.osm || ""}`)),
     sugg: suggestions.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")}`)),
     dis: lastDismissed.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")}`)),
     ex: excluded.filter(e => match(`${e.name || ""} ${e.url}`)),
@@ -1239,7 +1259,8 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     if (f) f.onsubmit = async ev => {
       ev.preventDefault();
       const body = { name: f.name.value.trim(), max_pages: f.max_pages.value ? +f.max_pages.value : null,
-                     scope: f.scope.value.trim() || null, local: f.kind.value === "local", types: checkedTypes(f) };
+                     scope: f.scope.value.trim() || null, local: f.kind.value === "local", profiles: checkedTypes(f),
+                     tags: f.tags.value, osm: f.osm.value.trim() || null };
       if (picked !== undefined) Object.assign(body, picked || { lat: null, lon: null });  // only a changed location is sent
       const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/${encodeURIComponent(s.id)}`, {
         method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -1289,7 +1310,7 @@ $("s-form").addEventListener("submit", async ev => {
   const body = { url: $("s-url").value.trim(), name: $("s-name").value.trim(),
                  max_pages: $("s-max").value ? +$("s-max").value : null, scope: $("s-scope").value.trim() || null,
                  local: document.querySelector('input[name="s-kind"]:checked').value === "local",
-                 types: checkedTypes($("s-types")), crawl: true };
+                 profiles: checkedTypes($("s-types")), tags: $("s-tags").value, crawl: true };
   if (pin && body.local) Object.assign(body, pin);
   $("s-add").disabled = true;
   try {
@@ -1298,7 +1319,7 @@ $("s-form").addEventListener("submit", async ev => {
     const r = await res.json();
     if (!res.ok) { msg(errText(r), "err"); return; }
     msg(t("sites.added", { url: r.url, region: regionName(peers[region]) || region }), "ok");
-    ["s-url", "s-name", "s-max", "s-scope"].forEach(id => $(id).value = "");
+    ["s-url", "s-name", "s-tags", "s-max", "s-scope"].forEach(id => $(id).value = "");
     document.querySelector('input[name="s-kind"][value="local"]').checked = true; showKind();
     $("s-types").innerHTML = typeChips("type");
     setPin(null);

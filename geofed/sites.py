@@ -43,9 +43,9 @@ from urllib.parse import urlsplit
 from typing import TYPE_CHECKING, Any, Callable, cast
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
-from .sitetypes import TYPES, TypeError_, clean, profile
+from .sitetypes import TypeError_, clean, clean_osm, clean_tags, crawl_profiles, from_tags, profile
 from .crawler.lookup import candidates
 from .crawler.crawl import Crawler
 from .nodedb import NodeDB, dumps, imported
@@ -85,7 +85,12 @@ class SiteIn(BaseModel):
     max_pages: int | None = Field(default=None, ge=1, le=5000)
     scope: str | None = None   # only crawl paths under this prefix, e.g. /nieuws
     local: bool = True         # False: a general website (nos.nl): only articles about this region
-    types: list[str] = []      # overheid, bedrijf, vereniging, nieuws, evenementen, persoonlijk (sitetypes.py)
+    # what it is, as OpenStreetMap says (sitetypes.py): its object and tags ("amenity=doctors; …" too)
+    osm: str | None = None     # node/123, way/…, relation/… or its openstreetmap.org link
+    tags: dict[str, str] | str = {}
+    # crawl profiles set by hand: government, business, association, news, events, personal;
+    # none: they follow from the tags. "types" is the old name (Dutch keys are still read).
+    profiles: list[str] = Field(default=[], validation_alias=AliasChoices("profiles", "types"))
     crawl: bool = True         # start crawling right away
 
 
@@ -93,7 +98,9 @@ class SiteEdit(BaseModel):
     """Change an entry; fields left out stay as they are. lat/lon null: back to the centre."""
     name: str | None = None
     local: bool | None = None
-    types: list[str] | None = None
+    osm: str | None = None
+    tags: dict[str, str] | str | None = None
+    profiles: list[str] | None = Field(default=None, validation_alias=AliasChoices("profiles", "types"))
     max_pages: int | None = Field(default=None, ge=1, le=5000)
     scope: str | None = None
     lat: float | None = Field(default=None, ge=-90, le=90)
@@ -256,8 +263,18 @@ class SiteManager:
             self.db.flush()
             imported(self.path)
         elif self.path:
-            self._take(self.stored())
+            data = self.stored()
+            # entries from before OSM tags: converted by _take, then written once in the new shape
+            old = {x["id"] for x in data["sites"] if "types" in x}
+            old_excluded = any("types" in e for e in data["excluded"])
+            self._take(data)
             self._written = self._snapshot()
+            if old or old_excluded:
+                for sid in old:
+                    self._written["sites"].pop(sid, None)
+                if old_excluded:
+                    self._written["excluded"] = None
+                self._save()
 
     def _take(self, data: dict[str, Any]) -> None:
         """The list as stored (sites.json's shape) → this manager's state."""
@@ -267,13 +284,14 @@ class SiteManager:
         for s in sites:
             if s.get("state") in ("queued", "crawling"):
                 s["state"] = "interrupted"
+            _from_types(s)
             s.pop("source", None)
             s.setdefault("local", True)
             s.setdefault("host", host_of(s["url"]))
             self.sites[s["id"]] = s
             for d in s.get("doc_ids", []):
                 self.doc_site[d] = s["id"]
-        self.excluded = [{k: v for k, v in e.items() if k != "source"} for e in data.get("excluded", [])]
+        self.excluded = [_from_types({k: v for k, v in e.items() if k != "source"}) for e in data.get("excluded", [])]
         self.area_version = data.get("area_version", 0)
         self.suggestions = data.get("suggestions", {})
         self.dismissed = set(data.get("dismissed", []))
@@ -389,7 +407,9 @@ class SiteManager:
     def public(self, s: dict[str, Any]) -> dict[str, Any]:
         out = {k: v for k, v in s.items() if k not in ("doc_ids", "crawl_state")}
         out["doc_count"] = len(s.get("doc_ids", []))
-        out["types"] = s.get("types") or []
+        out["osm"], out["tags"], out["profiles"] = s.get("osm"), s.get("tags") or {}, s.get("profiles") or []
+        out["crawl_profiles"] = crawl_profiles(s)  # those set by hand, else from the tags
+        out["tag_profiles"] = from_tags(s.get("tags") or {})  # what the tags alone lead to
         p = self._profile(s)
         out["profile"] = {"max_pages": s.get("max_pages") or p["max_pages"], "max_depth": p["max_depth"],
                           "every_h": p["every_h"]}
@@ -450,13 +470,15 @@ class SiteManager:
 
     def _new_site(self, url: str, name: str = "", local: bool = True,
                   lat: float | None = None, lon: float | None = None, scope: str | None = None,
-                  max_pages: int | None = None, state: str = "new", types: list[str] | None = None) -> dict[str, Any]:
+                  max_pages: int | None = None, state: str = "new", profiles: list[str] | None = None,
+                  tags: dict[str, str] | None = None, osm: str | None = None) -> dict[str, Any]:
         # no position unless one is known: then the site is about the whole region
         pinned = lat is not None and lon is not None
         s: dict[str, Any] = {"id": uuid.uuid4().hex[:10], "url": url, "host": host_of(url), "name": name,
              "local": local, "lat": round(lat, 6) if lat is not None and lon is not None else None,
              "lon": round(lon, 6) if lat is not None and lon is not None else None,
-             "pinned": pinned, "max_pages": max_pages, "scope": scope, "types": types or [], "added": time.time(),
+             "pinned": pinned, "max_pages": max_pages, "scope": scope, "osm": osm, "tags": tags or {},
+             "profiles": profiles or [], "added": time.time(),
              "state": state, "last_crawl": None, "last_stats": None, "error": None, "doc_ids": []}
         self.sites[s["id"]] = s
         return s
@@ -504,7 +526,7 @@ class SiteManager:
                     continue
                 self._new_site(url, seed.get("name") or seed.get("note") or "", bool(seed.get("local", False)),
                                seed.get("lat"), seed.get("lon"), seed.get("scope"), seed.get("max_pages"),
-                               types=_types(seed.get("types")))
+                               **_described(seed))
             self.config_imported = True
         with self.node.index.reading():  # documents may be written from a worker thread
             orphans: list[dict[str, Any]] = [d.data for i, d in self.node.index.docs.items()
@@ -588,9 +610,9 @@ class SiteManager:
         self._check_pin(body.lat, body.lon)
         # adding a site overrides an earlier removal of it
         self.excluded = [e for e in self.excluded if e["host"] != host_of(url)]
-        types = self._types(body.types)
+        profiles, tags, osm = self._profiles(body.profiles), self._tags(body.tags), self._osm(body.osm)
         s = self._new_site(url, body.name.strip(), body.local, body.lat, body.lon,
-                           _scope(body.scope), body.max_pages, types=types)
+                           _scope(body.scope), body.max_pages, profiles=profiles, tags=tags, osm=osm)
         if self.alias_of(s):  # an address another entry is known to be reachable at: not indexed
             s["state"] = "alias"
         self._save()
@@ -622,8 +644,12 @@ class SiteManager:
             s["local"] = body.local
         if "max_pages" in given:
             s["max_pages"] = body.max_pages
-        if "types" in given and body.types is not None:
-            s["types"] = self._types(body.types)  # how it is crawled: from its next crawl on
+        if "profiles" in given and body.profiles is not None:
+            s["profiles"] = self._profiles(body.profiles)  # how it is crawled: from its next crawl on
+        if "tags" in given:
+            s["tags"] = self._tags(body.tags)
+        if "osm" in given:
+            s["osm"] = self._osm(body.osm)
         if "scope" in given:
             s["scope"] = _scope(body.scope)
         if given & {"lat", "lon"}:
@@ -663,7 +689,8 @@ class SiteManager:
         # (its settings are kept, so "Weer toestaan" can put it back as it was)
         self.excluded.append({"url": s["url"], "host": s["host"], "scope": s.get("scope"),
                               "name": s.get("name", ""), "local": s.get("local", True),
-                              "max_pages": s.get("max_pages"), "types": s.get("types") or [],
+                              "max_pages": s.get("max_pages"), "profiles": s.get("profiles") or [],
+                              "tags": s.get("tags") or {}, "osm": s.get("osm"),
                               "pin": [s["lat"], s["lon"]] if s.get("pinned") else None, "at": time.time()})
         del self.sites[site_id]
         await self.crawl_store.clear_async(site_id)
@@ -681,7 +708,7 @@ class SiteManager:
         if s is None:
             pin = e.get("pin") or [None, None]
             s = self._new_site(url, e.get("name", ""), e.get("local", True), pin[0], pin[1],
-                               e.get("scope"), e.get("max_pages"), types=_types(e.get("types")))
+                               e.get("scope"), e.get("max_pages"), **_described(e))
         self._save()
         return {"included": url, "site": self.public(s)}
 
@@ -696,14 +723,28 @@ class SiteManager:
         return {"forgotten": url}
 
     @staticmethod
-    def _types(types: Any) -> list[str]:
+    def _profiles(profiles: Any) -> list[str]:
         try:
-            return clean(types)
+            return clean(profiles)
+        except TypeError_ as exc:
+            raise SiteError(str(exc))
+
+    @staticmethod
+    def _tags(tags: Any) -> dict[str, str]:
+        try:
+            return clean_tags(tags)
+        except TypeError_ as exc:
+            raise SiteError(str(exc))
+
+    @staticmethod
+    def _osm(ref: str | None) -> str | None:
+        try:
+            return clean_osm(ref)
         except TypeError_ as exc:
             raise SiteError(str(exc))
 
     def _profile(self, s: dict[str, Any]) -> dict[str, Any]:
-        p = profile(s.get("types") or [], self.crawl_cfg)
+        p = profile(crawl_profiles(s), self.crawl_cfg)
         if not s.get("local", True) and not p["every_h"]:
             p["every_h"] = 24  # a general website: looked up daily (a sitemap and a feed, cheap)
         return p
@@ -843,13 +884,16 @@ class SiteManager:
         self._save()
         return {"undismissed": host}
 
-    def types_of_doc(self, doc_id: str) -> list[str]:
-        """The types of the website a document comes from (shown with search results)."""
+    def site_of_doc(self, doc_id: str) -> dict[str, Any]:
+        """What the website a document comes from is (shown with search results): its crawl
+        profiles and OSM tags."""
         sid = self.doc_site.get(doc_id)
         s = self.sites.get(sid) if sid is not None else None
-        return (s.get("types") or []) if s else []
+        if not s:
+            return {"site_profiles": [], "site_tags": {}}
+        return {"site_profiles": crawl_profiles(s), "site_tags": s.get("tags") or {}}
 
-    # ---- the schedule: a site with types is crawled again when its profile says so
+    # ---- the schedule: a site with a crawl profile is crawled again when it says so
     def due(self, now: float | None = None) -> list[str]:
         now = now or time.time()
         out: list[str] = []
@@ -923,7 +967,7 @@ class SiteManager:
                 cfg["crawl"]["user_agent"] = self.node.settings.user_agent()  # as the node's owner set it
             # local: pages default to the site's location; regional: only pages about the region
             # (a site with no known position has none: the crawler may find its address on the home page)
-            # its types decide how deep, how many pages, which links first and how often pages are revisited
+            # its crawl profiles decide how deep, how many pages, which links first and how often pages are revisited
             prof = self._profile(s)
             cfg["crawl"]["max_depth"] = prof["max_depth"]
             cfg["crawl"]["focus"] = prof["focus"]
@@ -1065,11 +1109,39 @@ class SiteManager:
                 await crawler.client.aclose()
 
 
-def _types(types: Any) -> list[str]:
+def _described(entry: dict[str, Any]) -> dict[str, Any]:
+    """What a stored or configured entry says the site is (profiles, tags, OSM object), leniently:
+    what isn't valid is left out."""
+    raw: Any = entry.get("profiles", entry.get("types"))
     try:
-        return clean(types)
+        profiles = clean(raw)
     except TypeError_:
-        return [t for t in cast("Iterable[str]", types or []) if t in TYPES]
+        profiles = clean([p for p in cast("Iterable[str]", raw or []) if _valid(clean, [p])])
+    try:
+        tags = clean_tags(entry.get("tags"))
+    except TypeError_:
+        tags = {}
+    osm = entry.get("osm")
+    return {"profiles": profiles, "tags": tags, "osm": osm if _valid(clean_osm, osm) else None}
+
+
+def _valid(check: Callable[[Any], object], value: Any) -> bool:
+    try:
+        check(value)
+        return True
+    except TypeError_:
+        return False
+
+
+def _from_types(entry: dict[str, Any]) -> dict[str, Any]:
+    """An entry stored before OSM tags (2026-12): its "types" (Dutch keys) become "profiles"."""
+    if "types" in entry:
+        entry.update(_described(entry))
+        del entry["types"]
+    entry.setdefault("profiles", [])
+    entry.setdefault("tags", {})
+    entry.setdefault("osm", None)
+    return entry
 
 
 def _scope(scope: str | None) -> str | None:

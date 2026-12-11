@@ -240,6 +240,9 @@ body.locked #s-tabs .manage { display:none !important }  /* visitors see the cra
 .tchip input { margin:0; accent-color:var(--accent) } .tchip:has(input:checked) { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 10%, transparent) }
 .stype { display:inline-block; font-size:10.5px; padding:0 6px; border-radius:999px; border:1px solid var(--line); color:var(--mute); margin-right:4px; white-space:nowrap; line-height:16px }
 .crumb .stype { margin-left:6px }
+.stype.osm { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:10px; max-width:100%; overflow:hidden; text-overflow:ellipsis; vertical-align:bottom }
+a.osmlink { text-decoration:none } a.osmlink:hover .stype { color:var(--ink); border-color:var(--line-strong) }
+.srow.site .c-name > div.badges { white-space:normal; line-height:20px }
 .kind { font-size:11px; color:var(--mute); margin-left:6px; font-weight:400 }
 .state.up { border-color:var(--ok-line); color:var(--accent) } .state.down, .state.loop { border-color:var(--bad-line); color:var(--bad) }
 .state.unknown { color:var(--mute) }

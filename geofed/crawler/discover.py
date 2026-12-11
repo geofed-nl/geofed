@@ -15,6 +15,7 @@ from typing import Any, cast
 import httpx
 
 from ..geo import Region
+from ..sitetypes import MAIN_KEYS
 from .extract import host_of, normalize_url
 
 # Public Overpass instances, tried in order. overpass-api.de blocks some networks outright (HTTP 406
@@ -37,7 +38,9 @@ class SiteSeed:
     local: bool = False         # located in the region → index all its pages
     scope: str | None = None    # only follow paths under this prefix
     max_pages: int | None = None
-    categories: list[str] = field(default_factory=list[str])
+    categories: list[str] = field(default_factory=list[str])  # "amenity=doctors": tags on its documents
+    osm: str | None = None      # its OpenStreetMap object, "node/123"
+    tags: dict[str, str] = field(default_factory=dict[str, str])  # what OSM says it is (sitetypes.MAIN_KEYS)
 
     @property
     def point(self) -> tuple[float, float] | None:
@@ -91,9 +94,11 @@ out center tags;"""
         url = cast(str, t.get("website") or t.get("contact:website") or t.get("url"))  # the query asks for one
         lat = el.get("lat", el.get("center", {}).get("lat"))
         lon = el.get("lon", el.get("center", {}).get("lon"))
-        cats = [f"{k}={t[k]}" for k in ("amenity", "shop", "tourism", "leisure", "office",
-                                        "craft", "healthcare", "historic", "sport") if k in t]
-        seeds.append(SiteSeed(url, t.get("name", ""), lat, lon, "osm", True, categories=cats))
+        main = {k: str(t[k]) for k in MAIN_KEYS if k in t}
+        seeds.append(SiteSeed(url, t.get("name", ""), lat, lon, "osm", True,
+                              categories=[f"{k}={v}" for k, v in main.items()],
+                              osm=f"{el['type']}/{el['id']}" if el.get("type") and el.get("id") else None,
+                              tags=main))
     return seeds
 
 
@@ -146,6 +151,8 @@ def merge_seeds(seeds: list[SiteSeed]) -> list[SiteSeed]:
             if o.lat is None and s.lat is not None:
                 o.lat, o.lon = s.lat, s.lon
             o.categories += [c for c in s.categories if c not in o.categories]
+            o.osm = o.osm or s.osm
+            o.tags = {**s.tags, **o.tags}
             o.name = o.name or s.name
     return list(out.values())
 
