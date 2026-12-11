@@ -52,7 +52,7 @@ import httpx
 from pydantic import AliasChoices, BaseModel, Field
 
 from .osm import contact_of_tags
-from .sitetypes import TypeError_, clean, clean_osm, clean_tags, crawl_profiles, from_tags, known, profile
+from .sitetypes import MAIN_KEYS, TypeError_, clean, clean_osm, clean_tags, crawl_profiles, from_tags, known, profile
 from .crawler.lookup import candidates
 from .crawler.crawl import Crawler
 from .nodedb import NodeDB, dumps, imported
@@ -995,13 +995,13 @@ class SiteManager:
 
     def site_of_doc(self, doc_id: str) -> dict[str, Any]:
         """What the website a document comes from is (shown with search results): its OSM tags,
-        and for a business the place itself (place_card)."""
+        and for a place (a business, a town hall, a library: is_place) the place itself (place_card)."""
         sid = self.doc_site.get(doc_id)
         s = self.sites.get(sid) if sid is not None else None
         if not s:
             return {"site_tags": {}}
         out: dict[str, Any] = {"site_tags": s.get("tags") or {}}
-        if "business" in crawl_profiles(s):  # shown as the place: contact details, opening hours
+        if is_place(s):  # shown as the place: contact details, opening hours
             out["site_place"] = place_card(s)
         return out
 
@@ -1356,8 +1356,16 @@ def contact_of(s: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def is_place(s: dict[str, Any]) -> bool:
+    """A local website that stands for a place someone can visit: its tags say what it is (a
+    town hall, a library, a bakery: sitetypes.MAIN_KEYS) or it has an OSM object. Not a general
+    website (nos.nl), nor a news site or agenda without a place."""
+    tags: dict[str, str] = s.get("tags") or {}
+    return s.get("local", True) is not False and (bool(s.get("osm")) or any(k in MAIN_KEYS for k in tags))
+
+
 def place_card(s: dict[str, Any]) -> dict[str, Any]:
-    """A business as a search result shows it: its name, website, OSM object, position and
+    """A place as a search result shows it: its name, website, OSM object, position and
     contact details with opening hours (contact_of: the website's own, its tags, OSM's)."""
     place = primary_place(s) or {}
     card: dict[str, Any] = {"name": s.get("name") or place.get("name") or s["host"], "url": s["url"],
