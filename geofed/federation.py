@@ -25,10 +25,11 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from .geo import BBox, Region
 
@@ -65,6 +66,9 @@ class Peer:
     # a crawl node's index version: (when it started, in ms; writes since). It only goes up, also
     # over a restart; (0, 0) = not known. Result caches use it (see Node.search)
     index_v: tuple[int, int] = (0, 0)
+    # the colours its operator set for its region and its results on the map ({"region": "#rrggbb",
+    # "hit": …}, either may be missing: the theme's): an aggregator draws each region in its own
+    colors: dict[str, str] = field(default_factory=dict[str, str])
 
     def newer_index(self, v: Iterable[int] | None) -> bool:
         """Take an index version from gossip or a push, if it is newer than the one known."""
@@ -107,7 +111,7 @@ class Peer:
                 "extent": self.extent.to_list() if self.extent else None,
                 "children": self.children, "role": self.role, "parent": self.parent,
                 "name": self.name, "region_v": self.region_v, "bbox": self.region.bbox.to_list(),
-                "index_v": list(self.index_v)}
+                "index_v": list(self.index_v), "colors": self.colors}
 
     def to_dict(self) -> dict[str, Any]:
         return {**self.to_digest(), "region": self.region.geojson}
@@ -115,6 +119,18 @@ class Peer:
     def covers(self, b: BBox) -> bool:
         """Could this peer (or the regions below it) hold documents inside b?"""
         return self.region.intersects_bbox(b) or bool(self.extent and self.extent.intersects(b))
+
+
+COLOR = re.compile(r"^#[0-9a-f]{6}$")
+
+
+def peer_colors(raw: Any) -> dict[str, str]:
+    """A peer's colours as gossip says them: only "region" and "hit", only as #rrggbb (they go
+    into the page's map and styles)."""
+    if not isinstance(raw, dict):
+        return {}
+    given = cast("dict[str, Any]", raw)
+    return {k: v.lower() for k in ("region", "hit") if isinstance(v := given.get(k), str) and COLOR.match(v.lower())}
 
 
 def region_version(geojson: dict[str, Any] | None) -> str:
@@ -176,6 +192,7 @@ class Registry:
             p.role = role_of(e.get("role"), bool(p.children))
             p.parent = e.get("parent") or ""
             p.newer_index(e.get("index_v"))
+            p.colors = peer_colors(e.get("colors"))
 
     def is_alive(self, p: Peer) -> bool:
         return p.id == self.me.id or time.monotonic() - p.updated_at < self.fail_after

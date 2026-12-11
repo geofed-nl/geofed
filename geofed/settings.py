@@ -60,6 +60,10 @@ class NodeSettings:
     def contact(self) -> dict[str, str]:
         return {k: self.values[k] for k in FIELDS if k not in ("user_agent", *COLOR_VARS)}
 
+    def colors(self) -> dict[str, str]:
+        """The colours set, as this node tells the federation: {"region": …, "hit": …}."""
+        return {var.lstrip("-"): self.values[k] for k, var in COLOR_VARS.items() if self.values[k]}
+
     def colors_css(self) -> str:
         """The colours set by the operator, as CSS for the page ("" for none: the theme's)."""
         decls = ";".join(f"{var}:{self.values[k]}" for k, var in COLOR_VARS.items() if self.values[k])

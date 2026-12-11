@@ -37,8 +37,10 @@ function mapColors() {
 function mapPaint(m) {
   const { bg, accent, region, hit } = mapColors();
   const set = (layer, prop, v) => { if (m.getLayer(layer)) m.setPaintProperty(layer, prop, v); };
-  set("region-fill", "fill-color", region); set("region-line", "line-color", region); set("region-line-down", "line-color", region);
-  set("hit-circle", "circle-color", hit); set("hit-circle", "circle-stroke-color", bg);
+  // each region and its results in the colours its own node set (gossip: colors), else this page's
+  const own = fallback => ["to-color", ["coalesce", ["get", "color"], fallback]];
+  set("region-fill", "fill-color", own(region)); set("region-line", "line-color", own(region)); set("region-line-down", "line-color", own(region));
+  set("hit-circle", "circle-color", own(hit)); set("hit-circle", "circle-stroke-color", bg);
   set("edit-fill", "fill-color", accent); set("edit-line", "line-color", accent);
   set("edit-mid", "circle-color", bg); set("edit-mid", "circle-stroke-color", accent);
   set("edit-vert", "circle-color", accent); set("edit-vert", "circle-stroke-color", bg);
@@ -98,7 +100,7 @@ if (HAS_MAP) {
       for (const f of e.features) {
         const p = f.properties; if (seen.has(p.id)) continue; seen.add(p.id);
         const info = { name: esc(regionName(peers[p.id])), state: p.alive ? t("map.tip.online") : t("map.tip.offline"), docs: p.doc_count };
-        lines.push(`<span class="dot" style="background:var(--c${p.ci})"></span>` + (isCrawlNode(p.id) ? t("map.tip.crawl", info)
+        lines.push(`<span class="dot" style="background:${nodeColor(p.id, "region") || "var(--region)"}"></span>` + (isCrawlNode(p.id) ? t("map.tip.crawl", info)
           : t("map.tip.aggregator", { ...info, nodes: leavesUnder(p.id).length })));
       }
       tip.setLngLat(e.lngLat).setHTML(lines.join("<br>")).addTo(map);
@@ -362,7 +364,7 @@ async function loadPeers() {
       if (p.id === r.self && !nodeReady) continue;  // not set up: its "region" is the whole world
       for (const f of featuresOf(p.region))
         features.push({ type: "Feature", geometry: f.geometry,
-          properties: { id: p.id, alive: p.alive, doc_count: p.doc_count, self: p.id === r.self } });
+          properties: { id: p.id, alive: p.alive, doc_count: p.doc_count, self: p.id === r.self, color: nodeColor(p.id, "region") } });
     }
     if (peers[r.self]) showSelf(peers[r.self]);
     fillRegionSelect(r.self);
@@ -445,8 +447,11 @@ function eventLine(h) {
 }
 
 // the crawl node a result comes from, as a link to it with the same search (?q=…&type=…)
+// the colour a node set for its region or its results (gossip: colors), or null: this page's
+const nodeColor = (id, which) => { const c = peers[id]?.colors?.[which]; return /^#[0-9a-f]{6}$/i.test(c || "") ? c : null; };
 function nodeLink(id) {
-  const name = `<span class="dot hit-dot"></span>${esc(regionName(peers[id]) || id)}`;
+  const c = nodeColor(id, "hit");
+  const name = `<span class="dot hit-dot"${c ? ` style="background:${c}"` : ""}></span>${esc(regionName(peers[id]) || id)}`;
   const url = peers[id]?.url;
   if (!url || id === selfId) return `<span>${name}</span>`;
   return `<a class="node" href="${esc(url.replace(/\/$/, "") + "/" + location.search)}" title="${t("hit.node_link", { name: esc(regionName(peers[id]) || id) })}">${name}</a>`;
@@ -551,7 +556,7 @@ async function search(ev, frame = !!ev) {
     if (!h.location) return;
     const lngLat = [h.location.lon, h.location.lat];
     hitFeatures.push({ type: "Feature", geometry: { type: "Point", coordinates: lngLat },
-      properties: { idx: i, title: h.title, url: h.url || "", owner: h.owner } });
+      properties: { idx: i, title: h.title, url: h.url || "", owner: h.owner, color: nodeColor(h.owner, "hit") } });
     const btn = list.querySelector(`button[data-i="${i}"]`);
     if (btn) btn.onclick = () => {
       map.flyTo({ center: lngLat, zoom: Math.max(map.getZoom(), 12) });
