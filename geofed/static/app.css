@@ -301,3 +301,16 @@ html.dark .maplibregl-ctrl-attrib-button { filter:invert(1) }
 .tagedit .trow:last-child .tdel { visibility:hidden }   /* the empty row for a new tag */
 .tagedit .tmode { justify-self:start; font-size:12px; padding:3px 9px }
 .stype.osm.more { cursor:help } .stype.kind { color:var(--ink) } .stype.crawl { border-style:dashed } .changed { color:var(--warn) }
+/* a business as a search result: the place, its contact details and opening hours */
+.hit.biz { border:1px solid var(--line); border-radius:10px; padding:12px 14px }
+.place h3 { margin:0 0 8px; display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px }
+.place h3 .stype { margin:0 }
+.pgrid { display:grid; grid-template-columns:max-content minmax(0, 1fr); gap:4px 14px; font-size:13.5px }
+.pgrid .pk { color:var(--mute) } .pgrid .pv { min-width:0; overflow-wrap:anywhere } .pgrid a { color:var(--link) }
+.ph summary { cursor:pointer } .ph .open { color:var(--accent); font-weight:600 } .ph .shut { color:var(--bad); font-weight:600 }
+.ph table { border-collapse:collapse; margin:4px 0 2px; font-size:13px } .ph td { padding:1px 14px 1px 0 }
+.ph tr.today td { font-weight:600 } .ph td:first-child { text-transform:capitalize }
+.pextra { margin-top:8px } .pextra .stype { color:var(--ink) }
+.posm { display:inline-block; margin-top:6px; font-size:12px; color:var(--mute) }
+.hit.biz .found { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); font-size:14px }
+.hit.biz .found a { color:var(--link) }

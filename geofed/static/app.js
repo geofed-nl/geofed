@@ -516,12 +516,26 @@ async function search(ev, frame = !!ev) {
     list.innerHTML = `<div class="empty"><p>${t(`search.empty.${what}${q ? "_q" : ""}`, { q: esc(q) })}</p>` +
       `<p>${t("search.empty.hint")}</p>` +
       (q && isCrawlNode(selfId) ? `<p>${t("search.empty.propose", { link: `<a href="/?view=sites#voorstellen" class="to-propose">${t("search.empty.propose_link")}</a>` })}</p>` : "") + `</div>`;
-  } else list.innerHTML = r.hits.map((h, i) => {
+  } else {
+  const cards = new Set();  // a business is shown as the place once, with its first result
+  list.innerHTML = r.hits.map((h, i) => {
     const c = h.url ? crumb(h.url) : null;
     const title = h.url ? `<a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(h.title)}</a>` : `<span class="nolink">${esc(h.title)}</span>`;
     const ev = h.kind === "event" && h.date;
     const when = h.kind === "news" && h.date
       ? `<div class="when"><span class="badge">${t("hit.news")}</span><span>${esc(fmtDate(h.date))}</span><span class="ago">${esc(ago(h.date))}</span></div>` : "";
+    const hmeta = `<div class="hmeta" title="${t("hit.meta", { score: h.score.toFixed(3), node: esc(h.served_by) })}">
+        ${nodeLink(h.owner)}
+        ${!h.location ? `<span title="${t("hit.whole_area.title")}">${t("hit.whole_area")}</span>` : ""}
+        ${h.distance_km != null ? `<span>${t("hit.distance", { km: decimal(h.distance_km) })}</span>` : ""}
+        ${h.location && HAS_MAP ? `<button class="onmap" data-i="${i}">${t("hit.show_on_map")}</button>` : ""}
+      </div>`;
+    if (h.site_place && !ev && h.kind !== "news" && !cards.has(h.site_place.url)) {
+      cards.add(h.site_place.url);
+      return `<div class="hit biz" id="hit-${i}">${placeCard(h)}
+        <div class="found"><span class="f">${t("place.found_on")}</span> ${title}</div>
+        <div class="snip">${snippet(h.body, terms)}</div>${hmeta}</div>`;
+    }
     return `<div class="hit${ev ? " event" : ""}" id="hit-${i}">
       ${ev ? dateTile(h) : ""}
       ${c ? `<a class="crumb" href="${esc(h.url)}" target="_blank" rel="noopener" tabindex="-1">
@@ -530,13 +544,9 @@ async function search(ev, frame = !!ev) {
       <h3>${title}</h3>
       ${ev ? `<div class="evmeta">${eventLine(h)}</div>` : ""}
       ${when}<div class="snip">${snippet(h.body, terms)}</div>
-      <div class="hmeta" title="${t("hit.meta", { score: h.score.toFixed(3), node: esc(h.served_by) })}">
-        ${nodeLink(h.owner)}
-        ${!h.location ? `<span title="${t("hit.whole_area.title")}">${t("hit.whole_area")}</span>` : ""}
-        ${h.distance_km != null ? `<span>${t("hit.distance", { km: decimal(h.distance_km) })}</span>` : ""}
-        ${h.location && HAS_MAP ? `<button class="onmap" data-i="${i}">${t("hit.show_on_map")}</button>` : ""}
-      </div></div>`;
+      ${hmeta}</div>`;
   }).join("");
+  }
   r.hits.forEach((h, i) => {
     if (!h.location) return;
     const lngLat = [h.location.lon, h.location.lat];
@@ -955,6 +965,102 @@ function osmKinds(tags) {
 }
 const kindNames = tags => osmKinds(tags).map(x => x.name).join(" ");
 const kindBadges = tags => osmKinds(tags).map(x => `<span class="stype kind" title="${esc(x.tag)}">${esc(x.name)}</span>`).join("");
+// A business as a search result: the place itself, with its contact details and opening hours
+// (the website's own, the tags the operator set, OpenStreetMap's: sites.place_card) and what its
+// tags say about it (a terrace, wheelchair access, its cuisine).
+const OH_DAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+const OH_DAY = "(?:Mo|Tu|We|Th|Fr|Sa|Su)";
+const OH_RULE = new RegExp(`^(${OH_DAY}(?:-${OH_DAY})?(?:,${OH_DAY}(?:-${OH_DAY})?)*)?\\s*(.*)$`);
+// OSM's opening_hours → per weekday (0: Monday) the times it is open, in minutes since midnight.
+// null when it says more than this reads (holidays, months, weeks): the text is shown as it is.
+function openingHours(text) {
+  if (!text?.trim()) return null;
+  if (text.trim() === "24/7") return OH_DAYS.map(() => [[0, 1440]]);
+  const week = OH_DAYS.map(() => []);
+  // "Mo-Fr 08:00-17:00, Sa 10:00-12:00": a comma before days often means a new rule
+  for (const raw of text.replace(new RegExp(`,\\s*(?=${OH_DAY}\\b|PH\\b)`, "g"), ";").split(";")) {
+    const rule = raw.trim();
+    if (!rule || /^(PH|SH)\b/.test(rule)) continue;  // public and school holidays: not shown
+    const m = rule.match(OH_RULE);
+    if (!m || !m[2]) return null;
+    const days = [];
+    for (const part of (m[1] || "Mo-Su").split(",")) {
+      const [a, b] = part.split("-").map(d => OH_DAYS.indexOf(d));
+      for (let d = a; ; d = (d + 1) % 7) { days.push(d); if (d === (b ?? a)) break; }  // Sa-Mo wraps
+    }
+    const spans = [];
+    if (!/^(off|closed)$/i.test(m[2].trim())) for (const span of m[2].split(",")) {
+      const x = span.trim().match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+      if (!x) return null;
+      const from = +x[1] * 60 + +x[2];
+      let to = +x[3] * 60 + +x[4];
+      if (to <= from) to += 1440;  // open past midnight
+      spans.push([from, to]);
+    }
+    for (const d of days) week[d] = spans.slice().sort((p, q) => p[0] - q[0]);  // a later rule replaces its days, as in OSM
+  }
+  return week;
+}
+const hhmm = min => `${String(Math.floor(min / 60) % 24).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+const dayName = d => new Date(2024, 0, 1 + d).toLocaleDateString(LOCALE, { weekday: "long" });  // 1 Jan 2024: a Monday
+// open now? Until when; or when it opens next
+function openStatus(week, now = new Date()) {
+  const d = (now.getDay() + 6) % 7, m = now.getHours() * 60 + now.getMinutes();
+  for (const [a, b] of week[d]) if (m >= a && m < b)
+    return { open: true, text: b === 1440 && week[(d + 1) % 7][0]?.[0] === 0 ? t("place.open") : t("place.open_until", { time: hhmm(b) }) };
+  for (const [, b] of week[(d + 6) % 7]) if (b > 1440 && m < b - 1440) return { open: true, text: t("place.open_until", { time: hhmm(b) }) };
+  for (let i = 0; i < 7; i++) {
+    const next = week[(d + i) % 7].find(([a]) => i > 0 || a > m);
+    if (next) return { open: false, text: i === 0 ? t("place.opens_today", { time: hhmm(next[0]) })
+      : i === 1 ? t("place.opens_tomorrow", { time: hhmm(next[0]) }) : t("place.opens_day", { day: dayName((d + i) % 7), time: hhmm(next[0]) }) };
+  }
+  return { open: false, text: t("place.closed") };
+}
+function hoursBlock(text) {
+  const week = openingHours(text);
+  if (!week) return `<div class="ph-raw">${esc(text)}</div>`;  // as OSM writes it
+  const today = (new Date().getDay() + 6) % 7, st = openStatus(week);
+  const rows = week.map((spans, d) => `<tr${d === today ? ' class="today"' : ""}><td>${esc(dayName(d))}</td>
+    <td>${spans.length ? spans.map(([a, b]) => a === 0 && b === 1440 ? t("place.all_day") : `${hhmm(a)}–${hhmm(b)}`).join(", ") : t("place.closed_day")}</td></tr>`).join("");
+  return `<details class="ph"><summary><span class="${st.open ? "open" : "shut"}">${esc(st.text)}</span></summary>
+    <table>${rows}</table></details>`;
+}
+// what the tags say about the place, besides what it is
+const PLACE_EXTRAS = [
+  ["wheelchair", { yes: t("place.wheelchair.yes"), limited: t("place.wheelchair.limited"), no: t("place.wheelchair.no") }],
+  ["outdoor_seating", { yes: t("place.outdoor_seating") }],
+  ["takeaway", { yes: t("place.takeaway"), only: t("place.takeaway.only") }],
+  ["delivery", { yes: t("place.delivery") }],
+  ["reservation", { yes: t("place.reservation.yes"), recommended: t("place.reservation.yes"), required: t("place.reservation.required") }],
+  ["diet:vegetarian", { yes: t("place.vegetarian"), only: t("place.vegetarian.only") }],
+  ["diet:vegan", { yes: t("place.vegan"), only: t("place.vegan.only") }],
+  ["diet:gluten_free", { yes: t("place.gluten_free") }],
+  ["internet_access", { wlan: t("place.wifi"), yes: t("place.wifi") }],
+];
+function placeExtras(tags = {}) {
+  const out = [];
+  if (tags.cuisine) out.push(t("place.cuisine", { cuisine: tags.cuisine.split(";").map(v => v.trim()).filter(Boolean)
+    .map(v => OSM_NAMES[`cuisine=${v}`] || v.replace(/_/g, " ")).join(", ") }));
+  for (const [k, says] of PLACE_EXTRAS) if (says[tags[k]]) out.push(says[tags[k]]);
+  return out;
+}
+function placeCard(h) {
+  const p = h.site_place, c = p.contact || {}, host = p.url.replace(/^https?:\/\//, "").replace(/\/$/, "");
+  const rows = [
+    c.address && [t("site.contact.address"), esc(c.address)],
+    c.phone && [t("site.contact.phone"), `<a href="tel:${esc(c.phone.replace(/[^\d+]/g, ""))}">${esc(c.phone)}</a>`],
+    c.email && [t("site.contact.email"), `<a href="mailto:${esc(c.email)}">${esc(c.email)}</a>`],
+    [t("place.website"), `<a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(host)}</a>`],
+    c.opening_hours && [t("site.contact.opening_hours"), hoursBlock(c.opening_hours)],
+  ].filter(Boolean).map(([k, v]) => `<div class="pk">${k}</div><div class="pv">${v}</div>`).join("");
+  const extras = placeExtras(h.site_tags);
+  return `<div class="place">
+    <h3><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.name)}</a>${kindBadges(h.site_tags)}</h3>
+    <div class="pgrid">${rows}</div>
+    ${extras.length ? `<div class="pextra">${extras.map(x => `<span class="stype">${esc(x)}</span>`).join("")}</div>` : ""}
+    ${p.osm ? `<a class="posm" href="https://www.openstreetmap.org/${esc(p.osm)}" target="_blank" rel="noopener">${t("place.on_osm")}</a>` : ""}
+  </div>`;
+}
 // what the place is, in words, for everyone; the raw tags for the operator (the rest as "+12", listed when hovered)
 const tagBadges = s => {
   const all = Object.entries(s.tags || {}).map(([k, v]) => `${k}=${v}`);
@@ -982,7 +1088,7 @@ function contactBlock(s) {
   const rows = Object.keys(label).filter(f => s.contact?.[f]).map(f => {
     const c = s.contact[f];
     return `<div class="crow"><span class="ck">${label[f]}</span><span>${esc(c.value)}
-      <span class="f">${c.source === "crawl" ? t("site.contact.crawl") : t("site.contact.osm")}</span>
+      <span class="f">${c.source === "crawl" ? t("site.contact.crawl") : c.source === "tags" ? t("site.contact.tags") : t("site.contact.osm")}</span>
       ${c.changed ? `<div class="f changed">${t("site.contact.changed", { when: shortDate(c.changed), was: esc(c.was) })}</div>` : ""}
       ${c.osm ? `<div class="f">${t("site.contact.differs", { value: esc(c.osm) })}</div>` : ""}</span></div>`;
   }).join("");

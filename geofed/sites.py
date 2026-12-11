@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING, Any, Callable, cast
 import httpx
 from pydantic import AliasChoices, BaseModel, Field
 
+from .osm import contact_of_tags
 from .sitetypes import TypeError_, clean, clean_osm, clean_tags, crawl_profiles, from_tags, known, profile
 from .crawler.lookup import candidates
 from .crawler.crawl import Crawler
@@ -993,13 +994,16 @@ class SiteManager:
         return {"undismissed": host}
 
     def site_of_doc(self, doc_id: str) -> dict[str, Any]:
-        """What the website a document comes from is (shown with search results): its crawl
-        profiles and OSM tags."""
+        """What the website a document comes from is (shown with search results): its OSM tags,
+        and for a business the place itself (place_card)."""
         sid = self.doc_site.get(doc_id)
         s = self.sites.get(sid) if sid is not None else None
         if not s:
             return {"site_tags": {}}
-        return {"site_tags": s.get("tags") or {}}
+        out: dict[str, Any] = {"site_tags": s.get("tags") or {}}
+        if "business" in crawl_profiles(s):  # shown as the place: contact details, opening hours
+            out["site_place"] = place_card(s)
+        return out
 
     # ---- the schedule: a site with a crawl profile is crawled again when it says so
     def due(self, now: float | None = None) -> list[str]:
@@ -1329,12 +1333,14 @@ def same(field: str, a: object, b: object) -> bool:
 
 
 def contact_of(s: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Contact details and opening hours, per field: {"value", "source": "crawl" or "osm"},
-    and "osm" with OpenStreetMap's value where it differs from the crawl's. The crawl (what
-    the website itself says) wins; OpenStreetMap fills the gaps."""
+    """Contact details and opening hours, per field: {"value", "source": "crawl", "tags" or
+    "osm"}, and "osm" with OpenStreetMap's value where it differs from the crawl's. The crawl
+    (what the website itself says) wins; then the entry's own tags (set by the operator, or
+    copied from OSM when it was added); OpenStreetMap's place fills the gaps."""
     crawled: dict[str, Any] = {**(s.get("crawled") or {}), **({"address": s["address"]} if s.get("address") else {})}
     place = primary_place(s)
     osm: dict[str, Any] = {**place.get("contact", {}), "opening_hours": place.get("opening_hours")} if place else {}
+    tagged = contact_of_tags(s.get("tags") or {})
     out: dict[str, dict[str, Any]] = {}
     for f in CONTACT_FIELDS:
         c, o = crawled.get(f), osm.get(f)
@@ -1343,6 +1349,20 @@ def contact_of(s: dict[str, Any]) -> dict[str, dict[str, Any]]:
             last = next((x for x in reversed(s.get("contact_changes") or []) if x["field"] == f), None)
             if last and same(f, last["new"], c):  # changed on the website: since when, and what it was
                 out[f].update(changed=last["at"], was=last["old"])
+        elif tagged.get(f) and not (o and same(f, tagged[f], o)):  # set by the operator (a copy of OSM's is OSM's)
+            out[f] = {"value": tagged[f], "source": "tags", **({"osm": o} if o else {})}
         elif o:
             out[f] = {"value": o, "source": "osm"}
     return out
+
+
+def place_card(s: dict[str, Any]) -> dict[str, Any]:
+    """A business as a search result shows it: its name, website, OSM object, position and
+    contact details with opening hours (contact_of: the website's own, its tags, OSM's)."""
+    place = primary_place(s) or {}
+    card: dict[str, Any] = {"name": s.get("name") or place.get("name") or s["host"], "url": s["url"],
+                            "osm": s.get("osm") or place.get("osm"),
+                            "contact": {f: c["value"] for f, c in contact_of(s).items()}}
+    if s.get("lat") is not None:
+        card["location"] = {"lat": s["lat"], "lon": s["lon"]}
+    return card
