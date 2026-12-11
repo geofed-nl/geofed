@@ -217,6 +217,8 @@ The boundary, OSM and Wikidata data are © OpenStreetMap contributors (ODbL) and
 | `DELETE /regions/{region}/sites/excluded?url=` | forget a removed site: it is no longer listed nor blocked (`POST …/sites/include {url}` puts it back in the list instead) |
 | `GET /places` / `PUT /places` | the place names of the node's region `{names: [{name, strength: strong\|weak\|off, source}], postcodes}`; `POST /places/fetch {code?}` fills them from CBS and BAG at PDOK |
 | `POST /regions/{region}/sites/proposals` | public: a visitor proposes a website `{url, name?, note?}`. It joins the suggestions, marked as proposed by visitors and listed first, for the operator to add or turn down; nothing is fetched on a visitor's word. Answers `status`: `received` (new), `again` (proposed before: counted once more), `known` (turned down or removed before: it stays there, but the proposal is counted, with its note, and shown in Genegeerd or Uitgesloten), or `listed` (in the crawl list already, also as an alias of an entry). At most 30 new proposals an hour and 200 waiting (`429` beyond that); a filled-in hidden field (`website`) is thanked and dropped. Nothing about the visitor is kept |
+| `GET /region/osm?q=` / `PUT /region/osm` | for the operator: the OSM administrative boundaries matching a name (`{boundaries: [{osm, name, description, rank}]}`, via Nominatim), and `PUT {osm: "relation/…"}` makes one the node's region (see OpenStreetMap import) |
+| `POST /regions/{region}/sites/osm-import` | for the operator: the OSM import (see OpenStreetMap import). Answers `{at, places, websites, outside, sites, suggested_new, suggested, skipped, gone}`; the last one is also `osm_import` in `GET …/sites`. `502` when Overpass can't be reached |
 | `POST /regions/{region}/sites/suggestions/dismiss` | `{host}`: a suggested website that doesn't belong in the list |
 | `GET /federation/parent` | the aggregator this node hangs under, and the state: `none`, `setup` (region not set yet), `waiting`, `requested` or `member`. `PUT {url}` asks to join (only an aggregator is accepted), `DELETE` leaves. Under a domain the parent follows from the name |
 | `GET /children` → `requests` | nodes that asked to join this aggregator; `POST /children {id}` admits one, `POST /children/{id}/decline` turns it down |
@@ -261,6 +263,27 @@ How a website is crawled is its **crawl profile**. Without one set by hand, the 
 
 The profiles and rules are in [geofed/sitetypes.py](https://github.com/geofed-nl/geofed/blob/main/geofed/sitetypes.py).
 
+## OpenStreetMap import
+
+A new crawl node can start from OpenStreetMap:
+
+1. **The region.** On **Instellingen → Gebied**, **Uit OpenStreetMap…** searches the administrative boundaries by name (Nominatim). The one picked becomes the node's region, and the region keeps its OSM relation.
+2. **The import.** On the **Index** page, **OpenStreetMap importeren** asks Overpass (the public instances, or your own: `GEOFED_OVERPASS`) for every OSM object (node, way or relation) inside the region with a `website`, `contact:website` or `url` tag. For each object it keeps:
+   - its name, position and main tags;
+   - its `opening_hours`;
+   - its contact details: phone (`phone`, `contact:phone`, `mobile`, …), e-mail (`email`, `contact:email`) and address (`addr:*`).
+3. **Grouped by website.**
+   - **A website in the crawl list** gets its places, at most 20. With exactly one place, the entry also gets the OSM object, the tags and the name, unless those were set by hand. Without a pin, its position comes from the place.
+   - **A website not in the list** becomes a suggestion carrying its places, unless it was dismissed or removed before. Suggestions show the name, tags, opening hours and phone.
+   - **Add** a suggestion and its places come along.
+4. **Run it again** whenever you like. Places no longer in OSM are dropped. A suggestion that only OSM made disappears with them.
+
+**Contact details:**
+- **Edit form:** **Bewerken** shows the contact details and opening hours in the crawl list.
+- **Precedence:** what the website itself says wins. OpenStreetMap fills the gaps.
+- **Differences:** where the two differ, both are shown, so OSM can be corrected.
+- **Public list:** the crawl list (`GET …/sites`) carries them as `contact: {phone, email, address, opening_hours}`. Each field holds `{value, source: crawl|osm, osm?}`, plus `osm_places`.
+
 ## Running it for real
 
 Put the federation under one domain, with names following the tree: `geofed.nl` → `noord-brabant.geofed.nl` → `vught.noord-brabant.geofed.nl`. You keep the DNS. To hand a name to an operator you trust, you add one record. They run the node on their own server with HTTPS and their own admin password. Step by step: [docs/DEPLOY.md](https://github.com/geofed-nl/geofed/blob/main/docs/DEPLOY.md).
@@ -286,6 +309,8 @@ Set as environment variables; the ones with a `geofed serve` flag (in brackets) 
 | `GEOFED_GEOCODER` | `pdok` | addresses ↔ spots. `pdok`: in the Netherlands PDOK's Locatieserver (the BAG; no rate limit), with Nominatim for what it does not find and for anywhere else. `nominatim`: only Nominatim (one request per second) |
 | `GEOFED_PDOK` | `https://api.pdok.nl/bzk/locatieserver/search/v3_1` | the Locatieserver |
 | `GEOFED_NOMINATIM` | `https://nominatim.openstreetmap.org/reverse` | where Nominatim is asked (point it at your own Nominatim if you run one) |
+| `GEOFED_OVERPASS` | (the public instances) | your own Overpass server(s), comma separated, e.g. `https://overpass.geofed.nl/api/interpreter`; the OSM import and discovery then ask only these. [geofed-nl/overpass](https://github.com/geofed-nl/overpass) sets one up: the Netherlands, only the objects with a website |
+| `GEOFED_OVERPASS_KEY` | | the key for `GEOFED_OVERPASS`, sent as `Authorization: Bearer <key>`; never sent to the public instances |
 | `GEOFED_SETTINGS_FILE` | `<data dir>/settings.json` | the owner's contact details and the crawler's User-Agent |
 | `GEOFED_DOMAIN` (`--domain`) | – | the federation's domain, e.g. `geofed.nl`. Names then follow the tree (`vught.noord-brabant.geofed.nl`): `GEOFED_URL` must fit, parents call children at `<id>.<own name>`, foreign gossip is ignored, and every node needs a password. See [docs/DEPLOY.md](https://github.com/geofed-nl/geofed/blob/main/docs/DEPLOY.md) |
 | `GEOFED_ADMIN_PASSWORD` | – | the admin password (otherwise set with `geofed admin set-password --data <data dir>`) |

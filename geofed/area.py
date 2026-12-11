@@ -3,7 +3,9 @@
 GEOFED_REGION is the original. An outline or name set on the settings page is saved as
 region.geojson in the node's data dir and wins over the original until it is reset.
 The name lives in the GeoJSON's properties ("name"), where every node reads it from;
-gossip carries the new region to the other nodes.
+gossip carries the new region to the other nodes. An outline taken from an OpenStreetMap
+boundary (osm.py) also keeps that boundary ("osm": "relation/…"), until the outline is
+changed by hand.
 """
 from __future__ import annotations
 
@@ -127,11 +129,19 @@ class AreaStore:
         return {"name": name_of(r.geojson) or self.node.id, "original_name": name_of(self.original.geojson),
                 "configured": self.configured,
                 "custom": self.custom, "vertices": vertices(r), "polygons": len(r.polygons),
+                "osm": properties_of(r.geojson).get("osm"),
                 "geojson": r.geojson}
 
-    def update(self, geojson: dict[str, Any] | None = None, name: str | None = None) -> dict[str, Any]:
+    def update(self, geojson: dict[str, Any] | None = None, name: str | None = None,
+               osm: str | None = None) -> dict[str, Any]:
+        """A new outline and/or name. osm: the OSM boundary the outline comes from; a new
+        outline without one is drawn or uploaded by hand, and no longer that boundary."""
         current = self.node.cfg.region.geojson
         props = properties_of(current)
+        if geojson is not None:
+            props.pop("osm", None)
+            if osm:
+                props["osm"] = osm
         if name is not None:
             name = " ".join(name.split())
             if not name or len(name) > MAX_NAME:

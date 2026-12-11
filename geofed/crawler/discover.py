@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -23,6 +24,20 @@ from .extract import host_of, normalize_url
 OVERPASS = ["https://overpass-api.de/api/interpreter",
             "https://overpass.kumi.systems/api/interpreter",
             "https://overpass.private.coffee/api/interpreter"]
+
+
+def overpass_servers() -> tuple[list[str], dict[str, str]]:
+    """The Overpass servers to ask, in order, and the headers for them beyond the User-Agent.
+    GEOFED_OVERPASS (comma separated) names your own, e.g. https://overpass.geofed.nl/api/interpreter
+    (github.com/geofed-nl/overpass); GEOFED_OVERPASS_KEY is sent to them as a Bearer token.
+    Without GEOFED_OVERPASS: the public instances, which never get the key."""
+    own = [u.strip() for u in os.environ.get("GEOFED_OVERPASS", "").split(",") if u.strip()]
+    if not own:
+        return list(OVERPASS), {}
+    key = os.environ.get("GEOFED_OVERPASS_KEY", "").strip()
+    return own, {"Authorization": f"Bearer {key}"} if key else {}
+
+
 WIKIDATA = "https://query.wikidata.org/sparql"
 NOMINATIM = "https://nominatim.openstreetmap.org/search"
 NL_MUNICIPALITY = "Q2039348"  # Wikidata: "municipality of the Netherlands"
@@ -76,10 +91,12 @@ nwr(area.a)[~"^(website|contact:website|url)$"~"^https?://"];
 out center tags;"""
     data: dict[str, Any] | None = None
     errors: list[str] = []
-    urls: list[str] = cfg.get("discovery", {}).get("overpass_urls") or OVERPASS
+    urls, extra = overpass_servers()
+    if cfg.get("discovery", {}).get("overpass_urls"):
+        urls, extra = cfg["discovery"]["overpass_urls"], {}
     for url in urls:
         try:
-            r = httpx.post(url, data={"data": query}, headers={"User-Agent": ua}, timeout=240)
+            r = httpx.post(url, data={"data": query}, headers={"User-Agent": ua, **extra}, timeout=240)
             r.raise_for_status()
             data = r.json()  # some instances answer errors with a 200 HTML page
             break

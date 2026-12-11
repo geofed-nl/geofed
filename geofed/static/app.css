@@ -280,3 +280,10 @@ html.dark .maplibregl-ctrl-attrib-button { filter:invert(1) }
 .colors .pick { display:inline-flex; align-items:center; gap:8px }
 .colors input[type=color] { width:38px; height:28px; padding:0 2px; border:1px solid var(--line); border-radius:6px; background:var(--bg); cursor:pointer }
 .colors .theme-default { color:var(--mute); font-size:12px }
+
+/* OpenStreetMap: the boundaries to choose from, and a site's contact details */
+.osm-picks { display:flex; flex-direction:column; gap:6px; margin-top:8px }
+.osm-picks .osm-pick { text-align:left; white-space:normal }
+.contact { display:grid; gap:6px; margin-bottom:8px }
+.contact .crow { display:grid; grid-template-columns:9em minmax(0, 1fr); gap:8px; overflow-wrap:anywhere }
+.contact .ck { color:var(--mute) }

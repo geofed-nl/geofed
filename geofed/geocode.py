@@ -136,6 +136,11 @@ class ReverseGeocoder:
             r.raise_for_status()
             return r.json()
 
+    async def nominatim(self, endpoint: str, params: dict[str, Any]) -> Any:
+        """Another of Nominatim's services ("search", "lookup") at the same place as its reverse,
+        within the same limit of one request a second (osm.py: boundaries)."""
+        return await self._ask(self.url.replace("/reverse", f"/{endpoint}"), params)
+
     async def _ask_pdok(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         """One Locatieserver request (a few at a time): its result documents."""
         async with self._pdok_slots:

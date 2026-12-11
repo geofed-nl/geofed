@@ -33,7 +33,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from .area import AreaError, AreaStore
+from .area import AreaError, AreaStore, name_of
+from . import osm
 from .admin import COOKIE, SESSION_HOURS, Admin
 from .children import ChildError, ChildIn, ChildManager
 from .domain import Domain
@@ -116,6 +117,10 @@ class FetchPlacesIn(BaseModel):
 
 class ParentIn(BaseModel):
     url: str = Field(max_length=300)
+
+
+class OsmBoundaryIn(BaseModel):
+    osm: str = Field(pattern=r"^relation/\d{1,12}$")  # an OpenStreetMap boundary (osm.boundaries)
 
 
 class RegionIn(BaseModel):
@@ -1114,6 +1119,28 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         except AreaError as exc:
             raise HTTPException(400, str(exc))
 
+    @app.get("/region/osm", dependencies=ADMIN)
+    async def find_osm_boundaries(q: str = Query(..., min_length=2, max_length=120)):
+        """OpenStreetMap's administrative boundaries matching a name, to take the region from."""
+        try:
+            return {"boundaries": await osm.boundaries(node.geocoder, q)}
+        except osm.OsmError as exc:
+            raise HTTPException(502, str(exc))
+
+    @app.put("/region/osm", dependencies=ADMIN)
+    async def use_osm_boundary(body: OsmBoundaryIn):
+        """The region's outline from an OpenStreetMap boundary (relation/…), remembered with it.
+        Its name too, unless the region already has one."""
+        try:
+            feature = await osm.boundary(node.geocoder, body.osm)
+        except osm.OsmError as exc:
+            raise HTTPException(502, str(exc))
+        name = None if name_of(node.cfg.region.geojson) else feature["properties"]["name"] or None
+        try:
+            return node.area.update(feature, name, osm=body.osm)
+        except AreaError as exc:
+            raise HTTPException(400, str(exc))
+
     @app.delete("/region", dependencies=ADMIN)
     def reset_region():
         """Back to the original region (GEOFED_REGION), outline and name."""
@@ -1316,7 +1343,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             if not node.admin.allowed(request.cookies.get(COOKIE), request.headers.get("authorization")):
                 return {"region": node.id, "sites": node.sites.list(), "excluded": [], "suggestions": [], "dismissed": []}
             return {"region": node.id, "sites": node.sites.list(), "excluded": node.sites.excluded,
-                    "suggestions": node.sites.suggestion_list(), "dismissed": node.sites.dismissed_list()}
+                    "suggestions": node.sites.suggestion_list(), "dismissed": node.sites.dismissed_list(),
+                    "osm_import": node.sites.osm_import}
         return await at_region(rid, request, local)
 
     @app.post("/regions/{rid}/sites/proposals")
@@ -1349,6 +1377,20 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         async def local():
             return node.sites.add(body)
         return await at_region(rid, request, local, body.model_dump())
+
+    @app.post("/regions/{rid}/sites/osm-import", dependencies=ADMIN)
+    async def import_from_osm(rid: str, request: Request):
+        """The places in the region that link to a website, from OpenStreetMap: attached to the
+        entries in the list, the other websites suggested (SiteManager.import_osm)."""
+        async def local():
+            if not node.ready:
+                raise SiteError("deze node heeft nog geen gebied: kies dat eerst bij Instellingen")
+            try:
+                found, outside = await osm.places(node.client, node.settings.user_agent(), node.cfg.region)
+            except osm.OsmError as exc:
+                raise HTTPException(502, str(exc))
+            return node.sites.import_osm(found, outside)
+        return await at_region(rid, request, local)
 
     @app.post("/regions/{rid}/sites/crawl", dependencies=ADMIN)
     async def crawl_all_sites(rid: str, request: Request):

@@ -20,6 +20,12 @@ collected as suggestions, which the operator can add to the list or dismiss.
 Removing an entry deletes its documents and keeps the site out (also out of
 command-line crawls) until it is added again or allowed again.
 
+OpenStreetMap (osm.py, import_osm): the places in the region that link to a website. An
+entry gets the places that link to it ("osm_places"); a website not in the list yet becomes
+a suggestion carrying them, and adding it carries them over. Contact details and opening
+hours come from two sources: the crawl (the website itself) and OSM. The crawl's win; OSM's
+fill the gaps, and where they differ both are shown (contact_of).
+
 The list is kept in the node database (nodedb.py: node.sqlite in the folder of
 GEOFED_SITES_FILE, default <GEOFED_DATA_DIR>/sites.json). A sites.json found there is taken
 over when the node starts (renamed to sites.json.imported); stored() gives the list in the
@@ -55,6 +61,7 @@ from .crawler.extract import normalize_url
 from .crawler.geoparse import Gazetteer, PinnedPlacer, PlaceListPlacer
 
 if TYPE_CHECKING:
+    from .osm import Place
     from .crawler.crawl import CrawlStats
     from .geo import Region
     from .index import Doc
@@ -239,6 +246,7 @@ class SiteManager:
         self.dismissed: set[str] = set()        # suggestions the operator turned down
         self.config_imported = False            # the config's seeds are copied into the list once
         self.area_version = AREA_VERSION
+        self.osm_import: dict[str, Any] | None = None  # what the last OpenStreetMap import found
         self.doc_site: dict[str, str] = {}      # document id → site id
         self.running: dict[str, Crawler] = {}
         self.tasks: dict[str, asyncio.Task[None]] = {}
@@ -293,6 +301,7 @@ class SiteManager:
                 self.doc_site[d] = s["id"]
         self.excluded = [_from_types({k: v for k, v in e.items() if k != "source"}) for e in data.get("excluded", [])]
         self.area_version = data.get("area_version", 0)
+        self.osm_import = data.get("osm_import")
         self.suggestions = data.get("suggestions", {})
         self.dismissed = set(data.get("dismissed", []))
 
@@ -312,6 +321,7 @@ class SiteManager:
                     "excluded": [json.loads(v) for (v,) in db.execute("SELECT value FROM excluded ORDER BY pos")],
                     "config_imported": meta.get("config_imported", False),
                     "area_version": meta.get("area_version", 0),
+                    "osm_import": meta.get("osm_import"),
                     "suggestions": {h: json.loads(v) for h, v in
                                     db.execute("SELECT host, value FROM suggestions ORDER BY rowid")},
                     "dismissed": sorted(h for (h,) in db.execute("SELECT host FROM dismissed"))}
@@ -346,7 +356,8 @@ class SiteManager:
         return {"sites": sites, "docs": docs, "excluded": dumps(self.excluded),
                 "suggestions": {h: dumps(v) for h, v in self.suggestions.items()},
                 "dismissed": set(self.dismissed),
-                "meta": {"config_imported": self.config_imported, "area_version": self.area_version}}
+                "meta": {"config_imported": self.config_imported, "area_version": self.area_version,
+                         "osm_import": self.osm_import}}
 
     def _save(self) -> None:
         """Write what changed since the last save: the websites whose entry changed, the
@@ -410,6 +421,8 @@ class SiteManager:
         out["osm"], out["tags"], out["profiles"] = s.get("osm"), s.get("tags") or {}, s.get("profiles") or []
         out["crawl_profiles"] = crawl_profiles(s)  # those set by hand, else from the tags
         out["tag_profiles"] = from_tags(s.get("tags") or {})  # what the tags alone lead to
+        out["osm_places"] = s.get("osm_places") or []
+        out["contact"] = contact_of(s)  # per field: the crawl's, else OpenStreetMap's
         p = self._profile(s)
         out["profile"] = {"max_pages": s.get("max_pages") or p["max_pages"], "max_depth": p["max_depth"],
                           "every_h": p["every_h"]}
@@ -561,6 +574,11 @@ class SiteManager:
             point, n = (home.lat, home.lon), max(n, 2)
         if point and n >= 2 and s.get("local", True):
             s["lat"], s["lon"] = point
+        elif (place := primary_place(s)) and s.get("local", True):
+            # its own pages don't say, OpenStreetMap does: the one place that links to it
+            s["lat"], s["lon"] = place["lat"], place["lon"]
+            s["located"] = True
+            return
         else:
             s["lat"] = s["lon"] = None
         s["located"] = bool(s.get("doc_ids"))  # looked at; done again after the next crawl
@@ -613,6 +631,9 @@ class SiteManager:
         profiles, tags, osm = self._profiles(body.profiles), self._tags(body.tags), self._osm(body.osm)
         s = self._new_site(url, body.name.strip(), body.local, body.lat, body.lon,
                            _scope(body.scope), body.max_pages, profiles=profiles, tags=tags, osm=osm)
+        sugg = self.suggestions.get(host_of(url))
+        if sugg and sugg.get("osm"):  # suggested by OpenStreetMap: what it knows comes along
+            self._attach_osm(s, sugg["osm"], sugg.get("osm_at") or time.time())
         if self.alias_of(s):  # an address another entry is known to be reachable at: not indexed
             s["state"] = "alias"
         self._save()
@@ -799,7 +820,70 @@ class SiteManager:
         out = {"host": host, "url": e.get("url") or f"https://{host}", "links": e.get("n", 0), "from": names}
         if e.get("visitor"):  # proposed by visitors: how often, the name they gave, their notes
             out["visitor"] = e["visitor"]
+        if e.get("osm"):  # in OpenStreetMap: the places that link to it
+            out["osm"] = e["osm"]
         return out
+
+    # ---- OpenStreetMap: the places in the region that link to a website (osm.py)
+    def _attach_osm(self, s: dict[str, Any], places: list[Place], at: float) -> None:
+        """An entry gets the OSM places that link to it. With one place and nothing set by hand,
+        its object, tags and name come from it, and without a pin its position too."""
+        s["osm_places"], s["osm_at"] = [dict(p) for p in places], at
+        if len(places) == 1:
+            p = places[0]
+            if not s.get("osm"):
+                s["osm"] = p["osm"]
+                if not s.get("tags"):
+                    s["tags"] = dict(p["tags"])
+            if not s.get("name") and p["name"]:
+                s["name"] = p["name"]
+        if not s.get("pinned"):
+            self._locate(s)
+
+    def import_osm(self, places: list[Place], outside: int = 0) -> dict[str, Any]:
+        """Places from OpenStreetMap, grouped by website: an entry in the list gets its places;
+        a website not in the list becomes (or stays) a suggestion carrying them, unless it was
+        dismissed or removed. Places gone from OSM since the last import are dropped."""
+        self._crawl_node_only()
+        now = time.time()
+        by_host: dict[str, list[Place]] = {}
+        for p in places:
+            by_host.setdefault(host_of(p["url"]), []).append(p)
+        counts: Counter[str] = Counter()
+        attached: set[str] = set()
+        for host, ps in by_host.items():
+            ps = sorted(ps, key=lambda p: (not p["name"], p["name"], p["osm"]))[:MAX_PLACES]
+            entries = [x for x in self.sites.values() if x["host"] == host or host in x.get("redirected_from", [])]
+            if entries:
+                for x in entries:
+                    self._attach_osm(x, ps, now)
+                    attached.add(x["id"])
+                counts["sites"] += 1
+            elif self._known_host(host):  # dismissed, removed, or a website never suggested (facebook.com)
+                counts["skipped"] += 1
+            else:
+                e = self.suggestions.get(host)
+                counts["suggested_new" if e is None else "suggested"] += 1
+                if e is None:
+                    e = self.suggestions[host] = {"url": ps[0]["url"], "n": 0, "from": [], "at": now}
+                e["osm"], e["osm_at"] = [dict(p) for p in ps], now
+        for x in self.sites.values():  # no longer in OSM (or no longer linking to it)
+            if x.get("osm_places") and x["id"] not in attached:
+                x.pop("osm_places")
+                counts["gone"] += 1
+        for h, e in list(self.suggestions.items()):
+            if e.get("osm") and h not in by_host:
+                e.pop("osm")
+                e.pop("osm_at", None)
+                counts["gone"] += 1
+                if not e.get("n") and not e.get("from") and not e.get("visitor"):  # nothing else suggests it
+                    del self.suggestions[h]
+        self.osm_import = {"at": now, "places": len(places), "websites": len(by_host), "outside": outside,
+                           "sites": counts["sites"], "suggested_new": counts["suggested_new"],
+                           "suggested": counts["suggested"] + counts["suggested_new"],
+                           "skipped": counts["skipped"], "gone": counts["gone"]}
+        self._save()
+        return self.osm_import
 
     def suggestion_list(self) -> list[dict[str, Any]]:
         """Every suggestion (the page shows them in pages, so its count is the real one); the
@@ -1147,3 +1231,34 @@ def _from_types(entry: dict[str, Any]) -> dict[str, Any]:
 def _scope(scope: str | None) -> str | None:
     scope = (scope or "").strip() or None
     return scope if not scope or scope.startswith("/") else "/" + scope
+
+
+MAX_PLACES = 20  # OSM places kept per website (osm.MAX_PLACES)
+CONTACT_FIELDS = ("phone", "email", "address", "opening_hours")
+
+
+def primary_place(s: dict[str, Any]) -> dict[str, Any] | None:
+    """The OSM place an entry stands for: the one its OSM object names, else its only one."""
+    places: list[dict[str, Any]] = s.get("osm_places") or []
+    if s.get("osm"):
+        own = next((p for p in places if p["osm"] == s["osm"]), None)
+        if own:
+            return own
+    return places[0] if len(places) == 1 else None
+
+
+def contact_of(s: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Contact details and opening hours, per field: {"value", "source": "crawl" or "osm"},
+    and "osm" with OpenStreetMap's value where it differs from the crawl's. The crawl (what
+    the website itself says) wins; OpenStreetMap fills the gaps."""
+    crawled: dict[str, Any] = {**(s.get("crawled") or {}), **({"address": s["address"]} if s.get("address") else {})}
+    place = primary_place(s)
+    osm: dict[str, Any] = {**place.get("contact", {}), "opening_hours": place.get("opening_hours")} if place else {}
+    out: dict[str, dict[str, Any]] = {}
+    for f in CONTACT_FIELDS:
+        c, o = crawled.get(f), osm.get(f)
+        if c:
+            out[f] = {"value": c, "source": "crawl", **({"osm": o} if o and o != c else {})}
+        elif o:
+            out[f] = {"value": o, "source": "osm"}
+    return out
