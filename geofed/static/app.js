@@ -1139,13 +1139,14 @@ function suggRow(x) {
   const from = [v ? (v.times > 1 ? t("sugg.from.visitors", { n: v.times }) : t("sugg.from.visitor")) : "",
     x.osm?.length ? (x.osm.length > 1 ? tn("sugg.osm.places", x.osm.length) : t("sugg.from.osm")) : "", ...x.from].filter(Boolean).join(", ");
   const notes = (v?.notes || []).map(n => `<div class="vnote">“${esc(n)}”</div>`).join("");
-  const osm = place ? `<div class="badges">${tagBadges(place)}</div>${osmNote(place) ? `<div class="vnote">${osmNote(place)}</div>` : ""}` : "";
+  const osm = (place ? `<div class="badges">${tagBadges(place)}</div>${osmNote(place) ? `<div class="vnote">${osmNote(place)}</div>` : ""}` : "") +
+    (x.scope ? `<div class="vnote">${t("sugg.page", { scope: esc(x.scope) })}</div>` : "");
   return `<div class="srow site">
     <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(name || x.host)}</a></div>
       ${name ? `<div class="vnote">${esc(x.host)}</div>` : ""}${osm}${notes}</div>
     <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
     <div class="c-num">${x.links}</div>
-    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}" data-name="${esc(name)}">${t("sugg.add")}</button>
+    <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}" data-name="${esc(name)}" data-scope="${esc(x.scope || "")}">${t("sugg.add")}</button>
       <button class="sec" data-dismiss="${esc(x.host)}">${t("sugg.dismiss")}</button></div>
   </div>`;
 }
@@ -1227,6 +1228,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   });
   list.querySelectorAll("[data-suggest]").forEach(b => b.onclick = () => {
     $("s-url").value = b.dataset.suggest; $("s-name").value = b.dataset.name || "";
+    $("s-scope").value = b.dataset.scope || "";  // a page of a website: only it and what is under it
     $("s-form").scrollIntoView({ behavior: "smooth", block: "start" }); $("s-name").focus();
     msg(t("sites.suggest_msg"), "");
   });
