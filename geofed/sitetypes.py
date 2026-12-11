@@ -83,7 +83,7 @@ FOCUS_WORDS = {
 
 OSM_REF = re.compile(r"(?:https?://(?:www\.)?openstreetmap\.org/)?(node|way|relation)[/ ]?(\d+)/?", re.I)
 TAG_KEY = re.compile(r"[a-z][a-z0-9_:.-]{0,63}")
-MAX_TAGS = 30
+MAX_TAGS = 100  # an OSM object has a few to a few dozen
 
 
 class TypeError_(ValueError):
@@ -105,13 +105,15 @@ def clean(profiles: str | Iterable[str] | None) -> list[str]:
 
 def clean_tags(tags: Mapping[str, Any] | str | None) -> dict[str, str]:
     """OSM tags as key → value: a mapping, or text like "amenity=doctors; healthcare=doctor"
-    (also one per line, or with commas). Keys lowercase as in OSM; empty values are left out."""
+    (also with commas), or one per line: then a ";" is part of the value, as in OSM
+    (cuisine=french;wine_bar). Keys lowercase as in OSM; empty values are left out."""
     if not tags:
         return {}
     pairs: list[tuple[str, str]]
     if isinstance(tags, str):
         pairs = []
-        for part in re.split(r"[;\n]|,(?=\s*[a-z][a-z0-9_:.-]*\s*=)", tags):
+        split = r"\n" if "\n" in tags.strip("\n") or tags.endswith("\n") else r"[;\n]|,(?=\s*[a-z][a-z0-9_:.-]*\s*=)"
+        for part in re.split(split, tags):
             if not part.strip():
                 continue
             if "=" not in part:
@@ -130,6 +132,17 @@ def clean_tags(tags: Mapping[str, Any] | str | None) -> dict[str, str]:
         out[k] = v
     if len(out) > MAX_TAGS:
         raise TypeError_(f"at most {MAX_TAGS} tags")
+    return out
+
+
+def valid_tags(tags: Mapping[str, Any]) -> dict[str, str]:
+    """An OSM object's tags as they are, leniently: what clean_tags would refuse (a key OSM
+    allows but this doesn't, a value over 255 characters) is left out, the main keys kept first."""
+    out: dict[str, str] = {}
+    for k, v in sorted(tags.items(), key=lambda kv: (str(kv[0]) not in MAIN_KEYS, str(kv[0]))):
+        k, v = str(k).strip().lower(), " ".join(str(v).split())
+        if v and TAG_KEY.fullmatch(k) and len(v) <= 255 and len(out) < MAX_TAGS:
+            out[k] = v
     return out
 
 

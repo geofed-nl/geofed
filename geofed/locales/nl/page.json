@@ -109,7 +109,7 @@
   "sites.tab.dismissed": "Genegeerd",
   "sites.tab.excluded": "Uitgesloten",
   "sites.tab.suggested": "Voorgestelde websites",
-  "sites.tags.placeholder": "OSM-tags (optioneel), bijv. amenity=doctors; healthcare=doctor",
+  "sites.tags.placeholder": "OSM-tags (optioneel)",
   "sites.title": "Crawllijst",
   "sites.url.placeholder": "website, bijv. vught.nu",
   "status.child.add": "Toevoegen",
