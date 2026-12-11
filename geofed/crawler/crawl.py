@@ -370,8 +370,15 @@ class Crawler:
             self.enqueue(seed.url, 0, site)
         return site
 
+    @staticmethod
+    def _in_scope(url: str, site: Site) -> bool:
+        """A local website limited to a page (a chain's branch, aviavollenhoven.nl/tankstations/
+        avia-xpress-boxtel/): only that page and what is under it. A general website's scope is
+        its section page instead, whose articles may be anywhere on the site (_follow)."""
+        return not (site.local and site.scope) or urlsplit(url).path.startswith(site.scope)
+
     def enqueue(self, url: str, depth: int, site: Site, priority: int | None = None) -> None:
-        if url in self.seen or depth > self.c["max_depth"]:
+        if url in self.seen or depth > self.c["max_depth"] or not self._in_scope(url, site):
             return
         self.seen.add(url)
         self._n += 1
@@ -875,6 +882,12 @@ class Crawler:
         else:
             # revisit pages indexed before that are due, even if no link leads there this time
             for url, e in list(self.state.pages.items()):
+                known = self.sites.get(host_of(url))
+                if known and not self._in_scope(url, known):  # outside its page (indexed before, or narrowed since)
+                    self.state.drop_page(url)
+                    await self._delete(self._orphans(e.get("docs", [])))
+                    self.stats.removed += 1
+                    continue
                 if e.get("docs") and (self.force or self.state.due(e, today=self.today)):
                     site = self.sites.get(host_of(url)) or self.add_site(
                         SiteSeed(url, source="known"), enqueue=False, force=True)  # part of this crawl before
