@@ -793,7 +793,7 @@ class Node:
             area_in=self._area_meets(q), explain=not two_phase)
         for h in hits:
             h["served_by"] = self.id
-            h.update(self.sites.site_of_doc(h.get("id", "")))  # site_profiles, site_tags (OSM)
+            h.update(self.sites.site_of_doc(h.get("id", "")))  # site_tags: what the place is (OSM)
             if not h.get("location"):
                 h["area"] = self.id  # about the node's whole region
         out: dict[str, Any] = {"hits": merge_hits(hits, q.sort, q.k if two_phase else q.k * OVERSAMPLE),
@@ -1341,7 +1341,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         async def local():
             # visitors see the crawl list; suggestions, turned-down and removed websites are the operator's
             if not node.admin.allowed(request.cookies.get(COOKIE), request.headers.get("authorization")):
-                return {"region": node.id, "sites": node.sites.list(), "excluded": [], "suggestions": [], "dismissed": []}
+                return {"region": node.id, "sites": node.sites.list(operator=False), "excluded": [], "suggestions": [], "dismissed": []}
             return {"region": node.id, "sites": node.sites.list(), "excluded": node.sites.excluded,
                     "suggestions": node.sites.suggestion_list(), "dismissed": node.sites.dismissed_list(),
                     "osm_import": node.sites.osm_import}

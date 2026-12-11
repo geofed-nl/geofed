@@ -43,7 +43,7 @@ import sqlite3
 import time
 import uuid
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 from typing import TYPE_CHECKING, Any, Callable, cast
@@ -51,7 +51,7 @@ from typing import TYPE_CHECKING, Any, Callable, cast
 import httpx
 from pydantic import AliasChoices, BaseModel, Field
 
-from .sitetypes import TypeError_, clean, clean_osm, clean_tags, crawl_profiles, from_tags, profile
+from .sitetypes import TypeError_, clean, clean_osm, clean_tags, crawl_profiles, from_tags, known, profile
 from .crawler.lookup import candidates
 from .crawler.crawl import Crawler
 from .nodedb import NodeDB, dumps, imported
@@ -95,8 +95,8 @@ class SiteIn(BaseModel):
     # what it is, as OpenStreetMap says (sitetypes.py): its object and tags ("amenity=doctors; …" too)
     osm: str | None = None     # node/123, way/…, relation/… or its openstreetmap.org link
     tags: dict[str, str] | str = {}
-    # crawl profiles set by hand: government, business, association, news, events, personal;
-    # none: they follow from the tags. "types" is the old name (Dutch keys are still read).
+    # crawl profiles set by hand: website, business, news, events; none: they follow from the
+    # tags. "types" is the old name (older keys are still read, sitetypes.OLD).
     profiles: list[str] = Field(default=[], validation_alias=AliasChoices("profiles", "types"))
     crawl: bool = True         # start crawling right away
 
@@ -434,11 +434,15 @@ class SiteManager:
         out["alias_of"] = {"id": main["id"], "name": main.get("name") or main["host"], "host": main["host"]} if main else None
         return out
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self, operator: bool = True) -> list[dict[str, Any]]:
+        """The crawl list. Visitors see what each website is (its tags), not how it is crawled."""
         out: list[dict[str, Any]] = []
         for s in sorted(self.sites.values(), key=lambda s: ((s.get("name") or s["host"]).lower(), s["added"])):
             p = self.public(s)
             p["same_as"] = self.same_as(s)
+            if not operator:
+                for k in OPERATOR_ONLY:
+                    p.pop(k, None)
             out.append(p)
         return out
 
@@ -994,8 +998,8 @@ class SiteManager:
         sid = self.doc_site.get(doc_id)
         s = self.sites.get(sid) if sid is not None else None
         if not s:
-            return {"site_profiles": [], "site_tags": {}}
-        return {"site_profiles": crawl_profiles(s), "site_tags": s.get("tags") or {}}
+            return {"site_tags": {}}
+        return {"site_tags": s.get("tags") or {}}
 
     # ---- the schedule: a site with a crawl profile is crawled again when it says so
     def due(self, now: float | None = None) -> list[str]:
@@ -1205,6 +1209,7 @@ class SiteManager:
                 if found and found.address and not s.get("pinned"):  # its own postal address, looked up
                     s.update(lat=found.seed.lat, lon=found.seed.lon, address=found.address, located=True)
                 if found and found.contact:  # its phone, e-mail, address, opening hours: the new ones win,
+                    contact_changed(s, found.contact)  # (a change is remembered: when, and what it was)
                     s["crawled"] = {**(s.get("crawled") or {}), **found.contact}  # unchanged pages keep the old
                 if not s.get("pinned"):  # the website's address, if its pages now give one
                     self._locate(s, await asyncio.to_thread(self._docs, list(s.get("doc_ids", []))))
@@ -1240,11 +1245,12 @@ def _valid(check: Callable[[Any], object], value: Any) -> bool:
 
 
 def _from_types(entry: dict[str, Any]) -> dict[str, Any]:
-    """An entry stored before OSM tags (2026-12): its "types" (Dutch keys) become "profiles"."""
+    """An entry stored before OSM tags (2026-12): its "types" (Dutch keys) become "profiles";
+    profiles under an older key (government, association, personal) become website."""
     if "types" in entry:
         entry.update(_described(entry))
         del entry["types"]
-    entry.setdefault("profiles", [])
+    entry["profiles"] = known(entry.get("profiles"))
     entry.setdefault("tags", {})
     entry.setdefault("osm", None)
     return entry
@@ -1257,6 +1263,24 @@ def _scope(scope: str | None) -> str | None:
 
 MAX_PLACES = 20  # OSM places kept per website (osm.MAX_PLACES)
 CONTACT_FIELDS = ("phone", "email", "address", "opening_hours")
+MAX_CHANGES = 20  # contact changes remembered per site, the newest
+# what only the operator sees of an entry: how it is crawled, and the history of its contact details
+OPERATOR_ONLY = ("profiles", "crawl_profiles", "tag_profiles", "contact_changes")
+
+
+def contact_changed(s: dict[str, Any], found: Mapping[str, str], now: float | None = None) -> None:
+    """Remembers which contact details the website changed since the last crawl: per change the
+    field, what it was, what it is now and when (the newest MAX_CHANGES). The same value written
+    differently is no change; a field the website gives for the first time is none either."""
+    before: dict[str, Any] = s.get("crawled") or {}
+    changes: list[dict[str, Any]] = s.setdefault("contact_changes", [])
+    for f in CONTACT_FIELDS:
+        old, new = before.get(f), found.get(f)
+        if old and new and not same(f, old, new):
+            changes.append({"field": f, "old": old, "new": new, "at": now or time.time()})
+    del changes[:-MAX_CHANGES]
+    if not changes:
+        del s["contact_changes"]
 # paths an OSM link may have that still mean the whole website, not one page of it
 WHOLE_SITE = re.compile(r"/?((index|default|home|start|welkom)(\.[a-z]+)?|nl|nl-nl|nl_nl|en)?/?", re.I)
 
@@ -1316,6 +1340,9 @@ def contact_of(s: dict[str, Any]) -> dict[str, dict[str, Any]]:
         c, o = crawled.get(f), osm.get(f)
         if c:
             out[f] = {"value": c, "source": "crawl", **({"osm": o} if o and not same(f, c, o) else {})}
+            last = next((x for x in reversed(s.get("contact_changes") or []) if x["field"] == f), None)
+            if last and same(f, last["new"], c):  # changed on the website: since when, and what it was
+                out[f].update(changed=last["at"], was=last["old"])
         elif o:
             out[f] = {"value": o, "source": "osm"}
     return out
