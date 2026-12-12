@@ -8,6 +8,7 @@ where that goes), with real columns instead of JSON blobs, so it can be asked th
   site_docs    which documents each website produced (was a list per website in sites.json)
   excluded     removed websites, in order
   suggestions  websites local sites link to; dismissed: the ones the operator turned down
+               (and why, as JSON in value)
   pages        per website (scope) one row per page: validators, hash, kind, dates, and
                next_due, when the revisit policy wants it again (indexed)
   page_docs    which documents each page produced: "is this document still produced
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS site_docs (site TEXT NOT NULL, doc TEXT NOT NULL, UNI
 CREATE INDEX IF NOT EXISTS site_docs_doc ON site_docs (doc);
 CREATE TABLE IF NOT EXISTS excluded (pos INTEGER PRIMARY KEY, host TEXT, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS suggestions (host TEXT NOT NULL UNIQUE, n INTEGER, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS dismissed (host TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS dismissed (host TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pages (scope TEXT NOT NULL, url TEXT NOT NULL,
     v INTEGER, fetched REAL, status INTEGER, etag TEXT, lm TEXT, kind TEXT, published TEXT,
     hash TEXT, last_event TEXT, sim INTEGER, next_due REAL, extra TEXT,
@@ -108,6 +109,8 @@ class NodeDB:
             self.db.execute("PRAGMA synchronous = NORMAL")
             _convert_old_crawl_tables(self.db)
             self.transaction(create)
+            if "value" not in _columns(self.db, "dismissed"):  # from before the reasons
+                self.db.execute("ALTER TABLE dismissed ADD COLUMN value TEXT")
             self.db.execute("INSERT OR IGNORE INTO meta VALUES ('version', ?)", (str(VERSION),))
 
     @classmethod

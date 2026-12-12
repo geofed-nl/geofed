@@ -132,6 +132,12 @@ class Busy(Exception):
     """Too many proposals just now: try again later."""
 
 
+# why a suggestion was dismissed (the operator picks one; the labels are dismiss.reason.<code>
+# in the locale files). "other" needs a note.
+DISMISS_REASONS = ("broad", "brand", "elsewhere", "platform", "webmaker", "cookies", "cdn",
+                   "dead", "duplicate", "other")
+
+
 class SiteError(ValueError):
     pass
 
@@ -244,7 +250,7 @@ class SiteManager:
         self.sites: dict[str, dict[str, Any]] = {}
         self.excluded: list[dict[str, Any]] = []          # removed sites: {url, host, scope, name, at}
         self.suggestions: dict[str, dict[str, Any]] = {}  # websites linked from local sites: host -> {url, n, from, at}
-        self.dismissed: set[str] = set()        # suggestions the operator turned down
+        self.dismissed: dict[str, dict[str, Any]] = {}  # suggestions turned down: host -> {reason, note, at}
         self.config_imported = False            # the config's seeds are copied into the list once
         self.area_version = AREA_VERSION
         self.osm_import: dict[str, Any] | None = None  # what the last OpenStreetMap import found
@@ -257,7 +263,7 @@ class SiteManager:
         self.db = NodeDB.beside(self.path)
         self.crawl_store = CrawlStore(db=self.db)
         self._written: dict[str, Any] = {"sites": {}, "docs": {}, "excluded": None, "suggestions": {},
-                               "dismissed": set(), "meta": {}}  # what the database holds
+                               "dismissed": {}, "meta": {}}  # what the database holds
         if self.path and self.path.exists():  # a sites.json: taken over
             raw: Any = json.loads(self.path.read_text(encoding="utf-8"))
             # older files: just the list of manual sites
@@ -304,7 +310,8 @@ class SiteManager:
         self.area_version = data.get("area_version", 0)
         self.osm_import = data.get("osm_import")
         self.suggestions = data.get("suggestions", {})
-        self.dismissed = set(data.get("dismissed", []))
+        dismissed: list[str] | dict[str, dict[str, Any]] = data.get("dismissed", {})  # a list: before the reasons
+        self.dismissed = {h: {} for h in dismissed} if isinstance(dismissed, list) else dict(dismissed)
 
     def stored(self) -> dict[str, Any]:
         """The list as the database holds it, in the shape sites.json had."""
@@ -325,7 +332,8 @@ class SiteManager:
                     "osm_import": meta.get("osm_import"),
                     "suggestions": {h: json.loads(v) for h, v in
                                     db.execute("SELECT host, value FROM suggestions ORDER BY rowid")},
-                    "dismissed": sorted(h for (h,) in db.execute("SELECT host FROM dismissed"))}
+                    "dismissed": {h: json.loads(v) if v else {} for h, v in
+                                  db.execute("SELECT host, value FROM dismissed ORDER BY host")}}
         return self.db.run(read)
 
     def _crawl_state(self, s: dict[str, Any], revisit_hours: dict[str, Any] | None = None) -> CrawlState:
@@ -356,7 +364,7 @@ class SiteManager:
             docs[sid] = tuple(s.get("doc_ids", ()))
         return {"sites": sites, "docs": docs, "excluded": dumps(self.excluded),
                 "suggestions": {h: dumps(v) for h, v in self.suggestions.items()},
-                "dismissed": set(self.dismissed),
+                "dismissed": {h: dumps(v) for h, v in self.dismissed.items()},
                 "meta": {"config_imported": self.config_imported, "area_version": self.area_version,
                          "osm_import": self.osm_import}}
 
@@ -386,8 +394,8 @@ class SiteManager:
         sug_put = [(h, json.loads(v).get("n"), v) for h, v in now["suggestions"].items()
                    if was["suggestions"].get(h) != v]
         sug_del = [(h,) for h in was["suggestions"] if h not in now["suggestions"]]
-        dis_add = [(h,) for h in now["dismissed"] - was["dismissed"]]
-        dis_del = [(h,) for h in was["dismissed"] - now["dismissed"]]
+        dis_put = [(h, v) for h, v in now["dismissed"].items() if was["dismissed"].get(h) != v]
+        dis_del = [(h,) for h in was["dismissed"] if h not in now["dismissed"]]
         meta = {k: v for k, v in now["meta"].items() if was["meta"].get(k, object()) != v}
 
         def write(db: sqlite3.Connection) -> None:
@@ -407,13 +415,14 @@ class SiteManager:
             db.executemany("INSERT INTO suggestions VALUES (?, ?, ?) ON CONFLICT (host) DO UPDATE "
                            "SET n = excluded.n, value = excluded.value", sug_put)
             db.executemany("DELETE FROM suggestions WHERE host = ?", sug_del)
-            db.executemany("INSERT OR IGNORE INTO dismissed VALUES (?)", dis_add)
+            db.executemany("INSERT INTO dismissed VALUES (?, ?) ON CONFLICT (host) DO UPDATE "
+                           "SET value = excluded.value", dis_put)
             db.executemany("DELETE FROM dismissed WHERE host = ?", dis_del)
             for k, v in meta.items():
                 NodeDB.set_meta(db, k, v)
 
         if gone or changed or doc_adds or doc_dels or excluded is not None or sug_put or sug_del \
-                or dis_add or dis_del or meta:
+                or dis_put or dis_del or meta:
             self.db.write(write)
 
     def public(self, s: dict[str, Any]) -> dict[str, Any]:
@@ -974,22 +983,32 @@ class SiteManager:
 
     def dismissed_list(self) -> list[dict[str, Any]]:
         """The suggestions the operator turned down, so they can be put back."""
-        return sorted((self._suggestion(h, self.suggestions.get(h, {})) for h in self.dismissed),
-                      key=lambda x: x["host"])
+        return sorted(({**self._suggestion(h, self.suggestions.get(h, {})), **why}
+                       for h, why in self.dismissed.items()), key=lambda x: x["host"])
 
-    def dismiss(self, host: str) -> dict[str, Any]:
-        """No longer suggested. What was found about it is kept, for "Terugzetten"."""
-        host = _key(host)
-        self.dismissed.add(host)
+    def dismiss(self, host: str, reason: str | None = None, note: str = "") -> dict[str, Any]:
+        """No longer suggested, and why (one of DISMISS_REASONS, and a note). What was found
+        about it is kept, for "Terugzetten". Dismissing it again changes the reason."""
+        host, note = _key(host), note.strip()
+        if reason is not None and reason not in DISMISS_REASONS:
+            raise SiteError(f"onbekende reden: {reason}")
+        if reason == "other" and not note:
+            raise SiteError("Schrijf bij 'Anders' waarom je deze website negeert.")
+        why: dict[str, Any] = {"at": time.time()}
+        if reason:
+            why["reason"] = reason
+        if note:
+            why["note"] = note
+        self.dismissed[host] = why
         self._save()
-        return {"dismissed": host}
+        return {"dismissed": host, **why}
 
     def undismiss(self, host: str) -> dict[str, Any]:
         """A dismissed suggestion back among the suggestions."""
         host = _key(host)
         if host not in self.dismissed:
             raise KeyError(host)
-        self.dismissed.discard(host)
+        del self.dismissed[host]
         self._save()
         return {"undismissed": host}
 

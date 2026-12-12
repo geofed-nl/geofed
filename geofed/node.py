@@ -106,6 +106,12 @@ class HostIn(BaseModel):
     host: str = Field(max_length=300)
 
 
+class DismissIn(BaseModel):
+    host: str = Field(max_length=300)
+    reason: str | None = Field(default=None, max_length=30)  # one of sites.DISMISS_REASONS
+    note: str = Field(default="", max_length=300)
+
+
 class PlacesIn(BaseModel):
     names: list[dict[str, Any]] = Field(max_length=2000)
     postcodes: list[str] | None = Field(default=None, max_length=500)
@@ -1366,10 +1372,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return await at_region(rid, request, local)
 
     @app.post("/regions/{rid}/sites/suggestions/dismiss", dependencies=ADMIN)
-    async def dismiss_suggestion(rid: str, body: HostIn, request: Request):
-        """A suggested website that does not belong in the list: no longer suggested."""
+    async def dismiss_suggestion(rid: str, body: DismissIn, request: Request):
+        """A suggested website that does not belong in the list: no longer suggested, and why."""
         async def local():
-            return node.sites.dismiss(body.host)
+            return node.sites.dismiss(body.host, body.reason, body.note)
         return await at_region(rid, request, local)
 
     @app.post("/regions/{rid}/sites/suggestions/undismiss", dependencies=ADMIN)

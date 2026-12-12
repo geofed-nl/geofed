@@ -88,13 +88,13 @@ def test_sites_json_is_taken_over_and_saves_write_only_what_changed(tmp_path: Pa
     assert writes == ["INSERT OR IGNORE INTO site_docs VALUES ('s1', 'd3')"]  # one row, not the whole list
     m.db.db.set_trace_callback(None)
 
-    m.dismissed.discard("d.example")
+    m.dismissed.pop("d.example")
     m.suggestions.pop("c.example")
     del m.sites["s2"]
     m._save()
     again = SiteManager(node, str(path)).stored()
     assert [s["id"] for s in again["sites"]] == ["s1"] and again["sites"][0]["doc_ids"] == ["d1", "d2", "d3"]
-    assert again["suggestions"] == {} and again["dismissed"] == [] and again["config_imported"] is True
+    assert again["suggestions"] == {} and again["dismissed"] == {} and again["config_imported"] is True
     assert [e["host"] for e in again["excluded"]] == ["x.example"]
 
 
@@ -117,3 +117,22 @@ def test_the_geocache_is_taken_over_and_not_found_expires(tmp_path: Path) -> Non
     g.db.transaction(lambda c: c.execute("UPDATE geocache SET fetched = ?", (time.time() - EMPTY_TTL_S - 1,)))
     g = ReverseGeocoder(cast(Node, None), str(tmp_path / "geocache.json"))
     assert g.cache == {"1.00000,2.00000": "Straat 1"}  # a week-old "not found" is asked again
+
+
+def test_dismissed_suggestions_of_before_the_reasons_are_kept(tmp_path: Path) -> None:
+    """A node.sqlite whose dismissed table has only hosts: the column for why is added, the
+    hosts stay dismissed (without a reason), and a reason given now is stored."""
+    from types import SimpleNamespace
+    from geofed.sites import SiteManager
+    path = tmp_path / "node.sqlite"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE dismissed (host TEXT PRIMARY KEY) WITHOUT ROWID")
+    old.execute("INSERT INTO dismissed VALUES ('oud.example')")
+    old.commit(); old.close()
+    node = cast(Node, SimpleNamespace())
+    m = SiteManager(node, str(tmp_path / "sites.json"))
+    assert m.dismissed == {"oud.example": {}}
+    m.dismiss("nieuw.example", "webmaker")
+    m.db.flush()
+    again = SiteManager(node, str(tmp_path / "sites.json")).stored()["dismissed"]
+    assert again["oud.example"] == {} and again["nieuw.example"]["reason"] == "webmaker"

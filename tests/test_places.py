@@ -9,7 +9,7 @@ import pytest
 
 from geofed.node import Config, Node
 from geofed.places import Matcher, PlacesError, clean_names
-from geofed.sites import SiteIn, SiteManager
+from geofed.sites import SiteError, SiteIn, SiteManager
 
 
 class AskedNode(Node):
@@ -142,10 +142,11 @@ def test_links_to_other_websites_become_suggestions(node: AskedNode) -> None:
     sugg = node.sites.suggestion_list()
     assert [x["host"] for x in sugg] == ["sponsor.example"]              # facebook is never suggested
     assert sugg[0]["from"] == ["club.example"] and sugg[0]["url"] == "https://www.sponsor.example/"
-    node.sites.dismiss("sponsor.example")
+    node.sites.dismiss("sponsor.example", "brand")
     assert node.sites.suggestion_list() == []
-    # a dismissed suggestion is kept, listed apart, and can be put back
-    assert node.sites.dismissed_list() == sugg
+    # a dismissed suggestion is kept, listed apart with why, and can be put back
+    [dis] = node.sites.dismissed_list()
+    assert {k: v for k, v in dis.items() if k != "at"} == {**sugg[0], "reason": "brand"}
     node.sites.undismiss("sponsor.example")
     assert node.sites.suggestion_list() == sugg and node.sites.dismissed_list() == []
     with pytest.raises(KeyError):
@@ -155,7 +156,7 @@ def test_links_to_other_websites_become_suggestions(node: AskedNode) -> None:
 def test_links_to_a_dismissed_website_are_still_counted(node: AskedNode) -> None:
     """Dismissed before its links were kept (an older version threw them away): the next crawl
     of a site linking to it fills them in again, and it is still not suggested."""
-    node.sites.dismissed.add("sponsor.example")
+    node.sites.dismissed["sponsor.example"] = {}
     assert node.sites.dismissed_list() == [{"host": "sponsor.example", "url": "https://sponsor.example",
                                             "links": 0, "from": []}]
     s = node.sites.add(SiteIn(url="club.example", crawl=False))
@@ -232,3 +233,21 @@ def test_street_and_site_names_are_known_words(node: AskedNode) -> None:
     node.places._known = (-math.inf, frozenset())
     words = node.places.known_words()
     assert {"taalstraat", "miertstraat"} <= words and "van" not in words
+
+
+def test_a_dismissed_suggestion_keeps_why(node: AskedNode) -> None:
+    """The operator picks a reason (and with "other" writes one); it is kept, can be changed,
+    and goes when the suggestion is put back."""
+    node.sites.suggestions["cdn.example"] = {"url": "https://cdn.example/", "n": 4, "from": []}
+    with pytest.raises(SiteError):
+        node.sites.dismiss("cdn.example", "nonsense")
+    with pytest.raises(SiteError):
+        node.sites.dismiss("cdn.example", "other", "  ")  # "other" without a note
+    assert node.sites.dismissed == {}
+    node.sites.dismiss("cdn.example", "cdn")
+    assert node.sites.dismissed_list()[0]["reason"] == "cdn"
+    node.sites.dismiss("cdn.example", "other", " lettertypen van de gemeente ")  # changed
+    [dis] = node.sites.dismissed_list()
+    assert (dis["reason"], dis["note"]) == ("other", "lettertypen van de gemeente")
+    node.sites.undismiss("cdn.example")
+    assert node.sites.dismissed == {} and node.sites.suggestion_list()[0]["host"] == "cdn.example"
