@@ -261,7 +261,7 @@ How a website is crawled is its **crawl type** (`profiles` in the API). What the
 - **Several crawl types:** the site gets the most generous value of each setting and the links of every profile first.
 - **No crawl type:** the node's defaults apply (50 pages, depth 3), and the site is only crawled when someone starts it.
 - **Page limit:** a `max_pages` set on the site wins over its crawl type.
-- **Re-crawling:** scheduled crawls are incremental: unchanged pages cost one cheap request, or none until their revisit time.
+- **Re-crawling:** scheduled crawls are incremental: unchanged pages cost one cheap request, or none until their revisit time. A crawl that a restart cut off (queued or running at the time) is taken up again within five minutes of the node starting, also when it was the site's first.
 - **Before OSM tags:** sites stored with `types` and Dutch keys (`overheid`, `bedrijf`, …) are converted to `profiles` once, when the node starts.
 - **Before the four crawl types:** `government`, `association` and `personal` (and their Dutch keys) are read as `website`.
 
