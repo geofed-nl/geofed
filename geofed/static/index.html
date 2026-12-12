@@ -33,7 +33,7 @@
 
     <section id="v-status" class="sites" hidden>
       <h2 id="st-title">{{status.title}}</h2>
-      <p class="lead">{{status.lead}}</p>
+      <p class="lead" id="st-lead" hidden>{{status.lead}}</p>
       <div class="st-sum" id="st-sum"></div>
       <div id="st-tree"></div>
       <div id="st-missed" class="admin" hidden>
@@ -169,7 +169,8 @@
     </section>
 
     <section id="v-sites" class="sites" hidden>
-      <h2 id="s-title">{{sites.title}}</h2>
+      <div class="s-top"><h2 id="s-title">{{sites.title}}</h2>
+        <button class="btn admin" id="s-new">{{sites.add.title}}</button></div>
       <p class="lead" id="s-lead">{{sites.lead}}</p>
       <div id="s-elsewhere" class="f" hidden></div>
       <p class="f lock-note">{{sites.lock_note}}</p>
@@ -184,10 +185,8 @@
           <div class="row" style="flex:none"><button class="btn" id="p-send">{{sites.propose.submit}}</button></div>
           <div class="meta" id="p-msg"></div>
         </form>
-        <nav class="types stabs" id="s-tabs" hidden><a data-tab="sites" class="on">{{sites.title}} <span class="n" id="t-sites"></span></a><a data-tab="sugg" class="manage">{{sites.tab.suggested}} <span class="n" id="t-sugg"></span></a><a data-tab="dis" class="manage">{{sites.tab.dismissed}} <span class="n" id="t-dis"></span></a><a data-tab="ex" class="manage">{{sites.tab.excluded}} <span class="n" id="t-ex"></span></a></nav>
+        <nav class="types stabs" id="s-tabs" hidden><a data-tab="sites" class="on">{{sites.title}} <span class="n" id="t-sites"></span></a><a data-tab="busy" class="manage">{{sites.tab.busy}} <span class="n" id="t-busy"></span></a><a data-tab="sugg" class="manage">{{sites.tab.suggested}} <span class="n" id="t-sugg"></span></a><a data-tab="dis" class="manage">{{sites.tab.dismissed}} <span class="n" id="t-dis"></span></a><a data-tab="ex" class="manage">{{sites.tab.excluded}} <span class="n" id="t-ex"></span></a></nav>
         <div class="slist-head" id="s-head" hidden>
-          <h3 id="s-count"></h3>
-          <button class="btn admin" id="s-new">{{sites.add.title}}</button>
           <button class="sec admin" id="s-all">{{sites.crawl_all}}</button>
           <button class="sec admin" id="s-osm" title="{{sites.osm_import.title}}">{{sites.osm_import}}</button>
           <span class="f admin" id="s-osm-last"></span>

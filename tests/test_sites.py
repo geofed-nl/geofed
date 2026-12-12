@@ -374,7 +374,7 @@ def test_excluded_sites_can_be_allowed_back_or_forgotten(node: Node) -> None:
         # the crawl error sticks to the removed site
         assert {e["url"]: e["error"] for e in node.sites.excluded}["https://een.example/"] == "ConnectError: geen verbinding"
 
-        # weer toestaan: back in the list, as it was (not crawled yet)
+        # terugzetten: back in the list, as it was (not crawled yet)
         back = node.sites.include("https://een.example/")["site"]
         assert (back["name"], back["local"], back["max_pages"], back["pinned"], back["lat"], back["state"]) == \
                ("Een", False, 7, True, 51.65, "new")
@@ -558,7 +558,7 @@ def test_visitors_propose_websites_and_the_operator_decides(tmp_path: Path, monk
             await c.post("/regions/vught/sites/suggestions/dismiss", json={"host": "nee.example"}, headers=op)
             out["dismissed"] = [(await add({"url": "nee.example", "note": "toch handig"})).json() for _ in range(2)]
             weg = (await c.post("/regions/vught/sites", json={"url": "weg.example", "crawl": False}, headers=op)).json()
-            await c.delete(f"/regions/vught/sites/{weg['id']}", headers=op)       # removed: Uitgesloten
+            await c.delete(f"/regions/vught/sites/{weg['id']}", headers=op)       # removed: Verwijderd
             out["excluded"] = (await add({"url": "https://weg.example/", "note": "weer actief"})).json()
             out["more"] = [(await add({"url": f"site{i}.example"})).status_code for i in range(3)]
             out["visitor_view"] = (await c.get("/regions/vught/sites")).json()
