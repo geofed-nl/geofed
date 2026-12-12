@@ -1380,6 +1380,28 @@ function exRow(e) {
   </div>`;
 }
 
+// The lists are refreshed every few seconds (loadSites): only what changed is replaced, so a row
+// being hovered, clicked or chosen in stays as it is. Each element remembers the HTML it came from.
+function patchChildren(parent, fresh) {
+  const old = [...parent.childNodes];
+  const html = n => n.nodeType === 1 ? n.outerHTML : n.textContent;
+  const nested = n => n.classList?.contains("stable") || n.classList?.contains("srow");  // a table, a row: cell by cell
+  const mark = n => { n._html = html(n); if (nested(n)) n.childNodes.forEach(mark); };
+  if (old.length !== fresh.length) { fresh.forEach(mark); parent.replaceChildren(...fresh); return; }
+  fresh.forEach((n, i) => {
+    const o = old[i], h = html(n);
+    if (o._html === h) return;
+    if (n.nodeType === 1 && o.nodeType === 1 && n.className === o.className && nested(n)
+        && [...n.attributes].every(a => o.getAttribute(a.name) === a.value)) {
+      patchChildren(o, [...n.childNodes]); o._html = h;
+    } else { mark(n); o.replaceWith(n); }
+  });
+}
+let listWaiting = false;  // a refresh held back while a menu in the list is in use
+$("s-list").addEventListener("focusout", () => setTimeout(() => {
+  if (listWaiting && !$("s-list").contains(document.activeElement)) renderSites(lastSites, lastExcluded);
+}));
+
 function renderSites(sites, excluded = [], force = false, suggestions = lastSuggestions) {
   const list = $("s-list");
   if (document.body.classList.contains("locked")) siteTab = "sites";  // the other tabs are the operator's
@@ -1427,7 +1449,12 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     html = `<div class="hint">${t("sites.hint.ex")}</div>` +
       (empty || `<div class="stable t-ex">${head}${slice.map(exRow).join("")}</div>` + pg);
   }
-  list.innerHTML = html;
+  // a menu being chosen in (a reason to dismiss, the page size): the refresh waits until it is left
+  listWaiting = !force && document.activeElement?.tagName === "SELECT" && list.contains(document.activeElement);
+  if (listWaiting) return;
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  patchChildren(list, [...tpl.content.childNodes]);
   list.querySelectorAll("[data-sort]").forEach(b => b.onclick = () => {
     const L = LISTS[b.dataset.list], key = b.dataset.sort;
     if (L.sort === key) L.dir = -L.dir; else { L.sort = key; L.dir = DESC_FIRST.has(key) ? -1 : 1; }
@@ -1446,6 +1473,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     $("s-filter").value = a.dataset.same; LISTS.sites.page = 0; renderSites(lastSites, lastExcluded, true);
   });
   list.querySelectorAll("[data-dismiss]").forEach(sel => sel.onchange = async () => {
+    sel.blur();  // chosen: the list may refresh again
     const host = sel.dataset.dismiss, reason = sel.value;
     // a reason from the list says enough; with "Anders" the operator writes it
     const note = reason === "other" ? prompt(t("dismiss.note", { host }), "") : "";
