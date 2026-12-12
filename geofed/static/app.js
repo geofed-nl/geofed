@@ -1276,7 +1276,7 @@ const SORT_KEYS = {
            pages: s => s.doc_count || 0, crawled: s => s.last_crawl || 0,
            settings: s => `${s.local === false ? 1 : 0} ${(s.crawl_profiles || []).join(",")}` },
   sugg: { host: x => x.host, from: x => (x.visitor ? 1e6 + 1e3 * x.visitor.times : 0) + (x.osm ? 5e5 : 0) + x.from.length * 1e2 + Math.min(x.links, 99), links: x => x.links },
-  dis: { host: x => x.host, from: x => x.from.length, links: x => x.links },
+  dis: { host: x => x.host, from: x => x.from.length, links: x => x.links, reason: x => reasonText(x).toLowerCase() || "\uffff" },
   ex: { name: e => (e.name || e.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), url: e => e.url, at: e => e.at || 0 },
 };
 const DESC_FIRST = new Set(["pages", "crawled", "from", "links", "at"]);  // numbers and dates: highest first
@@ -1330,9 +1330,16 @@ function suggRow(x) {
     <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
     <div class="c-num">${x.links}</div>
     <div class="acts admin"><button class="sec" data-suggest="${esc(x.url)}" data-key="${esc(x.host)}" data-name="${esc(name)}" data-scope="${esc(x.scope || "")}">${t("sugg.add")}</button>
-      <button class="sec" data-dismiss="${esc(x.host)}">${t("sugg.dismiss")}</button></div>
+      ${reasonPick(x.host, t("sugg.dismiss"))}</div>
   </div>`;
 }
+// why a suggestion is dismissed: picking a reason dismisses it (sites.DISMISS_REASONS; "other" asks for a note)
+const DISMISS_REASONS = ["broad", "brand", "elsewhere", "platform", "webmaker", "cookies", "cdn", "dead", "duplicate", "other"];
+const reasonPick = (host, label) => `<select class="sec" data-dismiss="${esc(host)}" title="${t("dismiss.pick")}">
+  <option value="" selected disabled>${esc(label)}</option>
+  ${DISMISS_REASONS.map(r => `<option value="${r}">${t(`dismiss.reason.${r}`)}</option>`).join("")}</select>`;
+// with "Anders" the note is the reason
+const reasonText = x => [x.reason && x.reason !== "other" ? t(`dismiss.reason.${x.reason}`) : "", x.note ? `“${x.note}”` : ""].filter(Boolean).join(" · ");
 // how often visitors proposed it, and their notes (Voorgestelde websites, Genegeerd, Uitgesloten)
 const wanted = v => v ? `<div class="vnote">${tn("sugg.wanted", v.times)}</div>` +
   (v.notes || []).map(n => `<div class="vnote">“${esc(n)}”</div>`).join("") : "";
@@ -1343,7 +1350,9 @@ function disRow(x) {
     <div class="c-name"><div class="t"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.host)}</a></div>${wanted(x.visitor)}</div>
     <div class="c-mute c-clip" title="${esc(from)}">${esc(from)}</div>
     <div class="c-num">${x.links || ""}</div>
-    <div class="acts admin"><button class="sec" data-undismiss="${esc(x.host)}">${t("dismissed.restore")}</button></div>
+    <div class="c-mute" title="${esc(reasonText(x))}">${esc(reasonText(x)) || `<i>${t("dismiss.reason.none")}</i>`}</div>
+    <div class="acts admin">${reasonPick(x.host, t("dismissed.change"))}
+      <button class="sec" data-undismiss="${esc(x.host)}">${t("dismissed.restore")}</button></div>
   </div>`;
 }
 function exRow(e) {
@@ -1367,7 +1376,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   const lists = {
     sites: sites.filter(s => match(`${s.name} ${s.url} ${profileNames(s.crawl_profiles).join(" ")} ${kindNames(s.tags)} ${tagText(s.tags)} ${s.osm || ""}`)),
     sugg: suggestions.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")} ${(x.osm || []).map(p => `${p.name} ${kindNames(p.tags)} ${tagText(p.tags)}`).join(" ")}`)),
-    dis: lastDismissed.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")}`)),
+    dis: lastDismissed.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")} ${reasonText(x)}`)),
     ex: excluded.filter(e => match(`${e.name || ""} ${e.url}`)),
   };
   const totals = { sites: sites.length, sugg: suggestions.length, dis: lastDismissed.length, ex: excluded.length };
@@ -1394,7 +1403,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
     html = `<div class="hint">${t("sites.hint.sugg")}</div>` +
       (empty || `<div class="stable t-sugg">${head}${slice.map(suggRow).join("")}</div>` + pg);
   } else if (siteTab === "dis") {
-    const head = `<div class="stable-head">${th("dis", "host", t("list.col.website"))}${th("dis", "from", t("list.col.linked_from"))}${th("dis", "links", t("list.col.links"))}<div></div></div>`;
+    const head = `<div class="stable-head">${th("dis", "host", t("list.col.website"))}${th("dis", "from", t("list.col.linked_from"))}${th("dis", "links", t("list.col.links"))}${th("dis", "reason", t("list.col.reason"))}<div></div></div>`;
     html = `<div class="hint">${t("sites.hint.dis")}</div>` +
       (empty || `<div class="stable t-dis">${head}${slice.map(disRow).join("")}</div>` + pg);
   } else {
@@ -1420,9 +1429,14 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   list.querySelectorAll("[data-same]").forEach(a => a.onclick = () => {  // show the other one
     $("s-filter").value = a.dataset.same; LISTS.sites.page = 0; renderSites(lastSites, lastExcluded, true);
   });
-  list.querySelectorAll("[data-dismiss]").forEach(b => b.onclick = async () => {
-    await fetch(`/regions/${encodeURIComponent(region)}/sites/suggestions/dismiss`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ host: b.dataset.dismiss }) });
+  list.querySelectorAll("[data-dismiss]").forEach(sel => sel.onchange = async () => {
+    const host = sel.dataset.dismiss, reason = sel.value;
+    // a reason from the list says enough; with "Anders" the operator writes it
+    const note = reason === "other" ? prompt(t("dismiss.note", { host }), "") : "";
+    if (note === null || (reason === "other" && !note.trim())) { sel.value = ""; return; }
+    const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/suggestions/dismiss`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ host, reason, note }) });
+    if (!res.ok) msg(errText(await res.json()), "err");
     loadSites();
   });
   list.querySelectorAll("[data-undismiss]").forEach(b => b.onclick = async () => {

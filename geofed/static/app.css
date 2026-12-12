@@ -171,7 +171,9 @@ body.locked #s-tabs .manage { display:none !important }  /* visitors see the cra
   grid-template-columns:minmax(180px, 2.2fr) max-content max-content max-content minmax(120px, 1.6fr) max-content }
 .stable-head, .srow.site { grid-column:1 / -1; display:grid; grid-template-columns:subgrid; row-gap:2px; align-items:center }
 .stabs .n { color:var(--mute); font-size:12px; margin-left:3px } .stabs .n:empty { display:none }
-.stable.t-sugg, .stable.t-dis, .stable.t-ex { grid-template-columns:minmax(160px, 1.2fr) minmax(0, 2fr) max-content max-content }
+.stable.t-sugg, .stable.t-ex { grid-template-columns:minmax(160px, 1.2fr) minmax(0, 2fr) max-content max-content }
+.stable.t-dis { grid-template-columns:minmax(160px, 1.2fr) minmax(0, 1.5fr) max-content minmax(0, 1.2fr) max-content }
+select.sec { padding:3px 6px } select.sec[data-dismiss] { width:8.5em }
 .stable-head .th { background:none; border:0; padding:0; color:inherit; font:inherit; letter-spacing:inherit; text-transform:inherit; cursor:pointer; text-align:left }
 .stable-head .th:hover, .stable-head .th.on { color:var(--ink) }
 .c-clip { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
