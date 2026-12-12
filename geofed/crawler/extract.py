@@ -378,12 +378,18 @@ EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
 
 
 def phone_number(raw: object) -> str | None:
-    """A phone number as written, if it looks like one (8 to 15 digits)."""
+    """A phone number as written, if it looks like one (8 to 15 digits). schema.org allows a
+    list ("telephone": ["+31…", …]): the first that is one."""
+    if isinstance(raw, list):
+        return next((x for x in map(phone_number, cast("list[object]", raw)) if x), None)
     text = " ".join(unquote(str(raw or "")).split()).removeprefix("tel:").strip()
-    return text if 8 <= len(re.sub(r"\D", "", text)) <= 15 and not re.search(r"[a-zA-Z]", text) else None
+    return text if 8 <= len(re.sub(r"\D", "", text)) <= 15 and re.fullmatch(r"[\d\s+()./-]+", text) else None
 
 
 def email_address(raw: object) -> str | None:
+    """An e-mail address, lower case (from a list: the first that is one)."""
+    if isinstance(raw, list):
+        return next((x for x in map(email_address, cast("list[object]", raw)) if x), None)
     text = unquote(str(raw or "")).removeprefix("mailto:").split("?")[0].strip()
     return text.lower() if EMAIL.fullmatch(text) else None
 
