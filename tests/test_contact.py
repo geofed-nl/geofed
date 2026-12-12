@@ -37,6 +37,17 @@ def test_schema_org_first_then_the_links() -> None:
     assert extract("<p>niets</p>", "https://x.example/").contact == {}
 
 
+def test_schema_org_lists_give_their_first_valid_value() -> None:
+    # schema.org allows several values: "telephone": ["+31…"] (derouw.nl) is a number, not "['+31…']"
+    listed = ld({"@type": "Bakery", "name": "Patisserie", "telephone": ["geen", "+31736561463", "+31730000000"],
+                 "email": ["Info@Patisserie.example"]})
+    assert extract(listed, "https://patisserie.example/").contact == {
+        "phone": "+31736561463", "email": "info@patisserie.example"}
+    # written out as text it is no number; the next crawl's value is no change from it
+    assert extract(ld({"@type": "Bakery", "telephone": "['+31736561463']"}), "https://p.example/").contact == {}
+    assert same("phone", "['+31736561463']", "+31736561463")
+
+
 def test_opening_hours_specification_becomes_osm_syntax() -> None:
     spec = [{"@type": "OpeningHoursSpecification", "dayOfWeek": [f"https://schema.org/{d}" for d in
              ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")], "opens": "08:00:00", "closes": "17:00:00"},
