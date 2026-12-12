@@ -163,6 +163,7 @@ body.locked #s-tabs .manage { display:none !important }  /* visitors see the cra
   #s-tabs, .side, .onmap, .admin, .manage, .lock-note, .setup, #nav-settings, #nav-login { display:none !important }
 }
 .s-main { container-type:inline-size; min-width:0; margin-top:6px } #s-msg:empty { display:none } #s-msg { margin:0 0 8px }
+.s-top { display:flex; align-items:flex-start; justify-content:space-between; gap:12px } .s-top #s-new { flex:none }
 .slist-head { display:flex; align-items:center; gap:10px; margin:0 0 6px; flex-wrap:wrap } .slist-head h3 { margin:0; font-size:15px }
 #s-filter { margin-left:auto; flex:0 1 260px; padding:6px 10px; border-radius:6px; border:1px solid var(--line);
             background:var(--panel); color:var(--ink); font:inherit; font-size:13px; outline:none } #s-filter:focus { border-color:var(--accent) }

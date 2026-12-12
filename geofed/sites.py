@@ -721,7 +721,7 @@ class SiteManager:
         for doc_id in s.get("doc_ids", []):
             self.doc_site.pop(doc_id, None)
         # so a command-line crawl does not bring it back
-        # (its settings are kept, so "Weer toestaan" can put it back as it was)
+        # (its settings are kept, so "Terugzetten" can put it back as it was)
         self.excluded.append({"url": s["url"], "host": s["host"], "scope": s.get("scope"),
                               "name": s.get("name", ""), "local": s.get("local", True),
                               "max_pages": s.get("max_pages"), "profiles": s.get("profiles") or [],
@@ -734,7 +734,7 @@ class SiteManager:
         return {"removed": site_id, "docs_removed": removed}
 
     def include(self, url: str) -> dict[str, Any]:
-        """"Weer toestaan": lift the exclusion and put the site back in the crawl list, with the
+        """"Terugzetten": lift the exclusion and put the site back in the crawl list, with the
         settings it had (not crawled yet: its pages were deleted when it was removed)."""
         e = next((x for x in self.excluded if x["url"] == url), None)
         if e is None:
@@ -931,7 +931,7 @@ class SiteManager:
         """A visitor proposes a website: it joins the suggestions, marked as proposed, for the
         operator to add or turn down. Nothing is fetched on a visitor's word. "status":
         "listed": in the crawl list already (also as an alias of an entry); "again": proposed
-        before, counted once more; "known": turned down (Genegeerd) or removed (Uitgesloten)
+        before, counted once more; "known": turned down (Genegeerd) or removed (Verwijderd)
         before, it stays there but the proposal counts; "received": a new proposal."""
         self._crawl_node_only()
         raw = body.url.strip()
@@ -1199,7 +1199,7 @@ class SiteManager:
                     s["state"] = "done"  # no new articles about the region is a normal outcome
                 elif stats.sites == 0:  # not a single request: the website itself is on the skip list
                     s["state"] = "error"
-                    s["error"] = ("Niet gecrawld: deze website valt onder een uitgesloten of overgeslagen "
+                    s["error"] = ("Niet gecrawld: deze website valt onder een verwijderde of overgeslagen "
                                   "website. Er is geen verzoek naar de site gedaan.")
                 elif stats.fetched == 0 and not (stats.not_modified or stats.not_due):
                     s["state"] = "error"

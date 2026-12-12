@@ -179,7 +179,7 @@ def test_a_website_under_an_excluded_domain_says_why_it_is_not_crawled(node: Nod
         return node.sites.get(k["id"])
 
     k = asyncio.run(go())
-    assert k["state"] == "error" and "uitgesloten of overgeslagen" in k["error"]
+    assert k["state"] == "error" and "verwijderde of overgeslagen" in k["error"]
 
 
 def test_a_suggested_website_that_redirects_to_an_entry_becomes_its_alias(node: Node) -> None:

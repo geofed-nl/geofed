@@ -596,6 +596,9 @@ $("more").onclick = () => { want += PAGE; k = Math.min(100, k + PAGE); search();
 // clear evidence (its own coordinates, the site's pin or address); otherwise it is about the whole region.
 let region = null;
 const msg = (text, cls = "") => { $("s-msg").textContent = text; $("s-msg").className = "meta " + cls; };
+// "… wordt gecrawld": shown until those crawls are over (ids null: every crawl), then gone (loadSites)
+let crawlMsg = null;
+const msgWhileCrawling = (text, ids = null) => { msg(text, "ok"); crawlMsg = { text, ids }; };
 // a visitor proposes a website: it joins the operator's suggestions; nothing is crawled until they add it
 const pmsg = (text, cls = "") => { $("p-msg").textContent = text; $("p-msg").className = "meta " + cls; };
 $("voorstellen").addEventListener("submit", async ev => {
@@ -777,6 +780,10 @@ async function loadSites() {
     if (want !== region) return;
     if (!res.ok) { $("s-list").innerHTML = `<div class="f err">${esc(errText(r))}</div>`; return; }
     busy = r.sites.some(s => s.state === "crawling" || s.state === "queued");
+    if (crawlMsg && $("s-msg").textContent !== crawlMsg.text) crawlMsg = null;  // another message since
+    if (crawlMsg && !r.sites.some(s => (s.state === "crawling" || s.state === "queued") && (!crawlMsg.ids || crawlMsg.ids.includes(s.id)))) {
+      msg(""); crawlMsg = null;
+    }
     lastDismissed = r.dismissed || [];
     lastOsmImport = r.osm_import || null;
     renderSites(r.sites, r.excluded || [], false, r.suggestions || []);
@@ -852,6 +859,7 @@ function statusRow(n, depth) {
 
 function renderStatus(tree) {
   $("st-title").textContent = t("status.title", { name: tree.name });
+  $("st-lead").hidden = tree.role !== "aggregator";  // "all regions under this node": a crawl node has none
   if (tree.role !== "aggregator") {
     $("st-sum").innerHTML = t("status.crawl_node");
     $("st-tree").innerHTML = ""; $("c-form").hidden = true; return;
@@ -1263,9 +1271,11 @@ function siteRow(s) {
 // three lists in tabs (the crawl list, suggested and excluded websites), each sorted by a column
 // and in pages; the filter works on all three. Page and sort survive the refreshes during a crawl.
 let lastSites = [], lastExcluded = [], lastSuggestions = [], lastDismissed = [], lastOsmImport = null, siteTab = "sites";
-const SIZE_KEY = { sites: "sitePageSize", sugg: "suggPageSize", dis: "disPageSize", ex: "exPageSize" };
+const SIZE_KEY = { sites: "sitePageSize", busy: "busyPageSize", sugg: "suggPageSize", dis: "disPageSize", ex: "exPageSize" };
+const isBusy = s => s.state === "crawling" || s.state === "queued";
 const LISTS = {
   sites: { page: 0, sort: "name", dir: 1 },
+  busy: { page: 0, sort: "state", dir: 1 },  // crawling first, then the queue
   sugg: { page: 0, sort: "from", dir: -1 },  // proposed by visitors first, then by how many sites link
   dis: { page: 0, sort: "host", dir: 1 },
   ex: { page: 0, sort: "at", dir: -1 },
@@ -1275,6 +1285,9 @@ const SORT_KEYS = {
   sites: { name: s => (s.name || s.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), state: s => STATE_NL[s.state] || s.state,
            pages: s => s.doc_count || 0, crawled: s => s.last_crawl || 0,
            settings: s => `${s.local === false ? 1 : 0} ${(s.crawl_profiles || []).join(",")}` },
+  busy: { name: s => (s.name || s.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(),
+          state: s => s.state === "crawling" ? 0 : 1, pages: s => s.stats?.fetched || 0,
+          crawled: s => s.last_crawl || 0, settings: s => `${s.local === false ? 1 : 0} ${(s.crawl_profiles || []).join(",")}` },
   sugg: { host: x => x.host, from: x => (x.visitor ? 1e6 + 1e3 * x.visitor.times : 0) + (x.osm ? 5e5 : 0) + x.from.length * 1e2 + Math.min(x.links, 99), links: x => x.links },
   dis: { host: x => x.host, from: x => x.from.length, links: x => x.links, reason: x => reasonText(x).toLowerCase() || "\uffff" },
   ex: { name: e => (e.name || e.url.replace(/^https?:\/\/(www\.)?/, "")).toLowerCase(), url: e => e.url, at: e => e.at || 0 },
@@ -1340,7 +1353,7 @@ const reasonPick = (host, label) => `<select class="sec" data-dismiss="${esc(hos
   ${DISMISS_REASONS.map(r => `<option value="${r}">${t(`dismiss.reason.${r}`)}</option>`).join("")}</select>`;
 // with "Anders" the note is the reason
 const reasonText = x => [x.reason && x.reason !== "other" ? t(`dismiss.reason.${x.reason}`) : "", x.note ? `“${x.note}”` : ""].filter(Boolean).join(" · ");
-// how often visitors proposed it, and their notes (Voorgestelde websites, Genegeerd, Uitgesloten)
+// how often visitors proposed it, and their notes (Voorgestelde websites, Genegeerd, Verwijderd)
 const wanted = v => v ? `<div class="vnote">${tn("sugg.wanted", v.times)}</div>` +
   (v.notes || []).map(n => `<div class="vnote">“${esc(n)}”</div>`).join("") : "";
 function disRow(x) {
@@ -1371,23 +1384,24 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   const list = $("s-list");
   if (document.body.classList.contains("locked")) siteTab = "sites";  // the other tabs are the operator's
   lastSites = sites; lastExcluded = excluded; lastSuggestions = suggestions;
-  const busy = sites.filter(s => s.state === "crawling" || s.state === "queued").length;
+  const busy = sites.filter(isBusy).length;
   const q = $("s-filter").value.trim().toLowerCase();
   const match = text => !q || text.toLowerCase().includes(q);
   const lists = {
     sites: sites.filter(s => match(`${s.name} ${s.url} ${profileNames(s.crawl_profiles).join(" ")} ${kindNames(s.tags)} ${tagText(s.tags)} ${s.osm || ""}`)),
+    busy: [],  // the sites list's matches that are crawling or queued (below)
     sugg: suggestions.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")} ${(x.osm || []).map(p => `${p.name} ${kindNames(p.tags)} ${tagText(p.tags)}`).join(" ")}`)),
     dis: lastDismissed.filter(x => match(`${x.host} ${x.url} ${x.from.join(" ")} ${reasonText(x)}`)),
     ex: excluded.filter(e => match(`${e.name || ""} ${e.url}`)),
   };
-  const totals = { sites: sites.length, sugg: suggestions.length, dis: lastDismissed.length, ex: excluded.length };
+  lists.busy = lists.sites.filter(isBusy);
+  const totals = { sites: sites.length, busy, sugg: suggestions.length, dis: lastDismissed.length, ex: excluded.length };
   $("s-head").hidden = false;
   $("s-tabs").hidden = false;  // the other tabs are for managing (.manage): always there, also when empty
   for (const n in LISTS) $("t-" + n).textContent = q ? `${lists[n].length}/${totals[n]}` : totals[n] || "";
   document.querySelectorAll("#s-tabs a").forEach(a => a.classList.toggle("on", a.dataset.tab === siteTab));
-  const shown = lists[siteTab];  // sites.{count,filtered,empty,not_found}.{sites,sugg,dis,ex}
+  const shown = lists[siteTab];  // sites.{empty,not_found}.{sites,busy,sugg,dis,ex}
   const count = totals[siteTab];
-  $("s-count").textContent = q ? t(`sites.filtered.${siteTab}`, { shown: shown.length, total: count }) : tn(`sites.count.${siteTab}`, count);
   $("s-all").hidden = siteTab !== "sites" || !sites.length; $("s-all").disabled = busy === sites.length;
   $("s-osm").hidden = siteTab !== "sites" && siteTab !== "sugg";
   $("s-osm-last").textContent = lastOsmImport?.at && !$("s-osm").hidden ? t("sites.osm.last", { when: new Date(lastOsmImport.at * 1000).toLocaleString(LOCALE, { dateStyle: "short", timeStyle: "short" }) }) : "";
@@ -1396,8 +1410,9 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   const empty = !count ? `<div class="f">${t(`sites.empty.${siteTab}`)}</div>`
     : !shown.length ? `<div class="f">${t(`sites.not_found.${siteTab}`, { q: esc(q) })}</div>` : "";
   let html;
-  if (siteTab === "sites") {
-    const head = `<div class="stable-head">${th("sites", "name", t("list.col.website"))}${th("sites", "state", t("list.col.status"))}${th("sites", "pages", t("list.col.pages"))}${th("sites", "crawled", t("list.col.crawled"))}${th("sites", "settings", t("list.col.settings"))}<div></div></div>`;
+  if (siteTab === "sites" || siteTab === "busy") {  // the active crawls: the same rows, with their progress
+    const n = siteTab;
+    const head = `<div class="stable-head">${th(n, "name", t("list.col.website"))}${th(n, "state", t("list.col.status"))}${th(n, "pages", t("list.col.pages"))}${th(n, "crawled", t("list.col.crawled"))}${th(n, "settings", t("list.col.settings"))}<div></div></div>`;
     html = empty || `<div class="stable">${head}${slice.map(siteRow).join("")}</div>` + pg;
   } else if (siteTab === "sugg") {
     const head = `<div class="stable-head">${th("sugg", "host", t("list.col.website"))}${th("sugg", "from", t("list.col.proposed_by"))}${th("sugg", "links", t("list.col.links"))}<div></div></div>`;
@@ -1469,7 +1484,7 @@ function renderSites(sites, excluded = [], force = false, suggestions = lastSugg
   $("s-all").onclick = async () => {
     const res = await fetch(`/regions/${encodeURIComponent(region)}/sites/crawl`, { method: "POST" });
     const r = await res.json();
-    if (!res.ok) msg(errText(r), "err"); else msg(tn("sites.crawl_all", r.started), "ok");
+    if (!res.ok) msg(errText(r), "err"); else msgWhileCrawling(tn("sites.crawl_all", r.started));
     loadSites();
   };
   list.querySelectorAll(".srow[data-id]").forEach(el => {
@@ -1512,8 +1527,8 @@ async function siteAction(s, act) {
   }
   const r = await res.json();
   if (!res.ok) msg(errText(r), "err");
-  else msg(act === "remove" ? (r.docs_removed ? t("site.removed_docs", { url: s.url, n: r.docs_removed }) : t("site.removed", { url: s.url }))
-                            : t("site.crawl_started", { url: s.url }), "ok");
+  else if (act === "remove") msg(r.docs_removed ? t("site.removed_docs", { url: s.url, n: r.docs_removed }) : t("site.removed", { url: s.url }), "ok");
+  else msgWhileCrawling(t("site.crawl_started", { url: s.url }), [s.id]);
   loadSites();
 }
 
@@ -1611,7 +1626,8 @@ function openSite(s = null, pre = {}) {
       const r = await res.json();
       if (!res.ok) { smsg(errText(r), "err"); return; }
       $("site-modal").close();
-      msg(add ? t("sites.added", { url: r.url, region: regionName(peers[region]) || region }) : t("site.saved", { url: s.url }), "ok");
+      if (add && body.crawl) msgWhileCrawling(t("sites.added", { url: r.url, region: regionName(peers[region]) || region }), [r.id]);
+      else msg(t("site.saved", { url: s.url }), "ok");
       loadSites();
     } catch { smsg(t("error.unreachable"), "err"); }
     finally { $("sm-save").disabled = false; }
