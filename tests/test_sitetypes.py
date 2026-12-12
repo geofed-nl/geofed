@@ -165,6 +165,12 @@ def test_sites_with_a_profile_are_crawled_again_when_due(node: AskedNode) -> Non
     assert node.sites.due(now) == [daily["id"]]          # no profile: only by hand
     node.sites.get(monthly["id"])["last_crawl"] = now - 31 * 24 * 3600
     assert set(node.sites.due(now)) == {daily["id"], monthly["id"]}
+    # a crawl a restart cut off is taken up again, also before the site's first crawl and without a profile
+    for s in (plain, monthly):
+        node.sites.get(s["id"])["state"] = "interrupted"
+    node.sites.get(plain["id"]).pop("last_crawl")
+    assert set(node.sites.due(now)) == {plain["id"], daily["id"], monthly["id"]}
+    node.sites.get(plain["id"])["state"] = node.sites.get(monthly["id"])["state"] = "done"
     # removed and put back: the profiles, tags and object come back too
     asyncio.run(node.sites.remove(daily["id"]))
     back = node.sites.include("https://b.example/")["site"]

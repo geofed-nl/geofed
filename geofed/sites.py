@@ -1005,15 +1005,19 @@ class SiteManager:
             out["site_place"] = place_card(s)
         return out
 
-    # ---- the schedule: a site with a crawl profile is crawled again when it says so
+    # ---- the schedule: a site with a crawl profile is crawled again when it says so, and a crawl
+    # a restart cut off (queued or running then: "interrupted") is taken up again, with or without
+    # a profile; one cut off before its first crawl would otherwise never get any pages
     def due(self, now: float | None = None) -> list[str]:
         now = now or time.time()
         out: list[str] = []
         for sid, s in self.sites.items():
-            every = self._profile(s)["every_h"]
             busy = sid in self.tasks and not self.tasks[sid].done()
-            if every and s.get("last_crawl") and not busy and now - s["last_crawl"] >= every * 3600 \
-                    and not self.alias_of(s):
+            if busy or self.alias_of(s):
+                continue
+            every = self._profile(s)["every_h"]
+            if s.get("state") == "interrupted" or (
+                    every and s.get("last_crawl") and now - s["last_crawl"] >= every * 3600):
                 out.append(sid)
         return out
 
