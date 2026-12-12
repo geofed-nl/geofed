@@ -796,6 +796,9 @@ class Node:
         for h in hits:
             h["served_by"] = self.id
             h.update(self.sites.site_of_doc(h.get("id", "")))  # site_tags (OSM), site_place for a place
+            place: dict[str, Any] = h.get("site_place") or {}
+            if not h.get("location") and place.get("location") and h.get("kind") not in ("event", "news"):
+                h["location"] = place["location"]  # a page of a place is at that place, not about the whole area
             if not h.get("location"):
                 h["area"] = self.id  # about the node's whole region
         out: dict[str, Any] = {"hits": merge_hits(hits, q.sort, q.k if two_phase else q.k * OVERSAMPLE),
