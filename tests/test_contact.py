@@ -226,3 +226,28 @@ def test_the_operators_tags_fill_what_the_website_does_not_say(node: Node) -> No
     library = node.sites.add(SiteIn(url="bieb.example", osm="way/5", crawl=False))  # an OSM object, no tags yet
     node.sites.doc_site["doc-4"] = library["id"]
     assert node.sites.site_of_doc("doc-4")["site_place"]["osm"] == "way/5"
+
+
+def test_a_page_of_a_place_without_a_spot_of_its_own_is_at_the_place(node: Node) -> None:
+    """A page of a place that has no position of its own (webshop.derouw.nl/) is shown at the
+    place, not as being about the whole area; one with its own position, or a news item, keeps that."""
+    from geofed.node import InternalQuery
+    s = node.sites.add(SiteIn(url="patisserie.example", name="Patisserie", tags="shop=pastry", crawl=False,
+                              lat=51.6582, lon=5.2970))
+    docs: list[dict[str, Any]] = [{"id": "p-home", "title": "Taart", "body": "taart", "url": "https://patisserie.example/"},
+            {"id": "p-own", "title": "Taart", "body": "taart", "url": "https://patisserie.example/winkel2",
+             "location": {"lat": 51.66, "lon": 5.31}},
+            {"id": "p-news", "title": "Taart", "body": "taart", "url": "https://patisserie.example/nieuws",
+             "kind": "news", "date": "2026-12-01"}]
+    for d in docs:
+        node.index.put(d, node.id)
+        node.sites.doc_site[d["id"]] = s["id"]
+
+    async def go() -> dict[str, dict[str, Any]]:
+        node.http = httpx.AsyncClient()
+        res = await node.tree_search(InternalQuery(terms=["taart"], k=5))
+        return {h["id"]: h for h in res["hits"]}
+    hits = asyncio.run(go())
+    assert hits["p-home"]["location"] == {"lat": 51.6582, "lon": 5.297} and "area" not in hits["p-home"]
+    assert hits["p-own"]["location"] == {"lat": 51.66, "lon": 5.31}
+    assert not hits["p-news"].get("location")

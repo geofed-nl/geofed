@@ -314,3 +314,9 @@ html.dark .maplibregl-ctrl-attrib-button { filter:invert(1) }
 .posm { display:inline-block; margin-top:6px; font-size:12px; color:var(--mute) }
 .hit.biz .found { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); font-size:14px }
 .hit.biz .found a { color:var(--link) }
+.ppages { margin-top:8px; font-size:13px }
+.pchips { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px }
+.pchips a { padding:2px 10px; border:1px solid var(--line); border-radius:999px; color:var(--link); background:var(--bg) }
+.pchips a:hover { border-color:var(--accent); text-decoration:none }
+.pmore a { color:var(--link) } .pmore details { display:inline } .pmore summary { display:inline; cursor:pointer; color:var(--mute) }
+.pmore details[open] summary { display:none }

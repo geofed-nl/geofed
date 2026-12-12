@@ -263,7 +263,7 @@ function fromUrl() {
       if (ok) { history.replaceState(null, "", "/?view=settings"); fromUrl(); }
     });
   }
-  else { setView("search"); k = PAGE; if ($("q").value.trim() || type) search(null, true); }
+  else { setView("search"); k = want = PAGE; if ($("q").value.trim() || type) search(null, true); }
 }
 document.querySelectorAll("#types a, .quick a").forEach(a => a.addEventListener("click", ev => {
   ev.preventDefault();
@@ -374,7 +374,8 @@ async function loadPeers() {
 
 // ---------------------------------------------------------------- search
 const PAGE = 10;
-let k = PAGE;
+let k = PAGE;      // results asked for
+let want = PAGE;   // results to show: more than k when a place's pages go into its card
 // a search that found little: sent along with the next one within a minute, so the node's
 // missed log knows what people searched instead (the node itself does not link searches)
 const FEW = 3, FOLLOW_MS = 60_000;
@@ -466,7 +467,7 @@ function crumb(url) {
 }
 
 async function search(ev, frame = !!ev) {
-  if (ev) { ev.preventDefault(); k = PAGE; }
+  if (ev) { ev.preventDefault(); k = want = PAGE; }
   const q = $("q").value.trim();
   if (!q && !type) { history.pushState(null, "", "/"); fromUrl(); return; }
   if (ev) {
@@ -522,7 +523,12 @@ async function search(ev, frame = !!ev) {
       `<p>${t("search.empty.hint")}</p>` +
       (q && isCrawlNode(selfId) ? `<p>${t("search.empty.propose", { link: `<a href="/?view=sites#voorstellen" class="to-propose">${t("search.empty.propose_link")}</a>` })}</p>` : "") + `</div>`;
   } else {
-  const cards = new Set();  // a business is shown as the place once, with its first result
+  // a place is shown once, as a card, with its first result; its other pages in the results go
+  // into that card (placePages) instead of each being a result of its own
+  const asPlace = h => h.site_place && !(h.kind === "event" && h.date) && h.kind !== "news";
+  const pagesOf = new Map();  // place url → its results, best first
+  for (const h of r.hits) if (asPlace(h)) pagesOf.set(h.site_place.url, [...(pagesOf.get(h.site_place.url) || []), h]);
+  const cards = new Set();
   list.innerHTML = r.hits.map((h, i) => {
     const c = h.url ? crumb(h.url) : null;
     const title = h.url ? `<a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(h.title)}</a>` : `<span class="nolink">${esc(h.title)}</span>`;
@@ -535,11 +541,13 @@ async function search(ev, frame = !!ev) {
         ${h.distance_km != null ? `<span>${t("hit.distance", { km: decimal(h.distance_km) })}</span>` : ""}
         ${h.location && HAS_MAP ? `<button class="onmap" data-i="${i}">${t("hit.show_on_map")}</button>` : ""}
       </div>`;
-    if (h.site_place && !ev && h.kind !== "news" && !cards.has(h.site_place.url)) {
+    if (asPlace(h)) {
+      if (cards.has(h.site_place.url)) return "";  // in its place's card already
       cards.add(h.site_place.url);
       return `<div class="hit biz" id="hit-${i}">${placeCard(h)}
         <div class="found"><span class="f">${t("place.found_on")}</span> ${title}</div>
-        <div class="snip">${snippet(h.body, terms)}</div>${hmeta}</div>`;
+        <div class="snip">${snippet(h.body, terms)}</div>
+        ${placePages(pagesOf.get(h.site_place.url).slice(1))}${hmeta}</div>`;
     }
     return `<div class="hit${ev ? " event" : ""}" id="hit-${i}">
       ${ev ? dateTile(h) : ""}
@@ -552,8 +560,14 @@ async function search(ev, frame = !!ev) {
       ${hmeta}</div>`;
   }).join("");
   }
+  // a place's pages went into its card: ask for more until the page shows as many results as wanted
+  const shown = list.querySelectorAll("#hits > .hit").length;
+  if (r.hits.length && !browsing && shown < want && r.hits.length >= k && k < 100) {
+    k = Math.min(100, k + want - shown);
+    return search(null, frame);
+  }
   r.hits.forEach((h, i) => {
-    if (!h.location) return;
+    if (!h.location || !$(`hit-${i}`)) return;  // in its place's card: the card's own dot stands for it
     const lngLat = [h.location.lon, h.location.lat];
     hitFeatures.push({ type: "Feature", geometry: { type: "Point", coordinates: lngLat },
       properties: { idx: i, title: h.title, url: h.url || "", owner: h.owner, color: nodeColor(h.owner, "hit") } });
@@ -575,7 +589,7 @@ async function search(ev, frame = !!ev) {
   }
 }
 $("f").addEventListener("submit", search);
-$("more").onclick = () => { k = Math.min(100, k + PAGE); search(); };
+$("more").onclick = () => { want += PAGE; k = Math.min(100, k + PAGE); search(); };
 
 // ---------------------------------------------------------------- hand-picked sites
 // Each crawl node keeps its own crawl list and crawls it. A page gets a position only from
@@ -1064,6 +1078,41 @@ function placeCard(h) {
     <div class="pgrid">${rows}</div>
     ${extras.length ? `<div class="pextra">${extras.map(x => `<span class="stype">${esc(x)}</span>`).join("")}</div>` : ""}
     ${p.osm ? `<a class="posm" href="https://www.openstreetmap.org/${esc(p.osm)}" target="_blank" rel="noopener">${t("place.on_osm")}</a>` : ""}
+  </div>`;
+}
+// a place's other pages in the results, in its card: the kinds people look for (contact, menu,
+// reviews…) as labelled links, by their address or title; the rest by their title, a few shown
+const PAGE_KINDS = [
+  ["contact", /contact|bereikba|route|locatie|adres/],
+  ["booking", /reserve|booking|boeken|afspraak/],
+  ["hours", /openingstijd|openingsuren/],
+  ["menu", /menu|kaart|gerechten/],
+  ["prices", /prijs|prijzen|tarie/],
+  ["offer", /assortiment|aanbod|producten|diensten|behandeling/],
+  ["reviews", /review|recensie|beoordeling|ervaring/],
+  ["about", /over-ons|over ons|about|wie-zijn|ons-team|ons team/],
+  ["jobs", /vacature|werken-bij|werken bij|jobs|carriere/],
+];
+// "Contact - De Rouw - L'art de la Patisserie" → "Contact"; else the address's last part
+const pageName = h => {
+  const first = (h.title || "").split(/\s[-|–—·:]\s/)[0].trim();
+  return first || decodeURIComponent((h.url || "").replace(/\/$/, "").split("/").pop() || "").replace(/[-_]/g, " ");
+};
+function placePages(more) {
+  if (!more.length) return "";
+  const kinds = new Map(), rest = [];
+  for (const h of more) {
+    const said = `${(h.url || "").toLowerCase()} ${pageName(h).toLowerCase()}`;
+    const kind = PAGE_KINDS.find(([k, re]) => !kinds.has(k) && re.test(said))?.[0];
+    if (kind) kinds.set(kind, h); else rest.push(h);
+  }
+  const link = (h, text) => `<a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(text)}</a>`;
+  const chips = PAGE_KINDS.filter(([k]) => kinds.has(k)).map(([k]) => link(kinds.get(k), t(`place.page.${k}`)));
+  const SHOWN = 4, names = rest.map(h => link(h, pageName(h)));
+  return `<div class="ppages">
+    ${chips.length ? `<div class="pchips">${chips.join("")}</div>` : ""}
+    ${names.length ? `<div class="pmore"><span class="f">${t("place.pages")}</span> ${names.slice(0, SHOWN).join(" · ")}${names.length > SHOWN
+      ? ` <details><summary>${t("place.pages.more", { n: names.length - SHOWN })}</summary> · ${names.slice(SHOWN).join(" · ")}</details>` : ""}</div>` : ""}
   </div>`;
 }
 // what the place is, in words, for everyone; the raw tags for the operator (the rest as "+12", listed when hovered)

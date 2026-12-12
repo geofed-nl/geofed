@@ -292,9 +292,10 @@ A new crawl node can start from OpenStreetMap:
   - its address, phone and e-mail (as links), website and opening hours, with "Nu open · tot 18:00" or "Nu gesloten · opent morgen om 08:00" and the week when unfolded;
   - what its tags say besides what it is: cuisine, wheelchair access, terrace, takeaway, delivery, reservations, vegetarian or vegan, wifi;
   - a link to the OpenStreetMap object;
-  - the page that matched, under it.
+  - the page that matched, under it;
+  - its other pages in the results, folded into the card instead of each being a result: the kinds people look for (Contact, Reserveren, Openingstijden, Menukaart, Prijzen, Aanbod, Recensies, Over ons, Vacatures, recognised by address or title) as links, the rest by their title, four shown and "+N meer". When that leaves fewer results on the page than asked for, the page asks for more hits (up to 100).
 
-  Its other pages, and its news and events, show as usual. Opening hours are read for the usual forms (`Mo-Fr 08:00-18:00; Sa 09:00-12:00`, also with a comma between the rules, `24/7`, `off`, times past midnight). Public holidays aren't shown. Anything else is shown as written.
+  Its news and events show as usual. A page of a place without a position of its own is at the place (not "hele gebied"). Opening hours are read for the usual forms (`Mo-Fr 08:00-18:00; Sa 09:00-12:00`, also with a comma between the rules, `24/7`, `off`, times past midnight). Public holidays aren't shown. Anything else is shown as written.
 - **Changes:** when a crawl finds a different phone, e-mail, address or opening hours than the last one, the new value wins and the change is kept: the field, the old and new value, and when (`contact_changes`, the newest 20). The same value written differently is no change. The operator sees "Openingstijden gewijzigd op de website" in the crawl list for 30 days, and in the form "gewijzigd op …, was: …" (`changed` and `was` on the field in `contact`). Businesses are crawled weekly, contact pages first, so a change shows up within a week.
 - **Differences:** where the two differ, both are shown, so OSM can be corrected. The same value written differently doesn't count as a difference, for example `+31 73 123 4567` and `073-1234567`.
 - **Public list:** the crawl list (`GET …/sites`) carries them as `contact: {phone, email, address, opening_hours}`. Each field holds `{value, source: crawl|osm, osm?}`, plus `osm_places`.
