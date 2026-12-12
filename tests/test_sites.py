@@ -368,13 +368,17 @@ def test_excluded_sites_can_be_allowed_back_or_forgotten(node: Node) -> None:
         node.http = httpx.AsyncClient()
         a = node.sites.add(SiteIn(url="een.example", name="Een", local=False, max_pages=7, lat=51.65, lon=5.29, crawl=False))
         b = node.sites.add(SiteIn(url="twee.example", crawl=False))
+        node.sites.sites[a["id"]].update(state="error", error="ConnectError: geen verbinding")
         await node.sites.remove(a["id"]); await node.sites.remove(b["id"])
         assert {e["url"] for e in node.sites.excluded} == {"https://een.example/", "https://twee.example/"}
+        # the crawl error sticks to the removed site
+        assert {e["url"]: e["error"] for e in node.sites.excluded}["https://een.example/"] == "ConnectError: geen verbinding"
 
         # weer toestaan: back in the list, as it was (not crawled yet)
         back = node.sites.include("https://een.example/")["site"]
         assert (back["name"], back["local"], back["max_pages"], back["pinned"], back["lat"], back["state"]) == \
                ("Een", False, 7, True, 51.65, "new")
+        assert back["error"] == "ConnectError: geen verbinding"  # until its next crawl
 
         # definitief verwijderen: no longer listed, no longer blocked
         node.sites.forget("https://twee.example/")
