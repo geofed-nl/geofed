@@ -1354,6 +1354,7 @@ function exRow(e) {
     <div class="c-mute">${esc(at)}</div>
     <div class="acts admin"><button class="sec" data-include="${esc(e.url)}">${t("excluded.include")}</button>
       <button class="sec danger" data-forget="${esc(e.url)}">${t("excluded.forget")}</button></div>
+    ${e.error ? `<div class="full err">${esc(e.error)}</div>` : ""}
   </div>`;
 }
 

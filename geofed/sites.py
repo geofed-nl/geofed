@@ -717,7 +717,8 @@ class SiteManager:
                               "name": s.get("name", ""), "local": s.get("local", True),
                               "max_pages": s.get("max_pages"), "profiles": s.get("profiles") or [],
                               "tags": s.get("tags") or {}, "osm": s.get("osm"),
-                              "pin": [s["lat"], s["lon"]] if s.get("pinned") else None, "at": time.time()})
+                              "pin": [s["lat"], s["lon"]] if s.get("pinned") else None,
+                              "error": s.get("error"), "at": time.time()})
         del self.sites[site_id]
         await self.crawl_store.clear_async(site_id)
         self._save()
@@ -735,6 +736,7 @@ class SiteManager:
             pin = e.get("pin") or [None, None]
             s = self._new_site(url, e.get("name", ""), e.get("local", True), pin[0], pin[1],
                                e.get("scope"), e.get("max_pages"), **_described(e))
+            s["error"] = e.get("error")  # why its last crawl failed, until the next crawl
         self._save()
         return {"included": url, "site": self.public(s)}
 
